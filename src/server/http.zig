@@ -32,6 +32,35 @@ const prompt_srv = @import("prompt_srv.zig");
 const warm_prompt = @import("warm_prompt.zig");
 
 pub const model_id = "qwen4-35b-a3b";
+
+/// Every model name a client may send is answered by the one served model:
+/// the served id itself and any `claude-*` name (Claude Code's tiers and its
+/// `[1m]` variants) map to it; anything else is rejected.
+pub fn modelServed(name: []const u8) bool {
+    if (std.mem.eql(u8, name, model_id)) return true;
+    if (std.mem.startsWith(u8, name, "claude-")) return true;
+    return false;
+}
+
+fn acceptedModel(root: ?std.json.ObjectMap) bool {
+    const obj = root orelse return true;
+    const m = obj.get("model") orelse return true;
+    if (m != .string) return true;
+    return modelServed(m.string);
+}
+
+fn modelNotFoundBody(alloc: std.mem.Allocator, api: chat.Api, name: []const u8) ![]u8 {
+    return switch (api) {
+        .anthropic => try std.fmt.allocPrint(alloc, "{{\"type\":\"error\",\"error\":{{\"type\":\"not_found_error\",\"message\":\"model: {s}\"}}}}", .{name}),
+        .openai => try std.fmt.allocPrint(alloc, "{{\"error\":{{\"message\":\"model '{s}' is not served (zinc serves {s})\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\",\"param\":\"model\"}}}}", .{ name, model_id }),
+        .responses => try std.fmt.allocPrint(alloc, "{{\"error\":{{\"message\":\"model '{s}' is not served (zinc serves {s})\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\",\"param\":\"model\"}}}}", .{ name, model_id }),
+    };
+}
+
+fn unknownModel(api: chat.Api, root: ?std.json.ObjectMap, alloc: std.mem.Allocator) !Response {
+    const name = if (root) |r| if (r.get("model")) |m| if (m == .string) m.string else "" else "" else "";
+    return .{ .status = "404 Not Found", .content_type = "application/json", .body = try modelNotFoundBody(alloc, api, name) };
+}
 const static_ui = @import("static_ui.zig");
 const ui_embed = @import("ui_embed.zig");
 const ui_html = @embedFile("ui.html");
@@ -1295,6 +1324,18 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     if (cfg.ui_dir == null and cfg.ui_bundle == null and (getRoute(req_line, "/") or getRoute(req_line, "/index.html"))) {
         return .{ .status = "200 OK", .content_type = "text/html; charset=utf-8", .body = try alloc.dupe(u8, ui_html) };
     }
+    if (getRoute(req_line, "/v1/models/" ++ model_id)) {
+        const item = .{ .id = model_id, .object = "model", .owned_by = "zinc", .created = 0 };
+        return jsonResponse(alloc, item);
+    }
+    if (std.mem.startsWith(u8, req_line, "GET /v1/models/")) {
+        const name = requestPath(req_line)["/v1/models/".len..];
+        if (modelServed(name)) {
+            const item = .{ .id = model_id, .object = "model", .owned_by = "zinc", .created = 0 };
+            return jsonResponse(alloc, item);
+        }
+        return .{ .status = "404 Not Found", .content_type = "application/json", .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\",\"param\":\"model\"}}") };
+    }
     if (getRoute(req_line, "/v1/models")) {
         const loaded = hasModel(cfg);
         const item = .{
@@ -1339,6 +1380,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer tools_arena.deinit();
         const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
         created_at = time(null);
+        if (!acceptedModel(req_root)) return try unknownModel(api, req_root, alloc);
         if (api == .openai) if (paramError(req_root)) |e| return e;
         if (cfg.tokenizer == null or !hasModel(cfg)) {
             if (req_root) |root| _ = try chat.thinkingControls(api, root);
@@ -2371,6 +2413,32 @@ test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"type\":\"tool_use\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"stop_reason\":\"tool_use\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"input\":{\"path\": \"src/main.zig\"}") != null);
+}
+
+test "modelServed maps every claude-* name to the served model, others 404" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(modelServed(model_id));
+    try std.testing.expect(modelServed("claude-sonnet-4-5"));
+    try std.testing.expect(modelServed("claude-haiku-4-5-20251001"));
+    try std.testing.expect(modelServed("claude-opus-4-1[1m]"));
+    try std.testing.expect(modelServed("claude-3-5-sonnet-20241022"));
+    try std.testing.expect(!modelServed("gpt-4o"));
+    try std.testing.expect(!modelServed(""));
+    // a claude-* chat request is answered (503 with no model, never a model 404)
+    const no_model = try handleRequest(alloc, .{}, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{\"model\":\"claude-sonnet-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    defer alloc.free(no_model.body);
+    try std.testing.expectEqualStrings("503 Service Unavailable", no_model.status);
+    const bad = try handleRequest(alloc, .{}, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    defer alloc.free(bad.body);
+    try std.testing.expectEqualStrings("404 Not Found", bad.status);
+    try std.testing.expect(std.mem.indexOf(u8, bad.body, "not_found_error") != null);
+    const one = try handleRequest(alloc, .{}, "GET /v1/models/claude-sonnet-4-5 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(one.body);
+    try std.testing.expectEqualStrings("200 OK", one.status);
+    try std.testing.expect(std.mem.indexOf(u8, one.body, model_id) != null);
+    const missing = try handleRequest(alloc, .{}, "GET /v1/models/gpt-4o HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(missing.body);
+    try std.testing.expectEqualStrings("404 Not Found", missing.status);
 }
 
 test "health says warming, with progress, while the experts move into RAM" {

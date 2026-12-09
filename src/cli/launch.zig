@@ -1,8 +1,18 @@
 const std = @import("std");
 const http = @import("../server/http.zig");
+const running = @import("running.zig");
+const os_mod = @import("../sys/os.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn setsid() c_int;
+extern "c" fn chdir(path: [*:0]const u8) c_int;
+extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+
+pub const zinc_model = http.model_id;
+pub const pi_model = "zinc/" ++ http.model_id;
+pub const start_timeout_s: u64 = 600;
 
 pub const Agent = enum { claude, codex, pi, hermes, opencode };
 
@@ -12,11 +22,208 @@ pub const LaunchSpec = struct {
     default_url: []const u8,
 };
 
+/// The exact env vars `zn <agent>` sets, as `KEY=value` (value not NUL-terminated).
+pub fn agentEnv(a: std.mem.Allocator, agent: Agent, port: u16) ![]const [2][]const u8 {
+    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    const v1 = if (agent != .claude) try std.fmt.allocPrint(a, "{s}/v1", .{base}) else base;
+    const arr = try a.alloc([2][]const u8, if (agent == .claude) 8 else 2);
+    if (agent == .claude) {
+        const rows = [_][2][]const u8{
+            .{ "ANTHROPIC_BASE_URL", base },
+            .{ "ANTHROPIC_AUTH_TOKEN", "zinc" },
+            .{ "ANTHROPIC_MODEL", zinc_model },
+            .{ "ANTHROPIC_SMALL_FAST_MODEL", zinc_model },
+            .{ "ANTHROPIC_DEFAULT_HAIKU_MODEL", zinc_model },
+            .{ "ANTHROPIC_DEFAULT_SONNET_MODEL", zinc_model },
+            .{ "ANTHROPIC_DEFAULT_OPUS_MODEL", zinc_model },
+            .{ "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1" },
+        };
+        @memcpy(arr, &rows);
+    } else {
+        arr[0] = .{ "OPENAI_BASE_URL", v1 };
+        arr[1] = .{ "OPENAI_API_KEY", "zinc" };
+    }
+    return arr;
+}
+
+fn envHint(a: std.mem.Allocator, agent: Agent, port: u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (try agentEnv(a, agent, port), 0..) |kv, i| {
+        if (i > 0) try out.append(a, ' ');
+        try out.print(a, "{s}={s}", .{ kv[0], kv[1] });
+    }
+    return out.items;
+}
+
+/// pi's argv prefix: `--model zinc/<model>` unless the user passed their own
+/// `--model` (or `--model=...`).
+pub fn piModelArgs(args: []const []const u8) []const []const u8 {
+    for (args, 0..) |x, i| {
+        if (std.mem.eql(u8, x, "--")) break;
+        if (std.mem.eql(u8, x, "--model") and i + 1 < args.len) return &.{};
+        if (std.mem.startsWith(u8, x, "--model=")) return &.{};
+    }
+    return &.{ "--model", pi_model };
+}
+
+pub fn hasOwnModel(args: []const []const u8) bool {
+    return piModelArgs(args).len == 0;
+}
+
+pub const ServeSpawn = struct {
+    argv: []const []const u8,
+    log_path: []const u8,
+    scoped: bool,
+};
+
+/// `zn serve --port <port> [serve_args...]`, wrapped when possible:
+/// systemd-run --user --scope -p MemoryMax=22G -p MemorySwapMax=0.
+/// Linux only when `systemd_run` is on PATH; plain otherwise (macOS included).
+pub fn serveSpawnArgv(a: std.mem.Allocator, exe: []const u8, port: u16, serve_args: []const []const u8, use_systemd: bool) ![]const []const u8 {
+    var v: std.ArrayList([]const u8) = .empty;
+    if (use_systemd) try v.appendSlice(a, &.{ "systemd-run", "--user", "--scope", "-p", "MemoryMax=22G", "-p", "MemorySwapMax=0", "--" });
+    try v.append(a, exe);
+    try v.append(a, "serve");
+    try v.append(a, "--port");
+    try v.append(a, try std.fmt.allocPrint(a, "{d}", .{port}));
+    try v.appendSlice(a, serve_args);
+    return v.items;
+}
+
+fn onPath(io: std.Io, a: std.mem.Allocator, name: []const u8) bool {
+    const path = std.mem.span(std.c.getenv("PATH") orelse "/usr/bin:/bin");
+    var it = std.mem.tokenizeScalar(u8, path, ':');
+    while (it.next()) |d| {
+        const p = std.fs.path.join(a, &.{ d, name }) catch return false;
+        defer a.free(p);
+        std.Io.Dir.cwd().access(io, p, .{ .execute = true }) catch continue;
+        return true;
+    }
+    return false;
+}
+
+pub fn systemdWanted(io: std.Io, a: std.mem.Allocator) bool {
+    if (@import("builtin").os.tag != .linux) return false;
+    if (std.c.getenv("ZINC_NO_SCOPE") != null) return false;
+    return onPath(io, a, "systemd-run");
+}
+
+/// The detached `zn serve` to start (log at ~/.zinc/serve.log).
+pub fn serveSpawn(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u16, serve_args: []const []const u8) !ServeSpawn {
+    var eb: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = os_mod.selfExe(&eb) orelse "zn";
+    const scoped = systemdWanted(io, a);
+    return .{
+        .argv = try serveSpawnArgv(a, exe, port, serve_args, scoped),
+        .log_path = try std.fmt.allocPrint(a, "{s}/.zinc/serve.log", .{home}),
+        .scoped = scoped,
+    };
+}
+
+pub const ServerDecision = enum { alive, start, start_failed };
+
+/// Whether a dead server must be started. Pure core of start-if-dead (mockable).
+pub fn decideStart(alive: bool) ServerDecision {
+    return if (alive) .alive else .start;
+}
+
+/// /health names our engine, so another process on the port does not fool us.
+pub fn serverAlive(a: std.mem.Allocator, port: u16) bool {
+    _ = http.isServerAlive(port);
+    return running.probe(a, port) != null;
+}
+
+fn logTail(io: std.Io, a: std.mem.Allocator, path: []const u8, max: usize) []const u8 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20)) catch return "";
+    if (raw.len <= max) return raw;
+    const from = raw.len - max;
+    const nl = std.mem.indexOfScalarPos(u8, raw, from, '\n') orelse from;
+    return raw[nl + 1 ..];
+}
+
+fn spawnDetached(a: std.mem.Allocator, argv: []const []const u8, log_path: []const u8) !std.c.pid_t {
+    const forked = std.c.fork();
+    if (forked != 0) return if (forked > 0) forked else error.SpawnFailed;
+    // child: new session, log as stdout+stderr, detached from the terminal
+    _ = setsid();
+    _ = chdir("/");
+    const logp = a.dupeSentinel(u8, log_path, 0) catch std.c._exit(127);
+    const log = std.c.open(logp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true });
+    if (log < 0) std.c._exit(127);
+    _ = std.c.dup2(log, 1);
+    _ = std.c.dup2(log, 2);
+    const devnull = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+    if (devnull >= 0) {
+        _ = std.c.dup2(devnull, 0);
+        if (devnull > 2) _ = std.c.close(devnull);
+    }
+    if (log > 2) _ = std.c.close(log);
+    _ = unsetenv("ZINC_PARENT_PID");
+    const zargs = a.alloc([*:0]u8, argv.len + 1) catch std.c._exit(127);
+    for (argv, 0..) |x, i| zargs[i] = (a.dupeSentinel(u8, x, 0) catch std.c._exit(127)).ptr;
+    zargs[argv.len] = @constCast((try a.dupeSentinel(u8, "", 0)).ptr);
+    _ = execvp(zargs[0], @ptrCast(zargs.ptr));
+    std.c._exit(127);
+    unreachable;
+}
+
+fn childExited(pid: std.c.pid_t) bool {
+    if (pid <= 0) return false;
+    var status: c_int = 0;
+    return std.c.waitpid(pid, &status, std.c.W.NOHANG) == pid;
+}
+
+/// Start `zn serve` detached and wait for /health. False (with the log tail on
+/// `out`) when it never comes up: the caller must not exec the agent.
+pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u16, serve_args: []const []const u8, out: *std.Io.Writer) !bool {
+    if (serverAlive(a, port)) return true;
+    const ss = try serveSpawn(io, a, home, port, serve_args);
+    const dir = std.fs.path.dirname(ss.log_path) orelse ".zinc";
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    try out.print("zn: starting Zinc", .{});
+    try out.flush();
+    const pid = spawnDetached(a, ss.argv, ss.log_path) catch {
+        try out.print("\nzn: could not start `zn serve` (see {s})\n", .{ss.log_path});
+        try out.flush();
+        return false;
+    };
+    const t0 = std.Io.Clock.awake.now(io);
+    var next_report: u64 = 5;
+    while (true) {
+        if (serverAlive(a, port)) {
+            const secs: u64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
+            try out.print(" ready in {d} s\n", .{secs});
+            try out.flush();
+            return true;
+        }
+        const elapsed_s: u64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
+        if (childExited(pid) or elapsed_s >= start_timeout_s) {
+            try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d}. Last lines of {s}:\n{s}\n", .{ port, ss.log_path, logTail(io, a, ss.log_path, 2048) });
+            try out.flush();
+            if (!childExited(pid)) _ = kill(pid, 15);
+            return false;
+        }
+        if (elapsed_s >= next_report) {
+            next_report = elapsed_s + 5;
+            try out.print("\rzn: starting Zinc… {d} s (log {s})\x1b[K", .{ elapsed_s, ss.log_path });
+            try out.flush();
+        }
+        std.Io.sleep(io, .fromMilliseconds(250), .awake) catch {};
+    }
+}
+
+pub fn splitServeArgs(args: []const []const u8) struct { rest: []const []const u8, serve: []const []const u8 } {
+    for (args, 0..) |x, i| {
+        if (std.mem.eql(u8, x, "--serve-args")) return .{ .rest = args[0..i], .serve = if (i + 1 < args.len) args[i + 1 ..] else &.{} };
+    }
+    return .{ .rest = args, .serve = &.{} };
+}
+
 pub fn specFor(agent: Agent) LaunchSpec {
     return switch (agent) {
         .claude => .{
             .binary = "claude",
-            .env_hint = "ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=zinc ANTHROPIC_MODEL=qwen4-35b-a3b",
+            .env_hint = "ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=zinc ANTHROPIC_MODEL=qwen4-35b-a3b ANTHROPIC_SMALL_FAST_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4-35b-a3b CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
             .default_url = "http://127.0.0.1:8080",
         },
         .codex => .{
@@ -137,88 +344,85 @@ fn mcpServers(a: std.mem.Allocator, toml: []const u8) ![]const []const u8 {
     return names.items;
 }
 
-/// Set the exact OpenAI/Anthropic localhost env vars and execvp the real coding agent,
-/// forwarding any extra CLI arguments. Pass `--dry-run` to print without exec'ing.
-pub fn runAgent(
-    io: std.Io,
-    alloc: std.mem.Allocator,
-    agent: Agent,
-    port: u16,
-    persist: bool,
-    extra_args: []const []const u8,
-    out: *std.Io.Writer,
-) !u8 {
-    if (agent == .pi and persist) {
-        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-        try persistPiConfig(io, home, port, out);
-    }
+/// Set the exact env vars, start the server when it is not up, and exec the agent,
+/// forwarding extra args. `--serve-args ...` goes to the auto-started `zn serve`.
+/// `--dry-run` prints everything (incl. whether it would start the server).
+pub fn runAgent(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, persist: bool, extra_args: []const []const u8, out: *std.Io.Writer) !u8 {
+    return runAgentAlive(io, alloc, agent, port, persist, extra_args, out, serverAlive(alloc, port));
+}
 
+fn runAgentAlive(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, persist: bool, extra_args: []const []const u8, out: *std.Io.Writer, alive: bool) !u8 {
+    _ = persist;
+    const split = splitServeArgs(extra_args);
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const dry = blk: {
+        for (split.rest) |x| if (std.mem.eql(u8, x, "--dry-run")) break :blk true;
+        break :blk false;
+    };
+    // pi: always register the zinc provider so `zinc/qwen4-35b-a3b` resolves
+    if (agent == .pi and !dry) persistPiConfig(io, home, port, out) catch |e| {
+        try out.print("zn: could not write pi config ({s}); continuing\n", .{@errorName(e)});
+        try out.flush();
+    };
     var dry_run = false;
     var passthru: std.ArrayList([]const u8) = .empty;
     defer passthru.deinit(alloc);
-    for (extra_args) |a| {
-        if (std.mem.eql(u8, a, "--persist")) continue;
-        if (std.mem.eql(u8, a, "--dry-run")) {
+    for (split.rest) |x| {
+        if (std.mem.eql(u8, x, "--persist")) continue;
+        if (std.mem.eql(u8, x, "--dry-run")) {
             dry_run = true;
             continue;
         }
-        try passthru.append(alloc, a);
+        try passthru.append(alloc, x);
     }
-
     const sp = specFor(agent);
-    if (!http.isServerAlive(port)) {
-        try out.print("zn: server is not running on 127.0.0.1:{d}. Start it first:\n  zn serve --model <checkpoint dir>\n", .{port});
-        try out.flush();
-    }
-
+    const decision = decideStart(alive);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    // Claude Code: no MCP servers (their tool schemas would swamp a local model's context)
+    const a = arena.allocator();
     const pre: []const []const u8 = switch (agent) {
-        .codex => try codexArgs(io, arena.allocator(), port),
+        .codex => try codexArgs(io, a, port),
         .claude => &.{"--strict-mcp-config"},
+        .pi => piModelArgs(passthru.items),
         else => &.{},
     };
     try passthru.insertSlice(alloc, 0, pre);
-
+    const hint = try envHint(a, agent, port);
     if (dry_run) {
-        try out.print("zn: {s} {s}", .{ sp.env_hint, sp.binary });
-        for (passthru.items) |a| try out.print(" {s}", .{a});
+        if (decision == .alive) {
+            try out.print("zn: server already running on 127.0.0.1:{d} (would not start it)\n", .{port});
+        } else {
+            const ss = try serveSpawn(io, a, home, port, split.serve);
+            try out.print("zn: server not running on 127.0.0.1:{d}; would start the server:", .{port});
+            for (ss.argv) |x| try out.print(" {s}", .{x});
+            try out.print(" (log {s})\n", .{ss.log_path});
+            if (agent == .pi) try out.print("zn: would write pi provider config -> {s}/.pi/agent/models.json (providers.zinc)\n", .{home});
+        }
+        try out.print("zn: {s} {s}", .{ hint, sp.binary });
+        for (passthru.items) |x| try out.print(" {s}", .{x});
         try out.writeAll("\n");
         try out.flush();
         return 0;
     }
-
-    var url_buf: [64]u8 = @splat(0);
-    if (agent == .claude) {
-        const u = try std.fmt.bufPrint(url_buf[0 .. url_buf.len - 1], "http://127.0.0.1:{d}", .{port});
-        url_buf[u.len] = 0;
-        _ = setenv("ANTHROPIC_BASE_URL", @ptrCast(&url_buf), 1);
-        _ = setenv("ANTHROPIC_AUTH_TOKEN", "zinc", 1);
-        _ = setenv("ANTHROPIC_MODEL", "qwen4-35b-a3b", 1);
-    } else {
-        const u = try std.fmt.bufPrint(url_buf[0 .. url_buf.len - 1], "http://127.0.0.1:{d}/v1", .{port});
-        url_buf[u.len] = 0;
-        _ = setenv("OPENAI_BASE_URL", @ptrCast(&url_buf), 1);
-        _ = setenv("OPENAI_API_KEY", "zinc", 1);
-        if (agent == .opencode) {
-            const cfg = try opencodeConfig(io, arena.allocator(), port);
-            _ = setenv("OPENCODE_CONFIG_CONTENT", cfg.ptr, 1);
-        }
+    if (decision == .start and !try ensureServer(io, a, home, port, split.serve, out)) return 1;
+    if (agent == .opencode) {
+        const cfg = try opencodeConfig(io, a, port);
+        _ = setenv("OPENCODE_CONFIG_CONTENT", cfg.ptr, 1);
     }
-
+    for (try agentEnv(a, agent, port)) |kv| {
+        _ = setenv((try a.dupeSentinel(u8, kv[0], 0)).ptr, (try a.dupeSentinel(u8, kv[1], 0)).ptr, 1);
+    }
     var argv = try alloc.alloc(?[*:0]const u8, passthru.items.len + 2);
     defer alloc.free(argv);
     argv[0] = sp.binary.ptr;
-    for (passthru.items, 0..) |a, i| {
-        const z = try alloc.allocSentinel(u8, a.len, 0);
-        @memcpy(z, a);
+    for (passthru.items, 0..) |x, i| {
+        const z = try alloc.allocSentinel(u8, x.len, 0);
+        @memcpy(z, x);
         argv[i + 1] = z.ptr;
     }
     argv[passthru.items.len + 1] = null;
-
     _ = execvp(sp.binary.ptr, @ptrCast(argv.ptr));
-    try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, sp.env_hint, sp.binary });
+    try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, hint, sp.binary });
     try out.flush();
     return 127;
 }
@@ -264,4 +468,58 @@ test "the opencode config is valid JSON with a zinc provider as the model" {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, cfg, .{});
     try std.testing.expectEqualStrings("zinc/" ++ http.model_id, v.object.get("model").?.string);
     try std.testing.expect(v.object.get("provider").?.object.get("zinc") != null);
+}
+
+test "pi gets --model zinc/<model> unless the user gave one; claude env is complete" {
+    const t = std.testing;
+    try t.expectEqualStrings(pi_model, piModelArgs(&.{})[1]);
+    try t.expectEqual(@as(usize, 0), piModelArgs(&.{ "--model", "x/y" }).len);
+    try t.expectEqual(@as(usize, 0), piModelArgs(&.{"--model=x/y"}).len);
+    try t.expect(hasOwnModel(&.{ "--provider", "zinc", "--model", "m" }));
+    try t.expect(!hasOwnModel(&.{ "--", "--model" }));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = try agentEnv(a, .claude, 8080);
+    const want = [_][]const u8{ "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" };
+    try t.expectEqual(want.len, env.len);
+    for (want, env) |w, kv| try t.expectEqualStrings(w, kv[0]);
+    try t.expectEqualStrings("http://127.0.0.1:8080", env[0][1]);
+    for (env[2..7]) |kv| try t.expectEqualStrings(zinc_model, kv[1]);
+    try t.expectEqualStrings("1", env[7][1]);
+}
+
+test "start-if-dead decision, serve spawn argv and --serve-args split" {
+    const t = std.testing;
+    try t.expectEqual(ServerDecision.alive, decideStart(true));
+    try t.expectEqual(ServerDecision.start, decideStart(false));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try serveSpawnArgv(a, "/x/zn", 9000, &.{ "--ctx", "32768" }, false);
+    try t.expectEqualStrings("serve", plain[1]);
+    try t.expectEqualStrings("9000", plain[3]);
+    try t.expectEqualStrings("--ctx", plain[4]);
+    const scoped = try serveSpawnArgv(a, "/x/zn", 9000, &.{}, true);
+    try t.expectEqualStrings("systemd-run", scoped[0]);
+    try t.expect(std.mem.indexOf(u8, try std.mem.join(a, " ", scoped), "MemoryMax=22G") != null);
+    try t.expect(std.mem.indexOf(u8, try std.mem.join(a, " ", scoped), "MemorySwapMax=0") != null);
+    const sp = splitServeArgs(&.{ "-p", "hi", "--serve-args", "--ctx", "9" });
+    try t.expectEqual(@as(usize, 2), sp.rest.len);
+    try t.expectEqual(@as(usize, 2), sp.serve.len);
+    try t.expectEqual(@as(usize, 0), splitServeArgs(&.{"-p"}).serve.len);
+    // dry-run with a mocked dead server: says it would start it, names the model
+    var buf: [8192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const rc = try runAgentAlive(t.io, a, .pi, 18080, false, &.{"--dry-run"}, &w, false);
+    try t.expectEqual(@as(u8, 0), rc);
+    const out = w.buffered();
+    try t.expect(std.mem.indexOf(u8, out, "would start the server") != null);
+    try t.expect(std.mem.indexOf(u8, out, "--model zinc/" ++ zinc_model) != null);
+    try t.expect(std.mem.indexOf(u8, out, "serve.log") != null);
+    var buf2: [8192]u8 = undefined;
+    var w2 = std.Io.Writer.fixed(&buf2);
+    _ = try runAgentAlive(t.io, a, .claude, 18080, false, &.{"--dry-run"}, &w2, true);
+    try t.expect(std.mem.indexOf(u8, w2.buffered(), "would not start it") != null);
+    try t.expect(std.mem.indexOf(u8, w2.buffered(), "ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4-35b-a3b") != null);
 }
