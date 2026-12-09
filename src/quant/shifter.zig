@@ -12,6 +12,7 @@
 //! refinement) gives W ~= p * row_scale * channel_scale. H512 rotation: z = H D x per 512 block.
 //! Not reproduced: the reference draws signs with numpy Philox; here they come from Xoshiro.
 const std = @import("std");
+const safetensors = @import("../pack/safetensors.zig");
 
 pub const base_bits = 4;
 pub const group = 8;
@@ -126,9 +127,7 @@ pub const Fit = struct {
 
 /// BF16 round to nearest even, returned as f32 (the reference's bf16_words + expand_bf16).
 pub fn bf16Round(v: f32) f32 {
-    const bits: u32 = @bitCast(v);
-    const r: u32 = (bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16;
-    return @bitCast(r << 16);
+    return safetensors.bf16ToF32(safetensors.f32ToBf16(v));
 }
 
 /// Fit one row. target and ci have K entries; p_out gets operand * row scale (no channel
@@ -450,4 +449,13 @@ fn relErr(w: []const f32, out: []const f32) f64 {
         den += @as(f64, a) * a;
     }
     return @sqrt(num / den);
+}
+
+test "shifter bf16Round keeps NaN a NaN with its sign" {
+    const nan_bits = [_]u32{ 0xFFFF8000, 0xFFFFFFFF, 0x7F800001 };
+    for (nan_bits) |bits| {
+        const r = bf16Round(@bitCast(bits));
+        try std.testing.expect(std.math.isNan(r));
+        try std.testing.expectEqual(bits >> 31, @as(u32, @bitCast(r)) >> 31);
+    }
 }

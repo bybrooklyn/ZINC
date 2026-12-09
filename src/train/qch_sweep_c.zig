@@ -11,6 +11,7 @@ const gl = @import("../engine/gptq_layer.zig");
 const fit = @import("qch_fit.zig");
 const eora = @import("eora.zig");
 const t = @import("qch_test.zig");
+const safetensors = @import("../pack/safetensors.zig");
 
 const win = 128;
 const rmax = 128; // full rank of din (H = I = 128): B A = W - Wq, the pipeline's check
@@ -40,8 +41,7 @@ fn probe(bp: bpx.Layer, e: usize, H: usize, I: usize, gu: []f32, dn: []f32) void
 }
 
 fn bf16(x: f32) u16 {
-    const u: u32 = @bitCast(x);
-    return @intCast((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+    return safetensors.f32ToBf16(x);
 }
 
 /// One expert's rows of a BF16 matrix as f32 (get) or from f32 (set).
@@ -214,4 +214,9 @@ fn share(ex: []const Ex, sel: []const usize, tot: usize) f64 {
     var n: usize = 0;
     for (sel) |i| n += ex[i].n;
     return 100 * @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(@max(tot, 1)));
+}
+
+test "qch bf16 keeps NaN a NaN with its sign" {
+    try testing.expectEqual(@as(u16, 0xFFFF), bf16(@bitCast(@as(u32, 0xFFFF8000))));
+    try testing.expectEqual(@as(u16, 0x7FC0), bf16(@bitCast(@as(u32, 0x7F800001))));
 }
