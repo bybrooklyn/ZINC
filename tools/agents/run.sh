@@ -96,6 +96,7 @@ run() {
     [ -n "${rc:-}" ] && tail -n 40 "$traces/run.log" 2>/dev/null | grep -qiE "\b429\b|rate.?limit|too many requests|quota exceeded" && echo "EMBER_QUOTA_HIT"
     [ -n "$unit" ] && systemctl --user stop "$unit" 2>/dev/null || true
     if [ -s "$logs/$job.commit" ] && [ -n "$(git -C "$wt" status --porcelain)" ]; then
+        sed -i '1{n;/^[[:space:]]*$/!{x;p;x}}' "$logs/$job.commit"   # a blank line after the subject
         cp "$logs/$job.commit" "$traces/commit.txt"
         git -C "$wt" add -A
         git -C "$wt" -c user.name=bybrooklyn -c user.email="$(git -C "$root" config user.email)" \
