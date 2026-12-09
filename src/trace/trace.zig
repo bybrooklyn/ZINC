@@ -88,8 +88,9 @@ pub fn replayTraceA(
     }
     if (hdr.header_crc32c != computeHeaderCrc(&hdr)) return error.ChecksumMismatch;
     if (hdr.record_bytes != @sizeOf(RecordA)) return error.UnsupportedRecord;
-    const expected_len = @sizeOf(Header) + hdr.token_count * @sizeOf(RecordA);
-    if (trace_bytes.len != expected_len) return error.InvalidTrace;
+    const body_len = std.math.mul(u64, hdr.token_count, @sizeOf(RecordA)) catch return error.InvalidTrace;
+    const expected_len = std.math.add(u64, @sizeOf(Header), body_len) catch return error.InvalidTrace;
+    if (@as(u64, trace_bytes.len) != expected_len) return error.InvalidTrace;
 
     var cache = try expert_cache.ExpertCache.init(alloc, 40, slots_per_layer, admission);
     defer cache.deinit();
@@ -152,4 +153,20 @@ test "M6 .qtrace: 80B header + 328B record round-trip and skewed-routing replay"
     try std.testing.expect(rep.hit_rate > 0.55);
     try std.testing.expect(rep.min_layer_hit > 0.40);
     try std.testing.expect(rep.bytes_saved > 0);
+}
+
+test "trace: a token count that overflows the length arithmetic is InvalidTrace" {
+    const alloc = std.testing.allocator;
+    const bytes = try encodeTraceA(alloc, @splat(0), @splat(0), &[_]RecordA{});
+    defer alloc.free(bytes);
+
+    // Header-only buffer whose token_count * sizeof(RecordA) overflows u64,
+    // with a CRC that is valid for the forged field.
+    var hdr: Header = undefined;
+    @memcpy(std.mem.asBytes(&hdr), bytes[0..@sizeOf(Header)]);
+    hdr.token_count = 1 << 57;
+    hdr.header_crc32c = computeHeaderCrc(&hdr);
+    @memcpy(bytes[0..@sizeOf(Header)], std.mem.asBytes(&hdr));
+
+    try std.testing.expectError(error.InvalidTrace, replayTraceA(alloc, bytes, 4, .lru, 1));
 }
