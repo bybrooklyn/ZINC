@@ -972,8 +972,66 @@ extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, sign
 
 // moe.route on the GPU, one warp: the k largest logits (lower index on ties), ascending
 // by expert, into table [k, ids..]; weights exp(l - max) over their sum (norm) or over every
-// logit's, summed in the CPU's order.
+// logit's, summed in the CPU's order. Lane x holds logits x + 32j (E <= 256); each pass takes
+// lane 0's pick of the warp's best untaken logit, the same as the serial scan in ad_route_old.
+__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w);
 __device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
+    if (E > 256) return ad_route_old(l, E, k, norm, ids, w);
+    __shared__ unsigned sel[32];
+    const unsigned full = 0xffffffffu, none = 0xffffffffu;
+    unsigned lane = threadIdx.x;
+    float mx = -INFINITY;
+    for (unsigned e = lane; e < E; e += 32) mx = fmaxf(mx, l[e]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, o));
+    mx = __shfl_sync(full, mx, 0);
+    unsigned taken = 0;
+    float lv[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8; j++) {
+        unsigned e = lane + 32 * j;
+        lv[j] = e < E ? l[e] : 0.f;
+        if (e >= E) taken |= 1u << j;
+    }
+    for (unsigned i = 0; i < k; i++) {
+        float bv = -INFINITY;
+        unsigned bi = none;
+#pragma unroll
+        for (unsigned j = 0; j < 8; j++)
+            if (!(taken >> j & 1) && (bi == none || lv[j] > bv)) bv = lv[j], bi = lane + 32 * j;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(full, bv, o);
+            unsigned oi = __shfl_xor_sync(full, bi, o);
+            if (oi != none && (bi == none || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+        }
+        bi = __shfl_sync(full, bi, 0);
+        if (lane == 0) sel[i] = bi;
+        if (bi != none && (bi & 31) == lane) taken |= 1u << (bi >> 5);
+    }
+    __syncwarp();
+    if (lane == 0)
+        for (unsigned i = 1; i < k; i++)
+            for (unsigned j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+                unsigned t = sel[j];
+                sel[j] = sel[j - 1];
+                sel[j - 1] = t;
+            }
+    __syncwarp();
+    float v = 0.f, d = 0.f;
+    if (lane < k) v = (float)exp((double)(l[sel[lane]] - mx));
+    if (norm) {
+        for (unsigned i = 0; i < k; i++) d += __shfl_sync(full, v, i);
+    } else {
+        for (unsigned base = 0; base < E; base += 32) {
+            unsigned e = base + lane;
+            float ex = e < E ? (float)exp((double)(l[e] - mx)) : 0.f;
+            unsigned cnt = E - base < 32 ? E - base : 32;
+            for (unsigned s = 0; s < cnt; s++) d += __shfl_sync(full, ex, s);
+        }
+    }
+    if (lane < k) ids[lane] = sel[lane], w[lane] = v / d;
+}
+
+__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
     __shared__ unsigned sel[32];
     unsigned lane = threadIdx.x;
     float mx = -INFINITY;
@@ -1020,6 +1078,17 @@ extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsig
 extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
     size_t t = blockIdx.x;
     ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
+}
+
+// test-only (route_test.zig): the serial ad_route_old behind k_route and k_route_n
+extern "C" __global__ void k_route_ref(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    if (threadIdx.x == 0) table[0] = k;
+    ad_route_old(l, E, k, norm, table + 1, w);
+}
+
+extern "C" __global__ void k_route_ref_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
+    size_t t = blockIdx.x;
+    ad_route_old(l + t * E, E, k, norm, sel + t * k, w + t * k);
 }
 
 // Decode routing for a cached layer (k <= 8), one block: ad_route on warp 0, then the
