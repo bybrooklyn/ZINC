@@ -244,8 +244,9 @@ pub const Dev = struct {
         // page-locked, so the copies each token are direct, not staged through the driver
         d.host_xl = try hostBuf(gpa, &d.pinned[0], @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try hostBuf(gpa, &d.pinned[1], H);
-        d.host_ple = try hostBuf(gpa, &d.pinned[2], @max(1, L * c.ple_embed_dim));
-        for (d.pinned) |r| gpu.hand.map(r);
+        // host_ple (pinned[2]) is made at the first GPU PLE step: with the PLE core on the
+        // CPU it would only take a handoff slot from batch_pp's rings (handoff.zig has 6).
+        for (d.pinned[0..2]) |r| gpu.hand.map(r);
         // one graph per run of launches between copies (ZINC_NO_GRAPHS=1: plain launches)
         old_head = std.c.getenv("ZINC_OLD_GDN_HEAD") != null;
         serial_shared = std.c.getenv("ZINC_SERIAL_SHARED") != null;
@@ -464,6 +465,16 @@ pub const Dev = struct {
         return pd;
     }
 
+    /// host_ple, the gather's landing buffer, page-locked and mapped for puts by kernel.
+    /// Made at the first GPU PLE step only (ZINC_PLE_GPU=1), so handoff keeps its slots for
+    /// batch_pp when the PLE core runs on the CPU. With no free handoff slot the puts from
+    /// it are copies (Handoff.map does nothing): still correct, just not by kernel.
+    fn pleHost(d: *Dev, c: anytype) !void {
+        if (d.host_ple.len != 0) return;
+        d.host_ple = try hostBuf(d.gpa, &d.pinned[2], @max(1, d.pledev.len * c.ple_embed_dim));
+        d.gpu.hand.map(d.pinned[2]);
+    }
+
     /// One token's PLE layer on the GPU (ple.zig step without the streams round trips):
     /// gather on the host, the two projections and k_ple_core in VRAM, the ring resident.
     /// False (nothing touched) when this layer cannot run there: the caller takes the CPU path.
@@ -480,6 +491,7 @@ pub const Dev = struct {
             d.ple_off = true;
             return false;
         };
+        try pleHost(d, c);
         if (d.ple_state == null or !pleIs(d.ple_state.?, st)) { // sync this state's rings in
             if (d.ple_state) |old| try d.plePull(old);
             // every layer that has a device ring takes this state's (the others hold the

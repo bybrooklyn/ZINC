@@ -247,6 +247,45 @@ test "decode on the GPU with the PLE core there matches the CPU round trip over 
     }
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "with ZINC_PLE_GPU unset two devices map origin/main's four handoff slots" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    // Dev.init reads the env: unset it for the test, put the old value back after
+    const old: ?[:0]const u8 = if (std.c.getenv("ZINC_PLE_GPU")) |v| try arena.allocator().dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (old) |v| {
+        _ = setenv("ZINC_PLE_GPU", v.ptr, 1);
+    } else {
+        _ = unsetenv("ZINC_PLE_GPU");
+    };
+    _ = unsetenv("ZINC_PLE_GPU");
+    const keep = devstep.ple_gpu;
+    defer devstep.ple_gpu = keep;
+    devstep.ple_gpu = false;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    // the MTP head has a device of its own: main + MTP map 2 rings each (xl, y), as
+    // origin/main did. The PLE gather's ring is a third a device only when the PLE core
+    // runs on the GPU; mapped unconditionally, two devices take all 6 slots and batch_pp's
+    // two rings no longer map (ping-pong rounds silently turn off).
+    const dev2 = try devstep.Dev.init(gpa, t.gpu, &t.model);
+    defer dev2.deinit();
+    for ([_]*devstep.Dev{ t.dev, dev2 }) |d| {
+        try testing.expectEqual(@as(usize, 0), d.host_ple.len);
+        try testing.expect(d.pinned[2].host_ptr == null);
+    }
+    var used: usize = 0;
+    for (t.gpu.hand.maps) |m| {
+        if (m.host_ptr != null) used += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), used);
+    try testing.expect(t.gpu.hand.maps.len - used >= 2); // batch_pp's rings still fit
+}
+
 test "two states on one device: the resident PLE ring comes back before the other steps" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;
