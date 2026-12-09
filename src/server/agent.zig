@@ -19,6 +19,7 @@ const chat = @import("../tok/chat.zig");
 const agent_api = @import("agent_api.zig");
 const turn_mode = @import("turn_mode.zig");
 const think_req = @import("think_req.zig");
+const think_level = @import("../tok/think_level.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -136,7 +137,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg };
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
-    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv }, sink);
+    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv, .user = think_level.lastUser(root) }, sink);
     return o;
 }
 

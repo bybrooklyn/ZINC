@@ -8,6 +8,9 @@ const approvals = @import("approvals.zig");
 const builtins = @import("builtins.zig");
 const files_test = @import("files_test.zig");
 const fixture = @import("../tok/grammar_fixture.zig");
+const prefetch = @import("prefetch.zig");
+const engines = @import("engines.zig");
+const webtools = @import("webtools.zig");
 
 const Script = struct {
     tok: *const @import("../tok/bpe.zig").Tokenizer,
@@ -61,6 +64,12 @@ const Events = struct {
 
 fn setup(reg: *tool.Registry) !void {
     try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Echo.call });
+}
+
+fn fakeSearch(a: std.mem.Allocator, _: std.Io, _: engines.Config, _: @import("web.zig").Options, _: []const u8, _: ?engines.Recency) anyerror!engines.Found {
+    const hs = try a.alloc(@import("ddg.zig").Hit, 1);
+    hs[0] = .{ .title = "T1", .url = "https://example.org/a", .snippet = "snip" };
+    return .{ .hits = hs, .engine = "fake" };
 }
 
 const call_rf = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
@@ -381,6 +390,91 @@ test "run_code through the loop: real code in the sandbox, its files, no host fi
     try testing.expect(std.mem.indexOf(u8, o.steps[1].text, "stdout:\n285") != null);
     try testing.expect(std.mem.indexOf(u8, o.steps[1].text, "root:") == null);
     try testing.expectEqualStrings("done", o.content);
+}
+
+// Speculative search (search while thinking): a scripted generator that streams a
+// quoted query in reasoning, then calls web_search. The real webSearch runs against
+// the fake engine; its request count is the fake's, via the prefetch search_fn.
+const SearchScript = struct {
+    tok: *const @import("../tok/bpe.zig").Tokenizer,
+    replies: []const []const u8,
+    i: usize = 0,
+    fn step(ctx: *anyopaque, a: std.mem.Allocator, _: []const u32, _: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
+        const s: *SearchScript = @ptrCast(@alignCast(ctx));
+        const idx = @min(s.i, s.replies.len - 1);
+        const text = s.replies[idx];
+        s.i += 1;
+        // stream reasoning in two chunks, so the cue+quote can straddle a chunk;
+        // the tool call itself is never reasoning, so it is not split.
+        const call_at = std.mem.indexOf(u8, text, "<tool_call>") orelse text.len;
+        const split = if (call_at > 0) std.mem.indexOf(u8, text[0..call_at], "\x00") else null;
+        if (split) |at| {
+            try sink.send(.{ .reasoning = text[0..at] });
+            try sink.send(.{ .reasoning = text[at + 1 .. call_at] });
+        } else if (call_at > 0) try sink.send(.{ .reasoning = text[0..call_at] });
+        var calls: std.ArrayList([]const u8) = .empty;
+        var rest = text;
+        while (std.mem.indexOf(u8, rest, "<tool_call>")) |at| {
+            const end = std.mem.indexOf(u8, rest, "</tool_call>").?;
+            try calls.append(a, rest[at + "<tool_call>".len .. end]);
+            rest = rest[end + "</tool_call>".len ..];
+        }
+        const ids = try s.tok.encode(a, text);
+        return .{ .ids = ids, .calls = calls.items };
+    }
+};
+
+fn searchCall(a: std.mem.Allocator, q: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "<tool_call>\n<function=web_search>\n<parameter=query>\n{s}\n</parameter>\n</function>\n</tool_call>", .{q});
+}
+
+test "search while thinking: a matching call uses the prefetch, a different one searches, off stays off" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "web_search", .description = "s", .schema = webtools.search_schema, .verb = "Searching", .subject = "query", .untrusted = true, .free = true, .call = webtools.webSearch });
+    const mk = struct {
+        fn tenv(p: *prefetch.Prefetch, off: bool) tool.Env {
+            return .{ .io = std.testing.io, .web = .{ .allow_private = true, .pace_ms = 0, .timeout_ms = 3000 }, .search_off = off, .prefetch = p };
+        }
+    }.tenv;
+    // matching: reasoning says search for "zig release notes", the call asks that
+    {
+        var p: prefetch.Prefetch = .{ .search_fn = fakeSearch };
+        const tenv = mk(&p, false);
+        var s: SearchScript = .{ .tok = &tok, .replies = &.{ try std.fmt.allocPrint(a, "I should search for \x00\"zig release notes\" first.\n{s}", .{try searchCall(a, "zig release notes")}), "done" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = SearchScript.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = true }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), p.fired);
+        try testing.expect(o.steps.len == 1 and o.steps[0].ok);
+        try testing.expect(std.mem.indexOf(u8, o.steps[0].text, "example.org/a") != null);
+    }
+    // non-matching: the call asks something else; the prefetch is discarded (fired once, spent)
+    {
+        var p: prefetch.Prefetch = .{ .search_fn = fakeSearch };
+        const tenv = mk(&p, false);
+        var s: SearchScript = .{ .tok = &tok, .replies = &.{ try std.fmt.allocPrint(a, "Let me search for \x00\"zig release notes\" first.\n{s}", .{try searchCall(a, "python packed arrays")}), "done" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = SearchScript.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = true }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), p.fired); // fired once for the thought query
+        try testing.expect(o.steps.len == 1); // the real call still ran (chain, no network in test)
+    }
+    // off switch: search_off means the detector never fires
+    {
+        var p: prefetch.Prefetch = .{ .search_fn = fakeSearch };
+        const tenv = mk(&p, true);
+        var s: SearchScript = .{ .tok = &tok, .replies = &.{ "I should search for \x00\"zig release notes\"。", "done" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = SearchScript.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = true }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 0), p.fired);
+    }
 }
 
 test "description arg: ignored by the tool, carried on the step and the events" {

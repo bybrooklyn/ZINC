@@ -9,6 +9,7 @@ const tool_call = @import("../server/tool_call.zig");
 const tool = @import("tool.zig");
 const approvals = @import("approvals.zig");
 const settings = @import("settings.zig");
+const prefetch = @import("prefetch.zig");
 const Value = std.json.Value;
 
 pub const Event = union(enum) {
@@ -82,6 +83,9 @@ pub const Turn = struct {
     /// Every tool the prompt shows (client's and built-ins), OpenAI shape: types arguments.
     tools: ?Value = null,
     conversation: []const u8 = "",
+    /// The user's last message (obvious look-ups fire the speculative search before
+    /// generation starts); empty: only the thinking stream can fire it.
+    user: []const u8 = "",
 };
 
 pub const Step = struct {
@@ -139,6 +143,9 @@ pub const Outcome = struct {
     /// and this turn's web_search results' (exact match; never links from pages or MCP).
     allowed_urls: std.ArrayList([]const u8) = .empty,
 
+    /// The turn's speculative search (search while thinking); joined at the turn's end.
+    prefetching: ?*prefetch.Prefetch = null,
+
     pub fn allowUrl(o: *Outcome, url: []const u8) !void {
         if (!o.urlAllowed(url)) try o.allowed_urls.append(o.arena.allocator(), try o.arena.allocator().dupe(u8, url));
     }
@@ -149,6 +156,7 @@ pub const Outcome = struct {
     }
 
     pub fn deinit(o: *Outcome) void {
+        if (o.prefetching) |p| p.join();
         o.arena.deinit();
     }
 
@@ -157,7 +165,8 @@ pub const Outcome = struct {
     }
 };
 
-/// Collects the text the generator streams, and passes it on.
+/// Collects the text the generator streams, and passes it on. Reasoning also feeds
+/// the speculative-search detector (prefetch.zig): one background search per turn.
 const Tee = struct {
     a: std.mem.Allocator,
     out: Sink,
@@ -166,6 +175,10 @@ const Tee = struct {
     content_parts: std.ArrayList(std.ArrayList(u8)) = .empty,
     reasoning_parts: std.ArrayList(std.ArrayList(u8)) = .empty,
     round: usize = 0,
+
+    /// Detector state: the reasoning tail (a cue and its quote can straddle chunks)
+    /// and the env it needs to fire. Null: nothing armed.
+    watch: ?*Watch = null,
 
     fn ensure(t: *Tee) !void {
         while (t.content_parts.items.len <= t.round) {
@@ -180,6 +193,20 @@ const Tee = struct {
         return out;
     }
 
+    const Watch = struct {
+        p: *prefetch.Prefetch,
+        io: std.Io,
+        cfg: @import("engines.zig").Config = .{},
+        o: @import("web.zig").Options = .{},
+        recent: std.ArrayList(u8) = .empty,
+        fn feed(w: *Watch, a: std.mem.Allocator, s: []const u8) void {
+            w.recent.appendSlice(a, s) catch return;
+            if (w.recent.items.len > 4096) w.recent.replaceRange(a, 0, w.recent.items.len - 1024, &.{}) catch {};
+            var buf: [prefetch.max_query]u8 = undefined;
+            if (prefetch.detect(&buf, w.recent.items)) |q| _ = w.p.fire(w.io, w.cfg, w.o, q);
+        }
+    };
+
     fn f(ctx: *anyopaque, ev: Event) anyerror!void {
         const t: *Tee = @ptrCast(@alignCast(ctx));
         switch (ev) {
@@ -192,6 +219,7 @@ const Tee = struct {
                 try t.ensure();
                 try t.reasoning.appendSlice(t.a, s);
                 try t.reasoning_parts.items[t.round].appendSlice(t.a, s);
+                if (t.watch) |w| w.feed(t.a, s);
             },
             .round_start => |k| {
                 t.round = k;
@@ -227,7 +255,24 @@ pub fn run(gpa: std.mem.Allocator, env: Env, turn: Turn, out: Sink) !Outcome {
 pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     const a = o.arena.allocator();
     o.thinking = turn.thinking;
-    var tee: Tee = .{ .a = a, .out = out };
+    // Search while thinking: arm the one speculative search when web_search is
+    // offered, search is on, and there is an io. An obvious look-up in the user's
+    // message fires now; the thinking stream fires it later (Tee.watch).
+    var watch: ?Tee.Watch = null;
+    if (!env.tenv.search_off and env.tenv.io != null and env.reg.find("web_search") != null and offered(turn.tools, "web_search")) {
+        const p = env.tenv.prefetch orelse try a.create(prefetch.Prefetch);
+        if (env.tenv.prefetch == null) o.prefetching = p;
+        p.reset();
+        p.gpa = o.arena.child_allocator;
+        p.enabled = true;
+        p.io = env.tenv.io;
+        watch = .{ .p = p, .io = env.tenv.io.?, .cfg = env.tenv.search, .o = env.tenv.web };
+        if (turn.user.len > 0) {
+            var buf: [prefetch.max_query]u8 = undefined;
+            if (prefetch.fromUser(&buf, turn.user)) |q| _ = p.fire(env.tenv.io.?, env.tenv.search, env.tenv.web, q);
+        }
+    }
+    var tee: Tee = .{ .a = a, .out = out, .watch = if (watch) |*w| w else null };
     const sink = tee.sink();
     var steps: std.ArrayList(Step) = .empty;
     try steps.appendSlice(a, o.steps);
@@ -305,6 +350,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     o.reasoning_parts = try tee.parts(tee.reasoning_parts);
     o.steps = steps.items;
     o.gens = gens.items;
+    if (o.prefetching) |p| p.join();
 }
 
 const Seg = struct { text: []const u8, special: bool };
@@ -385,7 +431,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .description = step.description, .summary = start }, .{}) });
     std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
     const t0 = nowMs();
-    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg };
+    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
     const raw: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
     const res = try tool.intoTurn(&o.cites, a, raw); // one number per page across the turn
     const text = try tool.clip(a, res.text, env.tenv.max_result);

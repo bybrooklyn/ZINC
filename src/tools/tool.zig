@@ -29,6 +29,10 @@ pub const Env = struct {
     web: web.Options = .{},
     /// web_search's backend (<data>/search.json; DuckDuckGo when unset).
     search: @import("engines.zig").Config = .{},
+    /// Search-while-thinking off switch (prefetch.zig): no speculative search.
+    search_off: bool = false,
+    /// The turn's speculative search, when the loop runs one (prefetch.zig).
+    prefetch: ?*@import("prefetch.zig").Prefetch = null,
     /// A tool result's cap, in bytes (about 4 per token).
     max_result: usize = 32 * 1024,
     /// Site icons cached from fetched pages (docs/29); null: sources get no icon.
@@ -46,6 +50,8 @@ pub const Ctx = struct {
     /// The turn's sources and searches so far, read only: calls may run at once, and the
     /// loop merges each result into it after (Cites.merge, in call order).
     turn: ?*const Cites = null,
+    /// The turn's speculative search results, for web_search (prefetch.zig).
+    prefetch: ?*@import("prefetch.zig").Prefetch = null,
     local: Cites = .{},
     /// The registry this call runs in (loop sets it): a handler that loads
     /// deferred tools (tool_search) marks them loaded here, per turn.
