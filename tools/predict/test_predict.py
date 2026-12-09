@@ -10,6 +10,7 @@ p = os.path.join(d, "synth.zpt")
 subprocess.check_call([sys.executable, os.path.join(os.path.dirname(__file__), "make_synth.py"), p])
 tr = load(p)
 assert tr["X"].shape[0] == 240 and tr["routers"].shape == (3, 16, 12) and tr["mtp"]
+assert tr["flags"] & 2, tr["flags"]  # host-path flag, as the writer sets it
 assert (tr["sel"] != NONE).all()
 out = subprocess.check_output([sys.executable, os.path.join(os.path.dirname(__file__), "score.py"), p,
                                "--epochs", "10", "--json", os.path.join(d, "r.json")], text=True)

@@ -133,6 +133,7 @@ pub const State = struct {
     /// Each row's routed experts while a speculative loop logs them (spec_sel.zig).
     routes: ?*@import("spec_route.zig").Log = null,
     /// ZINC_TRACE_DUMP: trace this state's decode steps (predict_trace.zig).
+    /// One global sink: only one generation traces at a time (see beginGen).
     ptrace: bool = false,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,

@@ -21,10 +21,16 @@ def load(path):
     while off < len(b):
         kind = chr(b[off]); n, = struct.unpack_from("<I", b, off + 1); off += 5
         if kind == "T":
-            rec = np.frombuffer(b, "<f2", L * H, off).astype(np.float32).reshape(L, H).copy(); off += 2 * L * H
-            sel = np.frombuffer(b, "<u2", L * K, off).copy().reshape(L, K); off += 2 * L * K
-            w = np.frombuffer(b, "<f2", L * K, off).astype(np.float32).reshape(L, K).copy(); off += 2 * L * K
-            toks_x.append(rec); toks_sel.append(sel); toks_w.append(w)
+            # interleaved per layer: [x H f16][K ids u16][K w f16] per layer
+            x = np.empty((L, H), np.float32); sel = np.empty((L, K), np.uint16); w = np.empty((L, K), np.float32)
+            lb = 2 * H + 4 * K
+            for li in range(L):
+                base = off + li * lb
+                x[li] = np.frombuffer(b, "<f2", H, base).astype(np.float32)
+                sel[li] = np.frombuffer(b, "<u2", K, base + 2 * H)
+                w[li] = np.frombuffer(b, "<f2", K, base + 2 * H + 2 * K).astype(np.float32)
+            off += n * lb
+            toks_x.append(x); toks_sel.append(sel); toks_w.append(w)
         elif kind == "M":
             tok, pos = struct.unpack_from("<II", b, off); off += 8
             hs = np.frombuffer(b, "<f2", hc * H, off).astype(np.float32).copy(); off += 2 * hc * H

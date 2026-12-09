@@ -10,13 +10,20 @@ L1 14.9%, L14 22%, L6 31%) vs last-token 39.8%; as prefetch +4–10% decode.
 ## Recording (`ZINC_TRACE_DUMP=DIR`, `src/engine/predict_trace.zig`)
 
 One `trace-<n>.zpt` per generation (`Session.generateStream`), forced onto the
-host-routed path (like `ZINC_ROUTE_TRACE`). Little-endian:
+host-routed path (like `ZINC_ROUTE_TRACE`): a trace records **host** routing,
+never device-trunk routing — read the header flags (2 = host) so a traced run
+is not mistaken for the device path. The sink is a single global claimed by
+one generation at a time; a concurrent generation (e.g. a second
+`--sessions` slot on another thread) traces nothing rather than interleaving
+records. The batched scheduler path never opens a generation at all, so
+record with `zn gen`, not `zn serve`. Little-endian:
 
-- Header `ZPT1`: u16 layers, experts, top_k, hidden, hc_count, flags (1 = MTP);
-  u32 vocab, moe_inter, shared_inter; u64 reserved; then each layer's router
+- Header `ZPT1`: u16 layers, experts, top_k, hidden, hc_count, flags
+  (1 = MTP records present, 2 = host path); u32 vocab, moe_inter,
+  shared_inter; u64 reserved; then each layer's router
   `[E][H]` f16 (dequantized), so router-next scores offline exactly.
 - `T` token (u32 n=layers): per layer H f16 MoE input (normed, as routed) +
-  top_k (u16 ids, f16 weights). One per decoded token.
+  top_k (u16 ids, f16 weights), interleaved per layer. One per decoded token.
 - `H` head (u32 n): `[n][hc*H]` f16 main-model final streams, queued after
   their token and flushed before the next record — pairs in order with `T` rows.
 - `M` mtp (u32 n=1): u32 draft token, u32 head pos, hc*H f16 head streams after

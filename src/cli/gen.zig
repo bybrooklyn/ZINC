@@ -582,5 +582,42 @@ test "ZINC_TRACE_DUMP records a tiny trace gen can score (predict lab)" {
     // header: L=5 E=8 K=3 H=48 hc=4 (tiny config)
     try testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, bytes[4..][0..2], .little));
     try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[8..][0..2], .little));
-    try testing.expect(std.mem.indexOf(u8, bytes, "T") != null);
+    // walk the records after the router block: per-token T records must exist
+    // (indexOf "T" would pass on the magic alone). T payload is interleaved per
+    // layer: [x H f16][K ids u16][K w f16].
+    const L: usize = 5;
+    const E: usize = 8;
+    const K: usize = 3;
+    const H: usize = 48;
+    const hc: usize = 4;
+    var off: usize = 36 + L * E * H * 2;
+    var tokens: usize = 0;
+    var heads: usize = 0;
+    while (off < bytes.len) {
+        try testing.expect(off + 5 <= bytes.len);
+        const kind = bytes[off];
+        const n = std.mem.readInt(u32, bytes[off + 1 ..][0..4], .little);
+        off += 5;
+        switch (kind) {
+            'T' => {
+                try testing.expectEqual(@as(u32, L), n);
+                try testing.expect(off + n * (2 * H + 4 * K) <= bytes.len);
+                off += @as(usize, n) * (2 * H + 4 * K);
+                tokens += 1;
+            },
+            'H' => {
+                try testing.expect(off + @as(usize, n) * hc * H * 2 <= bytes.len);
+                off += @as(usize, n) * hc * H * 2;
+                heads += n;
+            },
+            else => try testing.expect(false),
+        }
+    }
+    try testing.expectEqual(off, bytes.len);
+    try testing.expect(tokens >= 8);
+    try testing.expect(heads >= 1);
+    // host flag (2): tracing runs the host step, never the device trunk, so a
+    // trace must not be mistaken for device-path routing. Reserved stays 0.
+    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, bytes[14..][0..2], .little));
+    try testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, bytes[28..][0..8], .little));
 }

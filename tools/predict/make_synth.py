@@ -33,13 +33,14 @@ heads = X[:, -1:].repeat(hc, 1).reshape(N, hc * H) + 0.1 * rng.normal(0, 1, (N, 
 
 out = sys.argv[1] if len(sys.argv) > 1 else "synth.zpt"
 with open(out, "wb") as f:
-    f.write(b"ZPT1"); f.write(struct.pack("<6HIIIQ", L, E, K, H, hc, 1, 999, 32, 32, 0))
+    f.write(b"ZPT1"); f.write(struct.pack("<6HIIIQ", L, E, K, H, hc, 1 | 2, 999, 32, 32, 0))
     f.write(routers.astype("<f2").tobytes())
     for t in range(N):
         f.write(b"H"); f.write(struct.pack("<I", 1)); f.write(heads[t].astype("<f2").tobytes())
         f.write(b"T"); f.write(struct.pack("<I", L))
-        f.write(X[t].astype("<f2").tobytes())
-        f.write(sel[t].astype("<u2").tobytes()); f.write(wts[t].astype("<f2").tobytes())
+        for li in range(L):  # interleaved per layer, as the writer does
+            f.write(X[t, li].astype("<f2").tobytes())
+            f.write(sel[t, li].astype("<u2").tobytes()); f.write(wts[t, li].astype("<f2").tobytes())
         f.write(b"M"); f.write(struct.pack("<III", 1, int(sel[t, 0, 0]), t))
         f.write(heads[t].astype("<f2").tobytes()); f.write(X[t, -1].astype("<f2").tobytes())
 print(f"wrote {out}: {N} tokens L={L} E={E} K={K} H={H}")

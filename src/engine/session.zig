@@ -490,13 +490,18 @@ pub const Session = struct {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
         const ptrace = predict_trace.enabled() and self.st.ptrace;
+        // Function scope, NOT inside this block: a defer inside the if runs at
+        // the block's end, closing the file before any decode lands in it.
+        defer if (ptrace) predict_trace.endGen(self.gpa);
         if (ptrace) {
             var routers: [256]@import("mat.zig").Mat = undefined;
             const L = @min(self.model.layers.len, routers.len);
             for (self.model.layers[0..L], 0..) |*layer, i| routers[i] = layer.moe.router;
             const c = &self.model.cfg;
+            // beginGen claims the single global sink for this thread; if
+            // another generation (a second serve session) holds it, this one
+            // traces nothing rather than interleaving records into its file.
             try predict_trace.beginGen(self.gpa, routers[0..L], c.top_k, c.hc_count, c.vocab_size, c.moe_inter, c.shared_inter, self.speculative != null);
-            defer predict_trace.endGen(self.gpa);
         }
         ttft.ensure();
         const lookup_start = ttft.now();
@@ -552,6 +557,9 @@ pub const Session = struct {
         // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
         // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
         // ZINC_HOST_VERIFY=1 (the host batch, for A/B).
+        // Traced generations therefore record host (not device-trunk) routing:
+        // the device step never calls the host MoE hooks the trace listens to.
+        // The file's flag_host marks this; do not read a trace as device data.
         const host_verify = self.st.trace != null or self.st.calib != null or ptrace or std.c.getenv("ZINC_HOST_VERIFY") != null;
         const dev = if (options == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
