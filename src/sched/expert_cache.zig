@@ -88,16 +88,17 @@ pub const ExpertCache = struct {
         if (!admit) return false;
 
         // Pick empty slot or LRU victim inside this layer only (fixed quota, D24).
+        // Age uses wrapping subtraction so ordering survives clock wrap-around.
         var victim: usize = 0;
-        var oldest: u32 = std.math.maxInt(u32);
+        var oldest_age: u32 = 0;
         for (row, 0..) |sl, i| {
             if (sl.state == .empty) {
                 victim = i;
-                oldest = 0;
                 break;
             }
-            if (sl.last_used < oldest) {
-                oldest = sl.last_used;
+            const age = self.clock -% sl.last_used;
+            if (age > oldest_age) {
+                oldest_age = age;
                 victim = i;
             }
         }
@@ -172,4 +173,26 @@ test "M6 ExpertCache: per-layer quota, two-hit admission, and shrink" {
     try std.testing.expect(cache.access(0, 2));
     try std.testing.expect(cache.access(0, 3));
     try std.testing.expect(!cache.access(0, 0));
+}
+
+test "expert cache: LRU still evicts the oldest after the clock wraps" {
+    const alloc = std.testing.allocator;
+    var cache = try ExpertCache.init(alloc, 1, 2, .lru);
+    defer cache.deinit();
+    cache.clock = 0xFFFFFFFE;
+
+    _ = cache.access(0, 1); // stamped 0xFFFFFFFF
+    _ = cache.access(0, 2); // clock wraps to 0; fills the empty slot
+    _ = cache.access(0, 3); // miss: must evict expert 1 (oldest), not expert 2
+
+    // Inspect slots directly so the check does not itself touch LRU state.
+    var has1 = false;
+    var has2 = false;
+    for (cache.slots[0..2]) |sl| {
+        if (sl.state != .resident) continue;
+        if (sl.expert == 1) has1 = true;
+        if (sl.expert == 2) has2 = true;
+    }
+    try std.testing.expect(!has1);
+    try std.testing.expect(has2);
 }

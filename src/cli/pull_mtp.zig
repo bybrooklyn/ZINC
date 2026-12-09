@@ -40,25 +40,29 @@ pub fn plan(a: std.mem.Allocator, shards: []const []const u8, headers: []const [
     var at: u64 = 0;
     for (shards, headers, starts) |shard, hj, start| {
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, hj, .{});
-        var it = (try obj(v)).iterator();
+        var it = (obj(v) catch return error.BadIndex).iterator();
         while (it.next()) |kv| {
             const name = kv.key_ptr.*;
             if (!std.mem.startsWith(u8, name, "mtp.")) continue;
-            const t = try obj(kv.value_ptr.*);
+            const t = obj(kv.value_ptr.*) catch return error.BadIndex;
             const offs = t.get("data_offsets") orelse return error.BadIndex;
             if (offs != .array or offs.array.items.len != 2) return error.BadIndex;
             const o0 = try int(offs.array.items[0]);
             const o1 = try int(offs.array.items[1]);
             if (o1 < o0) return error.BadIndex;
             if (std.mem.indexOfAny(u8, name, "\"\\") != null) return error.BadIndex; // it goes into JSON as is
+            const len = o1 - o0;
+            const end = std.math.add(u64, at, len) catch return error.BadIndex;
+            const from = std.math.add(u64, start, o0) catch return error.BadIndex;
+            const dtype = str(t.get("dtype")) catch return error.BadIndex;
             if (pieces.items.len > 0) try hdr.append(a, ',');
-            try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, try str(t.get("dtype")) });
+            try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, dtype });
             const shape = t.get("shape") orelse return error.BadIndex;
             if (shape != .array) return error.BadIndex;
             for (shape.array.items, 0..) |d, i| try hdr.print(a, "{s}{d}", .{ if (i > 0) "," else "", try int(d) });
-            try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ at, at + o1 - o0 });
-            try pieces.append(a, .{ .name = name, .shard = shard, .from = start + o0, .len = o1 - o0, .to = at });
-            at += o1 - o0;
+            try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ at, end });
+            try pieces.append(a, .{ .name = name, .shard = shard, .from = from, .len = len, .to = at });
+            at = end;
         }
     }
     try hdr.append(a, '}');
@@ -194,4 +198,23 @@ test "the MTP plan keeps only mtp tensors, back to back, with a padded header" {
     try std.testing.expectEqual(@as(u64, 12), pieces.items[1].to);
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, std.mem.trimEnd(u8, hdr, " "), .{});
     try std.testing.expectEqual(@as(i64, 12), v.object.get("mtp.b").?.object.get("data_offsets").?.array.items[0].integer);
+}
+
+test "pull_mtp: a malformed tensor header is an error, not a panic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad = [_][]const u8{
+        "{\"mtp.a\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[10,4]}}",
+        "{\"mtp.a\":{\"dtype\":\"BF16\",\"shape\":[2]}}",
+        "{\"mtp.a\":5}",
+        "{\"mtp.a\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0]}}",
+        "{\"mtp.a\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[-1,4]}}",
+        // three 2^63-1 byte tensors: the running total overflows u64 on the third
+        "{\"mtp.a\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,9223372036854775807]},\"mtp.b\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,9223372036854775807]},\"mtp.c\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,9223372036854775807]}}",
+    };
+    for (bad) |h| {
+        var pieces: std.ArrayList(Piece) = .empty;
+        try std.testing.expectError(error.BadIndex, plan(a, &.{"s1"}, &.{h}, &.{100}, &pieces));
+    }
 }

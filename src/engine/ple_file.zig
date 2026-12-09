@@ -107,7 +107,10 @@ pub fn path(a: std.mem.Allocator, dir: []const u8, fp: u64, codec: ?rowq.Codec) 
 pub fn use(a: std.mem.Allocator, p: *ple.Ple, bytes: []const u8, want: Header) !void {
     if (bytes.len < header_size) return error.Mismatch;
     const h = read(bytes) orelse return error.Mismatch;
-    if (!h.sameRows(want) or h.pending != 0 or bytes.len != h.fileBytes()) return error.Mismatch;
+    if (!h.sameRows(want) or h.pending != 0) return error.Mismatch;
+    // n_hot is not in sameRows: bound it by the file before fileBytes multiplies it
+    if (h.row_dim != 0 and h.n_hot > bytes.len / (2 * h.row_dim)) return error.Mismatch;
+    if (bytes.len != h.fileBytes()) return error.Mismatch;
     const per = h.rows_per_shard * h.row_bytes;
     const body = bytes[header_size..];
     if (h.codec == 0) {
@@ -134,4 +137,19 @@ pub fn use(a: std.mem.Allocator, p: *ple.Ple, bytes: []const u8, want: Header) !
     p.tables = ts;
     p.shards = &.{};
     p.recode = null;
+}
+
+test "ple_file: a forged n_hot that wraps the size check is Mismatch" {
+    // 64 rows of 64 bytes: the file is past the 4 KiB header, so use gets to the size check
+    const want: Header = .{ .codec = 1, .enc = 0, .fingerprint = 1, .n_shards = 1, .rows_per_shard = 64, .row_dim = 256, .row_bytes = 64 };
+    var h = want;
+    h.n_hot = (1 << 55) - 1; // n_hot * 2 * row_dim wraps to -512 in u64
+    // header + rows, less the 512 bytes the wrapped n_hot term would take off
+    const len = header_size + want.rows() * want.row_bytes - 512;
+    const buf = try std.testing.allocator.alloc(u8, len);
+    defer std.testing.allocator.free(buf);
+    @memset(buf, 0);
+    @memcpy(buf[0..@sizeOf(Header)], std.mem.asBytes(&h));
+    var p: ple.Ple = undefined;
+    try std.testing.expectError(error.Mismatch, use(std.testing.allocator, &p, buf, want));
 }

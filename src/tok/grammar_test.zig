@@ -89,6 +89,28 @@ const tools_json =
     \\ {"type":"function","function":{"name":"free"}}]
 ;
 
+test "grammar: a literal of 70000 bytes is matched to its end" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try a.alloc(u8, 70000);
+    @memset(body, 'A');
+    const sch = try std.fmt.allocPrint(a, "{{\"type\":\"string\",\"const\":\"{s}\"}}", .{body});
+    const g = try schema.fromSchema(a, try parse(a, sch));
+    var s = grammar.jsonRoot();
+    try testing.expect(grammar.step(&g, &s, '"'));
+    for (0..body.len) |i| {
+        if (!grammar.step(&g, &s, 'A')) {
+            std.debug.print("rejected byte {d} of the literal\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(grammar.step(&g, &s, '"'));
+    try testing.expect(grammar.canEnd(&g, &s));
+    // the literal is complete: nothing more is accepted
+    try testing.expect(!grammar.step(&g, &s, '"'));
+}
+
 test "tool calls: names, parameters, typed values, raw text" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

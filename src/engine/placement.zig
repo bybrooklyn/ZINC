@@ -291,8 +291,10 @@ pub fn parseSize(s: []const u8) ?u64 {
     };
     const num = if (unit == 0) s else s[0 .. s.len - 1];
     const f = std.fmt.parseFloat(f64, num) catch return null;
-    if (f < 0 or f > 1 << 50) return null;
-    return @intFromFloat(f * (if (unit == 0) MiB else unit));
+    const bytes = f * (if (unit == 0) MiB else unit);
+    // (written so that NaN fails too; the whole range of u64 fits, not just 2^50 of the unit)
+    if (!(f >= 0 and bytes < 0x1p64)) return null;
+    return @intFromFloat(bytes);
 }
 
 const t = std.testing;
@@ -416,6 +418,16 @@ test "mirror capacity follows attn_dev's growth; sizes parse" {
     try t.expectEqual(@as(?u64, 512 * MiB), parseSize("512M"));
     try t.expectEqual(@as(?u64, 4096 * MiB), parseSize("4096"));
     try t.expectEqual(@as(?u64, null), parseSize("x"));
+}
+
+test "parseSize refuses what does not fit in u64 bytes (and NaN) instead of converting it" {
+    try t.expectEqual(@as(?u64, null), parseSize("nan"));
+    try t.expectEqual(@as(?u64, null), parseSize("-1G"));
+    try t.expectEqual(@as(?u64, null), parseSize("inf"));
+    try t.expectEqual(@as(?u64, null), parseSize("20000000000G")); // 2e10 GiB = 2.1e19 bytes
+    try t.expectEqual(@as(?u64, null), parseSize("20000000000000")); // 2e13 MiB
+    try t.expectEqual(@as(?u64, null), parseSize("17179869184G")); // 2^34 GiB = 2^64 bytes
+    try t.expectEqual(@as(?u64, ((1 << 34) - 1) * GiB), parseSize("17179869183G"));
 }
 
 test "the line names every decision" {

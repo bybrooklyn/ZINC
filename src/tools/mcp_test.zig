@@ -143,7 +143,7 @@ test "mcp http: session, SSE with pagination, server ping, expiry re-init, timeo
     defer srv.stop();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{srv.port});
     defer a.free(url);
-    const c = try mcp.Client.start(a, t.io, .{ .name = "web", .url = url, .timeout_ms = 500 });
+    const c = try mcp.Client.start(a, t.io, .{ .name = "web", .url = url, .timeout_ms = 10_000 });
     var stopped = false;
     defer if (!stopped) c.stop();
     try t.expectEqualStrings("2025-03-26", c.version);
@@ -159,6 +159,9 @@ test "mcp http: session, SSE with pagination, server ping, expiry re-init, timeo
     srv.expire = true;
     try expectCall(c, "again", "{}", "http again", false);
     try t.expectEqualStrings("s2", c.t.http.session.?);
+    // only the call that is meant to time out gets a short deadline; the others must not, or a
+    // loaded machine times out a call that was merely slow to be scheduled
+    c.cfg.timeout_ms = 500;
     try t.expectError(error.Timeout, c.call("sleep", "{}"));
     try t.expectEqual(@as(u32, 0), srv.bad);
     c.cfg.timeout_ms = 10_000;

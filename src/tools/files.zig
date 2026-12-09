@@ -169,8 +169,8 @@ pub const Store = struct {
         while (try it.next()) |e| {
             if (e.kind != .file) continue;
             if (names.items.len >= s.max_entries) return error.TooManyFiles;
+            if (e.size > s.max_unpack - total) return error.TooLarge;
             total += e.size;
-            if (total > s.max_unpack) return error.TooLarge;
             var w: std.Io.Writer.Allocating = .init(a);
             try it.streamRemaining(e, &w.writer);
             const clean = cleanPath(a, e.name) catch continue;

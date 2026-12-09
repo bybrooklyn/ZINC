@@ -56,3 +56,42 @@ test "a symlink run_code left in the workspace does not lead out" {
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "made", .{}));
     try testing.expectEqualStrings("key", try tmp.dir.readFileAlloc(testing.io, "secret", a, .limited(10)));
 }
+
+/// A ustar header block: name, octal size, type flag, magic, and a valid checksum.
+fn tarHeader(buf: *[512]u8, name: []const u8, size: u64, typeflag: u8) void {
+    @memset(buf, 0);
+    @memcpy(buf[0..name.len], name);
+    @memcpy(buf[100..107], "0000644");
+    _ = std.fmt.bufPrint(buf[124..136], "{o:0>11}\x00", .{size}) catch unreachable;
+    buf[156] = typeflag;
+    @memcpy(buf[257..263], "ustar\x00");
+    @memcpy(buf[263..265], "00");
+    @memset(buf[148..156], ' ');
+    var sum: u32 = 0;
+    for (buf) |b| sum += b;
+    _ = std.fmt.bufPrint(buf[148..154], "{o:0>6}", .{sum}) catch unreachable;
+    buf[154] = 0;
+    buf[155] = ' ';
+}
+
+test "files: a tar entry that claims 2^64-512 bytes is TooLarge, not an overflow" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try tmpStore(a, &tmp);
+
+    // a.txt (512 bytes, so total is 512), a PAX header whose size record is 2^64-512 (std.tar overflows on anything larger), b.txt (size 0 in its header), two zero blocks
+    var tar = std.mem.zeroes([3584]u8);
+    tarHeader(tar[0..512], "a.txt", 512, '0');
+    tar[512] = 'x';
+    tarHeader(tar[1024..1536], "pax", 29, 'x');
+    const rec = "29 size=18446744073709551104\n";
+    comptime std.debug.assert(rec.len == 29);
+    @memcpy(tar[1536 .. 1536 + rec.len], rec);
+    tarHeader(tar[2048..2560], "b.txt", 0, '0');
+
+    const saved = try s.save(a, "x.tar", &tar);
+    try testing.expectError(error.TooLarge, s.attachBlock(a, null, "c1", saved.id));
+}
