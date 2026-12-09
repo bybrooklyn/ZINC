@@ -106,7 +106,7 @@ run() {
     key=
     [ "$lane" = ember ] && key=$(jq -r '.openrouter.key' "$HOME/.pi/agent/auth.json")
     start=$(date +%s)
-    (cd "$wt" && OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
+    (cd "$wt" && PATH="$scratch/agent-lanes/bin-guard:$PATH" OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
         --model "$model" "$(cat "$traces/brief.md")") || { rc=$?; echo "pi exited with $rc"; }
     echo "job time: $(( $(date +%s) - start )) s"
     # free-tier quota (1,000 requests a day): say so plainly, so the job can move to another lane
@@ -115,6 +115,10 @@ run() {
     if [ -s "$logs/$job.commit" ] && [ -n "$(git -C "$wt" status --porcelain)" ]; then
         sed -i '1{n;/^[[:space:]]*$/!{x;p;x}}' "$logs/$job.commit"   # a blank line after the subject
         cp "$logs/$job.commit" "$traces/commit.txt"
+        # never commit unresolved conflicts (a job once popped another job's stash into its tree)
+        if [ -n "$(git -C "$wt" ls-files -u)" ] || git -C "$wt" grep -qE '^(<<<<<<<|>>>>>>>) ' -- . 2>/dev/null; then
+            echo "NOT COMMITTED: unresolved merge conflicts in the worktree (see git status)"; exit 0
+        fi
         git -C "$wt" add -A
         git -C "$wt" -c user.name=bybrooklyn -c user.email="$(git -C "$root" config user.email)" \
             commit -q -s -F "$logs/$job.commit" && echo "committed: $(git -C "$wt" log --oneline -1)"
