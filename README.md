@@ -29,8 +29,8 @@ Today is measured on that machine, desktop running. Each target gets a measured 
 |---|---|---|
 | Decode | 80+ tok/s | 100-140 tok/s |
 | Decode, code, with MTP | 80+ tok/s | 160-220 tok/s |
-| Prefill, 8K tokens | ~2,000 tok/s | 5,000-8,000 tok/s |
-| First token, short prompt | 0.3 s | 0.1 s |
+| Prefill, 8K tokens | ~2,600 tok/s | 5,000-8,000 tok/s |
+| First token, short prompt | 0.2 s | 0.1 s |
 | Expert quality, KL vs BF16 | 0.0675 | 0.040 |
 | 16 GB RAM PC | runs, `--lite` | faster |
 
@@ -41,7 +41,7 @@ A token is the GPU reading the trunk, the CPU reading 8 experts a layer from RAM
 
 - **Decode** (limit ~200 tok/s). A 4-bit trunk halves the GPU's read and frees VRAM. The freed VRAM holds more experts (replays of real routing hit 69% with a 3.1 GB cache), so most expert reads move from RAM to the GPU. Tighter experts and one GPU graph a token do the rest. The limit is reading even a 4-bit trunk once a token.
 - **MTP.** Drafts get 3.3-3.5 tokens accepted a round on code and math, 1.8 on prose, and one trunk read checks all of them. The draft head costs 9.8 ms and has to get under 1 ms.
-- **Prefill** (limit ~15,000 tok/s). Chunks of up to 16K tokens, attention on the GPU, int8 tensor cores. The new kernels already do 1,900-3,100 tok/s in synthetic tests with small chunks. The limit is the tensor cores. Prefill is also the wait for the first token: a 32K prompt at 2,000 tok/s is about 16 s, and the target is 4-7 s.
+- **Prefill** (limit ~15,000 tok/s). Chunks of up to 16K tokens, attention on the GPU, int8 tensor cores. The new kernels already do 1,900-3,100 tok/s in synthetic tests with small chunks. The limit is the tensor cores. Prefill is also the wait for the first token: a 32K prompt at 2,600 tok/s is about 12 s, and the target is 4-7 s.
 - **Quality.** GPTQ with rotation at ~3.5 bits a weight; a calibration corpus balanced across prose, code and math is next. Details and history: [docs/22](docs/22-roadmap-status.md).
 - **`--lite`** keeps the busiest experts in 8 GB of RAM and reads the rest from the SSD.
 
