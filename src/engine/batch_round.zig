@@ -38,12 +38,13 @@ pub const bank = 200;
 const max_graph_rows = 16;
 
 pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, streams: ?[]f32) !void {
+    if (items.len > bd_zig.max_streams) return error.TooManyStreams;
     const c = &m.cfg;
     const d = b.d;
     const gpu = d.gpu;
     try b.quiesce();
     var n: usize = 0;
-    var slots: [64]*Slot = undefined;
+    var slots: [bd_zig.max_streams]*Slot = undefined;
     for (items, 0..) |it, i| {
         for (it.tokens) |t| if (t >= c.vocab_size) return error.TokenOutOfRange;
         const s = b.find(it.st) orelse return error.NotAttached;
@@ -70,6 +71,8 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     errdefer for (ss) |s| if (s.ga) |a| {
         a.stale = true;
     };
+    // a GPU PLE step may hold a stream's rings in VRAM: save/plePart below read the host
+    for (items) |it| try d.plePull(it.st);
     for (items, ss) |it, s| if (s.len > 1) try save(b, m, it.st, s);
     for (ss) |s| {
         if (s.ga == null) b.cpu_rows += s.len else b.mirror_rows += s.len;
