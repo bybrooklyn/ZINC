@@ -24,6 +24,10 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
 /// Greedy completion from the original safetensors weights or a ZIR package.
 /// With --user, --think caps the thinking (think_level.zig; default auto) within --max-tokens.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    return runWith(io, gpa, args, out, null);
+}
+
+fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, lookup_adapt: ?bool) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -156,6 +160,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
     if (lookup_depth > 0 and dflash_dir == null and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
         session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
+        session.lookup.?.adapt = lookup_adapt;
     }
 
     engine.startup.mark("mtp+tokenizer");
@@ -501,7 +506,7 @@ test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" 
     var speculative: std.Io.Writer.Allocating = .init(gpa);
     defer speculative.deinit();
     try testing.expectEqual(@as(u8, 0), try run(io, gpa, &(args ++ .{ "--spec", "0" }), &plain.writer));
-    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &speculative.writer));
+    try testing.expectEqual(@as(u8, 0), try runWith(io, gpa, &args, &speculative.writer, false));
 
     const profile = "\nprefill breakdown: ";
     const plain_end = std.mem.indexOf(u8, plain.written(), profile) orelse return error.MissingTiming;
@@ -510,9 +515,14 @@ test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" 
 
     try testing.expect(std.mem.indexOf(u8, plain.written(), "\nspeculative: ") == null);
 
+    const drafted_key = " rounds, ";
+    const stats = std.mem.indexOf(u8, speculative.written()[spec_end..], drafted_key) orelse return error.MissingSpecStats;
+    const drafted = speculative.written()[spec_end + stats + drafted_key.len ..];
+    const end = std.mem.indexOfScalar(u8, drafted, ' ') orelse return error.MissingSpecStats;
+    try testing.expect(try std.fmt.parseInt(u64, drafted[0..end], 10) > 0);
     const accepted_key = " drafted, ";
-    const stats = std.mem.indexOf(u8, speculative.written()[spec_end..], accepted_key) orelse return error.MissingSpecStats;
-    const accepted = speculative.written()[spec_end + stats + accepted_key.len ..];
-    const end = std.mem.indexOfScalar(u8, accepted, ' ') orelse return error.MissingSpecStats;
-    try testing.expect(try std.fmt.parseInt(u64, accepted[0..end], 10) > 0);
+    const acc_at = std.mem.indexOf(u8, speculative.written()[spec_end..], accepted_key) orelse return error.MissingSpecStats;
+    const accepted = speculative.written()[spec_end + acc_at + accepted_key.len ..];
+    const acc_end = std.mem.indexOfScalar(u8, accepted, ' ') orelse return error.MissingSpecStats;
+    try testing.expect(try std.fmt.parseInt(u64, accepted[0..acc_end], 10) > 0);
 }

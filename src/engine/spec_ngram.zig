@@ -191,6 +191,8 @@ pub const Lookup = struct {
     index: Index,
     depth: AdaptiveDepth,
     recycle: bool = false,
+    /// Overrides spec.adaptDefault() (tests pin the fixed depth without the environment).
+    adapt: ?bool = null,
     next: std.ArrayList(u32) = .empty, // [token] its last top successor, none: not seen
     recycled: u64 = 0, // proposals that came from it
 
@@ -236,7 +238,7 @@ pub const Lookup = struct {
             .drafter = .{ .ctx = self, .propose = propose, .prompt = prompt, .observe = observe, .rows = if (self.recycle) rows else null },
             .max_draft = self.depth.max_depth,
             .min_accept = 0.4,
-            .adapt = spec.adaptDefault(),
+            .adapt = self.adapt orelse spec.adaptDefault(),
         };
     }
 
