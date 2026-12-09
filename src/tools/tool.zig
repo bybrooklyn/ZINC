@@ -45,6 +45,9 @@ pub const Ctx = struct {
     /// loop merges each result into it after (Cites.merge, in call order).
     turn: ?*const Cites = null,
     local: Cites = .{},
+    /// The registry this call runs in (loop sets it): a handler that loads
+    /// deferred tools (tool_search) marks them loaded here, per turn.
+    reg: ?*const Registry = null,
 
     /// This call's own numbering, from first_source (one number per page within the call).
     pub fn table(c: *Ctx) *Cites {
@@ -52,6 +55,8 @@ pub const Ctx = struct {
         return &c.local;
     }
 };
+
+pub const stub_schema = "{\"type\":\"object\",\"additionalProperties\":true}";
 
 pub const Tool = struct {
     name: []const u8,
@@ -64,6 +69,14 @@ pub const Tool = struct {
     untrusted: bool = false,
     /// Never asks for approval, in any mode (web_search, fetch_url). Still logged and untrusted.
     free: bool = false,
+    /// Deferred (lazy) MCP tool: only a stub (name + one line) is in the
+    /// prompt head until `tool_search` loads it; then its full schema joins
+    /// as an append (prompts re-render this tail, never the head).
+    deferred: bool = false,
+    /// A loaded deferred tool (its full schema is in the tail).
+    loaded: bool = false,
+    /// The same tool's full schema, used once `loaded` (else `schema`, the stub).
+    full_schema: []const u8 = "",
     ctx: ?*anyopaque = null,
     call: *const fn (t: *const Tool, c: *Ctx, args: std.json.ObjectMap) anyerror!Result,
 };
@@ -86,19 +99,51 @@ pub const Registry = struct {
     }
 
     /// The tools in the OpenAI shape, parsed into `arena` (for the prompt and the grammar).
+    /// Deferred tools render as stubs (name + one line, open schema) until loaded:
+    /// the head's bytes never change when one loads — `tail()` appends its real
+    /// schema after everything already sent.
     pub fn values(r: *const Registry, arena: std.mem.Allocator) ![]std.json.Value {
         const out = try arena.alloc(std.json.Value, r.list.items.len);
-        for (r.list.items, out) |t, *v| {
-            var f: std.json.ObjectMap = .empty;
-            try f.put(arena, "name", .{ .string = t.name });
-            try f.put(arena, "description", .{ .string = t.description });
-            try f.put(arena, "parameters", try std.json.parseFromSliceLeaky(std.json.Value, arena, t.schema, .{}));
-            var o: std.json.ObjectMap = .empty;
-            try o.put(arena, "type", .{ .string = "function" });
-            try o.put(arena, "function", .{ .object = f });
-            v.* = .{ .object = o };
-        }
+        for (r.list.items, out) |t, *v| v.* = try value(arena, t);
         return out;
+    }
+    fn value(arena: std.mem.Allocator, t: Tool) !std.json.Value {
+        var f: std.json.ObjectMap = .empty;
+        try f.put(arena, "name", .{ .string = t.name });
+        try f.put(arena, "description", .{ .string = t.description });
+        const schema = if (t.deferred) stub_schema else t.schema;
+        try f.put(arena, "parameters", try std.json.parseFromSliceLeaky(std.json.Value, arena, schema, .{}));
+        var o: std.json.ObjectMap = .empty;
+        try o.put(arena, "type", .{ .string = "function" });
+        try o.put(arena, "function", .{ .object = f });
+        return .{ .object = o };
+    }
+    /// The append-only tail: full values of deferred tools just loaded. Bytes
+    /// already rendered for the head never change; the new entries simply
+    /// extend the list (each uses its real name and full schema).
+    pub fn tail(r: *const Registry, arena: std.mem.Allocator) ![]std.json.Value {
+        var out: std.ArrayList(std.json.Value) = .empty;
+        for (r.list.items) |t| if (t.deferred and t.loaded) try out.append(arena, try valueFull(arena, t));
+        return out.items;
+    }
+    fn valueFull(arena: std.mem.Allocator, t: Tool) !std.json.Value {
+        var f: std.json.ObjectMap = .empty;
+        try f.put(arena, "name", .{ .string = t.name });
+        try f.put(arena, "description", .{ .string = t.description });
+        const schema = if (t.full_schema.len > 0) t.full_schema else t.schema;
+        try f.put(arena, "parameters", try std.json.parseFromSliceLeaky(std.json.Value, arena, schema, .{}));
+        var o: std.json.ObjectMap = .empty;
+        try o.put(arena, "type", .{ .string = "function" });
+        try o.put(arena, "function", .{ .object = f });
+        return .{ .object = o };
+    }
+    /// Mark one of this registry's tools loaded (a fresh list, so a turn's
+    /// registry never changes another turn's); returns the new tail.
+    pub fn markLoadedInto(r: *Registry, a: std.mem.Allocator, name: []const u8) ![]std.json.Value {
+        for (r.list.items) |*t| if (t.deferred and std.mem.eql(u8, t.name, name)) {
+            t.loaded = true;
+        };
+        return r.tail(a);
     }
 };
 

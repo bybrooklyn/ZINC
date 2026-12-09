@@ -516,7 +516,8 @@ var vram_cap: u64 = 0;
 /// registers their tools; one that fails to start is reported and has no tools.
 fn startMcp(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, data: []const u8, reg: *tools.tool.Registry, slot: *?tools.builtins.mcp.Manager, out: *std.Io.Writer) !void {
     const mcp = tools.builtins.mcp;
-    const cfgs = try mcp.config.load(arena, io, try std.fmt.allocPrint(arena, "{s}/mcp.json", .{data}));
+    const user = try mcp.config.load(arena, io, try std.fmt.allocPrint(arena, "{s}/mcp.json", .{data}));
+    const cfgs = try mcp.config.withProject(arena, io, user);
     if (cfgs.len == 0) return;
     slot.* = try mcp.Manager.init(gpa, io, cfgs);
     const m = &slot.*.?;

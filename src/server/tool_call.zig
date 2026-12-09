@@ -30,7 +30,8 @@ fn declaredType(tools: ?Value, name: []const u8, key: []const u8) ?[]const u8 {
         const n = field(f, "name") orelse continue;
         if (n != .string or !std.mem.eql(u8, n.string, name)) continue;
         const schema = field(f, "parameters") orelse field(f, "input_schema");
-        const ty = field(field(field(schema, "properties"), key), "type") orelse return null;
+        const ps = field(schema, "properties") orelse continue; // a stub (lazy MCP): keep looking
+        const ty = field(field(ps, key), "type") orelse continue;
         switch (ty) {
             .string => |s| return s,
             .array => |alts| { // e.g. ["string", "null"]: a string wins, else the first

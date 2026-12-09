@@ -133,7 +133,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
-    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io) };
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg };
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
     try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv }, sink);
@@ -199,6 +199,7 @@ const Gen = struct {
     images: []const Image,
     gp: http.ReqGenParams,
     fd: ?std.c.fd_t,
+    reg: ?*const tools.tool.Registry = null,
     thinking: bool,
     seed: u64,
     n: u64 = 0,
@@ -206,6 +207,16 @@ const Gen = struct {
 
     fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const g: *Gen = @ptrCast(@alignCast(ctx));
+        // Refresh the offered tools from their registry: loading a deferred
+        // tool appends its full schema after the head (the head itself is
+        // unchanged), so the grammar and the parser see the real schema.
+        if (g.reg) |reg| {
+            const tail = reg.tail(a) catch &.{};
+            var offered: std.ArrayList(Value) = .empty;
+            offered.appendSlice(a, g.tools) catch {};
+            for (tail) |tv| offered.append(a, tv) catch {};
+            g.tools = offered.items;
+        }
         const lm = try http.sessionFor(g.cfg, prompt, g.images);
         defer http.doneWith(g.cfg);
         defer lm.images = &.{};

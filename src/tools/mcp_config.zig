@@ -40,6 +40,8 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
         if (o.get("args")) |x| if (x == .array) for (x.array.items) |e| if (e == .string) try args.append(a, e.string);
         const en = o.get("enabled");
         const to = o.get("timeout_ms");
+        const ex = str(o, "exposure");
+
         try out.append(a, .{
             .name = name,
             .command = str(o, "command"),
@@ -49,6 +51,7 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
             .headers = try headerKvs(a, o.get("headers")),
             .enabled = en == null or en.? != .bool or en.?.bool,
             .timeout_ms = if (to != null and to.? == .integer and to.?.integer > 0) @intCast(@min(to.?.integer, 600_000)) else 60_000,
+            .exposure = if (ex != null and std.mem.eql(u8, ex.?, "direct")) .direct else .deferred,
         });
     }
     return out.items;
@@ -58,6 +61,25 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
 pub fn load(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]mcp.Config {
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return &.{};
     return parse(a, raw);
+}
+
+/// The project file merged over the user's servers: a `<cwd>/.zinc/mcp.json` may only
+/// flip a named server's `enabled`/`exposure` (never add one, never change its
+/// command/url/env/headers — a repo must not inject commands or credentials).
+pub fn withProject(a: std.mem.Allocator, io: std.Io, user: []const mcp.Config) ![]mcp.Config {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, ".zinc/mcp.json", a, .limited(1 << 20)) catch {
+        const copy = try a.alloc(mcp.Config, user.len);
+        @memcpy(copy, user);
+        return copy;
+    };
+    const proj = try parse(a, raw);
+    const out = try a.alloc(mcp.Config, user.len);
+    @memcpy(out, user);
+    for (proj) |p| for (out) |*o| if (std.mem.eql(u8, o.name, p.name)) {
+        o.enabled = p.enabled;
+        o.exposure = p.exposure;
+    };
+    return out;
 }
 
 test "mcp.json: servers parsed, bad entries skipped" {

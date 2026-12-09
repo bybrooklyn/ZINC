@@ -338,7 +338,7 @@ pub fn fromTools(a: std.mem.Allocator, tools: []const Value, only: ?[]const u8) 
         const n = field(f, "name") orelse continue;
         if (n != .string) continue;
         if (only) |o| if (!std.mem.eql(u8, o, n.string)) continue;
-        if (g.tools.items.len == 64) return error.TooManyTools;
+        if (g.tools.items.len == 64) break;
         const schema = field(f, "parameters") orelse field(f, "input_schema");
         var c: Compiler = .{ .a = a, .g = &g, .root = schema orelse .null };
         const ps = field(schema, "properties");

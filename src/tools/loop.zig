@@ -211,10 +211,21 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
 
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
         var client: std.ArrayList(Call) = .empty;
+        // Argument typing sees the registry's current tail too (a deferred tool
+        // loaded by tool_search in an earlier step has its real schema there).
+        var offered_tools = turn.tools;
+        if (env.reg.tail(a)) |tail| {
+            if (tail.len > 0) {
+                var merged: std.ArrayList(Value) = .empty;
+                if (turn.tools) |tt| if (tt == .array) try merged.appendSlice(a, tt.array.items);
+                try merged.appendSlice(a, tail);
+                offered_tools = .{ .array = std.json.Array.fromOwnedSlice(a, merged.items) };
+            }
+        } else |_| {}
         for (r.calls) |raw| {
-            const p = try tool_call.parse(a, raw, turn.tools);
+            const p = try tool_call.parse(a, raw, offered_tools);
             // only built-ins this turn offered: without the grammar a page could name any
-            if (env.reg.find(p.name) != null and offered(turn.tools, p.name)) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
+            if (env.reg.find(p.name) != null and offered(offered_tools, p.name)) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }
         if (client.items.len > 0) { // the client's tools: back to it (built-ins beside them wait)
             for (client.items) |c| try out.send(.{ .client_call = .{ .name = c.name, .arguments = c.arguments } });
@@ -319,7 +330,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .summary = start }, .{}) });
     std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
     const t0 = nowMs();
-    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites };
+    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg };
     const raw: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
     const res = try tool.intoTurn(&o.cites, a, raw); // one number per page across the turn
     const text = try tool.clip(a, res.text, env.tenv.max_result);

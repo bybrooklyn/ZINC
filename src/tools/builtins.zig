@@ -111,17 +111,75 @@ fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
 }
 
 /// Register the manager's tools, already named mcp__<server>__<tool> (manual mode asks). Names and schemas live in `arena`.
+/// A server whose `exposure` is `deferred` registers as stubs plus the one
+/// fixed `tool_search` tool (its description never changes, so the prompt
+/// head stays byte-stable); if the whole catalog is small, everything
+/// registers direct, as before. Call `addToolSearch` with the manager to add
+/// the search tool explicitly (addMcpLazy does).
 pub fn addMcp(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !void {
     const defs = try m.listTools();
-    defer mcp.freeTools(m.a, defs);
-    for (defs) |d| try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, d.description), .schema = try arena.dupe(u8, if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}"), .verb = "Calling", .untrusted = true, .ctx = m, .call = mcpCall });
+    const defer_all = mcp.manager.shouldDefer(defs);
+    for (defs) |d| {
+        const def = m.exposureOf(d.name) == .deferred and defer_all;
+        const full = if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}";
+        try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, if (def) try mcp.manager.oneLine(arena, d.description) else d.description), .schema = try arena.dupe(u8, if (def) tool.stub_schema else full), .full_schema = try arena.dupe(u8, full), .verb = "Calling", .untrusted = true, .deferred = def, .ctx = m, .call = mcpCall });
+    }
 }
 
 fn mcpCall(t: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const m: *mcp.Manager = @ptrCast(@alignCast(t.ctx.?));
     const r = try m.call(t.name, try std.json.Stringify.valueAlloc(c.arena, std.json.Value{ .object = args }, .{}));
     defer r.deinit(m.a);
-    return .{ .ok = !r.is_error, .text = try c.arena.dupe(u8, try tool.clip(c.arena, r.text, c.env.max_result)), .summary = if (r.is_error) "Error" else "Done" };
+    return .{ .ok = !r.is_error, .text = try capText(c, r.text), .summary = if (r.is_error) "Error" else "Done" };
+}
+
+/// Cap an MCP result at the environment's limit, keeping the full text in the
+/// conversation workspace (readable back with `read_file`) when it was cut.
+fn capText(c: *Ctx, full: []const u8) ![]const u8 {
+    const max = c.env.max_result;
+    if (full.len <= max) return c.arena.dupe(u8, full);
+    const name = "mcp-output.txt";
+    if (c.env.store) |store| store.writeWorkspace(c.arena, c.conversation, name, full) catch {};
+    const head_n = max * 3 / 4;
+    var h = head_n;
+    while (h > 0 and (full[h] & 0xC0) == 0x80) h -= 1;
+    const tail_n = max - head_n;
+    var t0 = full.len - tail_n;
+    while (t0 < full.len and (full[t0] & 0xC0) == 0x80) t0 += 1;
+    const note = try std.fmt.allocPrint(c.arena, "\n[... truncated: {d} of {d} bytes shown; full output saved to {s} - read it with read_file]", .{ max, full.len, name });
+    return std.fmt.allocPrint(c.arena, "{s}\n{s}\n{s}", .{ full[0..h], note, full[t0..] });
+}
+
+/// `tool_search {query, limit}`: load deferred tools. Fixed name, description
+/// and schema, so the head's bytes never change as servers connect.
+pub fn addToolSearch(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !void {
+    try reg.add(.{ .name = mcp.manager.search_tool, .description = mcp.manager.search_description, .schema = mcp.manager.search_schema, .verb = "Searching tools for", .subject = "query", .ctx = m, .call = toolSearch });
+    _ = arena;
+}
+
+fn toolSearch(t: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
+    const m: *mcp.Manager = @ptrCast(@alignCast(t.ctx.?));
+    const q = need(args, "query") catch return .{ .ok = false, .text = "error: tool_search needs a query", .summary = "No query" };
+    const lim64 = tool.int(args, "limit") orelse 5;
+    const lim: usize = @intCast(@max(1, @min(lim64, 8)));
+    const hits = try m.search(q, lim);
+    defer m.a.free(hits);
+    if (c.reg) |r| {
+        const rg: *tool.Registry = @constCast(r);
+        for (hits) |h| _ = rg.markLoadedInto(c.arena, h.name) catch {};
+    }
+    var w: std.Io.Writer.Allocating = .init(c.arena);
+    try w.writer.print("Loaded {d} tool(s). You may now call them:\n", .{hits.len});
+    for (hits) |h| try w.writer.print("\n{s} - {s}\n{s}", .{ h.name, h.description, h.schema_json });
+    if (hits.len == 0) {
+        try w.writer.writeAll("No matching tools found. Try a broader query.");
+        if (m.loadedNames().len > 0) {
+            try w.writer.writeAll(" Tools already loaded:");
+            for (m.loadedNames()) |n| try w.writer.print(" {s}", .{n});
+        }
+        try w.writer.writeAll("\n");
+    }
+    return .{ .text = w.written(), .summary = try std.fmt.allocPrint(c.arena, "{d} tool(s) loaded", .{hits.len}) };
 }
 
 test {
