@@ -191,11 +191,39 @@ fn writeRound(j: *std.json.Stringify, a: std.mem.Allocator, content: []const u8,
     }
 }
 
-/// The stored reply as the messages before the next prompt: one assistant reply per
-/// round that made calls (its `content_parts[k]` text, that round's calls, then the
-/// tool results), then the final answer (the last part). Without `content_parts`
-/// (legacy), the old shape: one empty-content tool_calls message, then the answer;
-/// the caller writes the final message itself.
+/// A step's round, clamped to the last reply (steps run before the first reply, or by a final
+/// reply that was cut off, share the round of the reply they ride with).
+fn roundOf(s: Value, last: usize) usize {
+    const rv = s.object.get("round") orelse return 0;
+    return if (rv == .integer and rv.integer >= 0) @min(@as(usize, @intCast(rv.integer)), last) else 0;
+}
+
+/// How many assistant turns `writeReply` writes for this message: one per distinct round with
+/// steps (the legacy shape without `content_parts`: one). conv_ids.splice skips that many.
+pub fn stepTurns(a: std.mem.Allocator, o: std.json.ObjectMap) usize {
+    const st = o.get("tools") orelse return 0;
+    if (st != .array) return 0;
+    var any = false;
+    for (st.array.items) |s| if (s == .object) {
+        any = true;
+        break;
+    };
+    if (!any) return 0;
+    const parts = partsOf(a, o, "content_parts") catch return 1;
+    if (parts.len == 0) return 1;
+    var seen: std.ArrayList(usize) = .empty;
+    defer seen.deinit(a);
+    for (st.array.items) |s| if (s == .object) {
+        const k = roundOf(s, parts.len - 1);
+        if (std.mem.indexOfScalar(usize, seen.items, k) == null) seen.append(a, k) catch return 1;
+    };
+    return seen.items.len;
+}
+
+/// The stored reply as the messages before the next prompt: one assistant turn per round
+/// that made calls (its `content_parts[k]` text, that round's calls, then the tool results),
+/// the last round's turn carrying no text (the caller writes the final answer itself).
+/// Without `content_parts` (legacy): one empty-content tool_calls message.
 pub fn writeReply(j: *std.json.Stringify, a: std.mem.Allocator, m: Value) !void {
     const o = m.object;
     var steps: std.ArrayList(Value) = .empty;
@@ -208,18 +236,15 @@ pub fn writeReply(j: *std.json.Stringify, a: std.mem.Allocator, m: Value) !void 
     }
     const rparts = try partsOf(a, o, "reasoning_parts");
     const last = parts.len - 1;
-    // a call round k (< last) becomes assistant(content_parts[k]) + tool_calls + tools;
-    // steps on the last round (the loop ended there) ride with the final message's round
     var k: usize = 0;
-    while (k < last) : (k += 1) {
+    while (k <= last) : (k += 1) {
         var mine: std.ArrayList(Value) = .empty;
-        for (steps.items) |s| {
-            const rv = s.object.get("round") orelse Value{ .integer = 0 };
-            const kr: usize = if (rv == .integer and rv.integer >= 0) @intCast(rv.integer) else 0;
-            if (kr == k) try mine.append(a, s);
-        }
+        for (steps.items) |s| if (roundOf(s, last) == k) try mine.append(a, s);
         if (mine.items.len == 0) continue;
-        try writeRound(j, a, parts[k], if (k < rparts.len) rparts[k] else "", mine.items);
+        // (steps on the last round: the loop ended there; its text is the final message's)
+        if (k == last) {
+            try writeRound(j, a, "", "", mine.items);
+        } else try writeRound(j, a, parts[k], if (k < rparts.len) rparts[k] else "", mine.items);
     }
 }
 
@@ -229,4 +254,52 @@ fn partsOf(a: std.mem.Allocator, o: std.json.ObjectMap, key: []const u8) ![]cons
     const res = try a.alloc([]const u8, v.array.items.len);
     for (v.array.items, res) |x, *r| r.* = if (x == .string) x.string else "";
     return res;
+}
+
+test "writeReply: a turn per call round, steps on the last round and before the first reply kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mk = struct {
+        fn msg(al: std.mem.Allocator, rounds: []const i64, nparts: usize) !Value {
+            var steps = std.json.Array.init(al);
+            for (rounds, 0..) |round, i| {
+                var s: std.json.ObjectMap = .empty;
+                try s.put(al, "id", .{ .string = try std.fmt.allocPrint(al, "c{d}", .{i}) });
+                try s.put(al, "name", .{ .string = "fetch_url" });
+                try s.put(al, "round", .{ .integer = round });
+                try s.put(al, "text", .{ .string = "page" });
+                try steps.append(.{ .object = s });
+            }
+            var parts = std.json.Array.init(al);
+            for (0..nparts) |i| try parts.append(.{ .string = try std.fmt.allocPrint(al, "p{d}", .{i}) });
+            var o: std.json.ObjectMap = .empty;
+            try o.put(al, "tools", .{ .array = steps });
+            try o.put(al, "content_parts", .{ .array = parts });
+            return .{ .object = o };
+        }
+        fn count(al: std.mem.Allocator, m: Value, needle: []const u8) !usize {
+            var aw: std.Io.Writer.Allocating = .init(al);
+            var j: std.json.Stringify = .{ .writer = &aw.writer };
+            try j.beginArray();
+            try writeReply(&j, al, m);
+            try j.endArray();
+            return std.mem.count(u8, aw.written(), needle);
+        }
+    };
+    // three generations, calls on rounds 0 and 1: two assistant turns, two tool results, no answer text
+    const three = try mk.msg(a, &.{ 0, 1 }, 3);
+    try std.testing.expectEqual(@as(usize, 2), stepTurns(a, three.object));
+    try std.testing.expectEqual(@as(usize, 2), try mk.count(a, three, "\"role\":\"assistant\""));
+    try std.testing.expectEqual(@as(usize, 2), try mk.count(a, three, "\"role\":\"tool\""));
+    try std.testing.expectEqual(@as(usize, 0), try mk.count(a, three, "p2"));
+    // a pasted URL fetched before the only reply (round 0, one part): its steps are still written
+    const pasted = try mk.msg(a, &.{0}, 1);
+    try std.testing.expectEqual(@as(usize, 1), stepTurns(a, pasted.object));
+    try std.testing.expectEqual(@as(usize, 1), try mk.count(a, pasted, "\"role\":\"tool\""));
+    // steps only on the last round (the turn was stopped there): one turn, no text of the final part
+    const cut = try mk.msg(a, &.{2}, 3);
+    try std.testing.expectEqual(@as(usize, 1), stepTurns(a, cut.object));
+    try std.testing.expectEqual(@as(usize, 1), try mk.count(a, cut, "\"role\":\"tool\""));
+    try std.testing.expectEqual(@as(usize, 0), try mk.count(a, cut, "p2"));
 }
