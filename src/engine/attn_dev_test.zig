@@ -12,6 +12,7 @@ const attn = @import("attn.zig");
 const indexer = @import("indexer.zig");
 const math = @import("math.zig");
 const nvfp4 = @import("../kv/nvfp4.zig");
+const int8kv = @import("../kv/int8kv.zig");
 const fp8 = @import("../kv/fp8.zig");
 const Rows = @import("../kv/pages.zig").Rows;
 const Config = @import("config.zig").Config;
@@ -35,6 +36,42 @@ fn encodeOnGpu(gpu: *Gpu, name: [*:0]const u8, x: []const f32, n: usize, rb: usi
     try B.launch(f, .{ @intCast(out.len / rb), 1, 1 }, .{ 128, 1, 1 }, 0, gpu.stream, &ps);
     try B.download(out, dst, gpu.stream);
     try B.syncStream(gpu.stream);
+}
+
+test "GPU int8 encoder writes the CPU's bytes" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return error.SkipZigTest; // CUDA-only kernels
+    var prng = std.Random.DefaultPrng.init(0x18);
+    const r = prng.random();
+    inline for (.{ 256, 32 }) |n| {
+        const rows = 48;
+        const rb = comptime int8kv.rowBytes(n);
+        const x = try gpa.alloc(f32, rows * n);
+        defer gpa.free(x);
+        for (0..rows) |i| {
+            const sc = std.math.pow(f32, 10, r.float(f32) * 6 - 3);
+            for (x[i * n ..][0..n]) |*v| v.* = r.floatNorm(f32) * sc;
+        }
+        @memset(x[0..n], 0);
+        x[n] = 127; // scale 2
+        x[n + 1] = 1;
+        x[n + 2] = 3;
+        x[n + 3] = 5;
+        x[2 * n + 3] = std.math.inf(f32);
+        x[2 * n + 5] = std.math.nan(f32);
+        x[3 * n + 7] = -1e30;
+        const got = try gpa.alloc(u8, rows * rb);
+        defer gpa.free(got);
+        try encodeOnGpu(gpu, "k_i8_rows", x, n, rb, got);
+        var want: [rb]u8 = undefined;
+        for (0..rows) |i| {
+            int8kv.encodeRow(x[i * n ..][0..n], &want);
+            try testing.expectEqualSlices(u8, &want, got[i * rb ..][0..rb]);
+        }
+    }
+    try testing.expect(!gpu.failed);
 }
 
 test "GPU NVFP4 and FP8 encoders write the CPU's bytes: ties, zero rows, underflow, inf, NaN" {
@@ -115,6 +152,47 @@ const Tiny = struct {
         return st;
     }
 };
+
+test "decode with int8 KV on the GPU matches the CPU int8 step on the tiny model" {
+    if (hal.vulkan() or hal.metal) return error.SkipZigTest; // CUDA-only mirror
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    const V = t.model.cfg.vocab_size;
+    const n = 86;
+    const want = try gpa.alloc(f32, n * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, n * V);
+    defer gpa.free(got);
+    var cpu = try t.run(.int8, false, want);
+    defer cpu.deinit();
+    var gst = try t.run(.int8, true, got);
+    defer gst.deinit();
+    if (t.dev.ad == null or t.dev.ad.?.cap == 0 or !t.dev.ad.?.i8) return error.SkipZigTest; // no mirror: CPU twin below still ran
+    const worst = worstRel(want, got);
+    std.debug.print("tiny decode, int8 KV, GPU attention vs CPU: worst logit error {e:.2}\n", .{worst});
+    try testing.expect(worst < 5e-4);
+    var first = true;
+    var diff: usize = 0;
+    var total: usize = 0;
+    for (cpu.layers, gst.layers) |*la, *lb| {
+        const x = &(la.attn orelse continue);
+        const y = &lb.attn.?;
+        try testing.expectEqual(@as(usize, n), y.k8.len);
+        try testing.expectEqual(@as(usize, 0), y.k.len);
+        for ([_]*const Rows{ &x.k8, &x.v8 }, [_]*const Rows{ &y.k8, &y.v8 }) |p, q| for (0..n) |i| {
+            if (first) try testing.expectEqualSlices(u8, p.row(i), q.row(i));
+            for (p.row(i), q.row(i)) |u, v| diff += @intFromBool(u != v);
+            total += p.row_bytes;
+        };
+        first = false;
+    }
+    std.debug.print("  int8 bytes that differ (later layers, rounding upstream): {d} of {d}\n", .{ diff, total });
+    try testing.expect(diff * 20 < total);
+    try testing.expect(!t.gpu.failed);
+}
 
 fn worstRel(a: []const f32, b: []const f32) f32 {
     var w: f32 = 0;
@@ -492,7 +570,85 @@ test "NVFP4 attend at the real shapes is the CPU's within rounding" {
     const n_vis = m.kb * m.gsz + n_tok - ts;
     const w = try ar.alloc(f32, m.nh * n_vis);
     const want = try ar.alloc(f32, qd);
-    attn.attend(attn.Paged(u8), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
+    attn.attend(attn.Paged(u8, .nvfp4), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
+    for (0..m.nh) |h| for (0..m.hd) |i| {
+        want[h * m.hd + i] *= math.sigmoid(proj[h * 2 * m.hd + m.hd + i]);
+    };
+    for (want, out) |p, o| try testing.expectApproxEqAbs(p, o, 1e-4 * (1 + @abs(p)));
+    try testing.expect(!gpu.failed);
+}
+
+test "int8 attend at the real shapes is the CPU's within rounding (CUDA)" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return error.SkipZigTest;
+    const m: attn_dev.Dims = .{ .nh = 16, .nkv = 2, .hd = 256, .rot = 64, .ih = 4, .D = 128, .gsz = 4, .kb = 512, .eps = 1e-6 };
+    var c: Config = undefined;
+    c.num_heads = m.nh;
+    c.num_kv_heads = m.nkv;
+    c.head_dim = m.hd;
+    c.idx_group = m.gsz;
+    var prng = std.Random.DefaultPrng.init(0x17);
+    const r = prng.random();
+    const n_tok = 2103;
+    const ng = n_tok / m.gsz;
+    const qd = m.nh * m.hd;
+    const rw = m.nkv * m.rbI8();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const kv = try ar.alloc(u8, 2 * n_tok * rw);
+    var x: [256]f32 = undefined;
+    for (0..2 * n_tok * m.nkv) |i| {
+        for (&x) |*v| v.* = r.floatNorm(f32) * (1 + @as(f32, @floatFromInt(i % 7)));
+        int8kv.encodeRow(&x, kv[i * m.rbI8() ..][0..m.rbI8()]);
+    }
+    const sel = try ar.alloc(u32, m.kb);
+    var k: usize = 0;
+    for (0..ng) |g| if (k < m.kb and r.uintLessThan(usize, ng - g) < m.kb - k) {
+        sel[k] = @intCast(g);
+        k += 1;
+    };
+    try testing.expectEqual(m.kb, k);
+    const q = try ar.alloc(f32, qd);
+    for (q) |*v| v.* = r.floatNorm(f32);
+    const proj = try ar.alloc(f32, 2 * qd);
+    for (proj) |*v| v.* = r.floatNorm(f32);
+    const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
+    defer a.deinit();
+    a.i8 = true;
+    const dk = try B.alloc(n_tok * rw);
+    defer B.free(dk);
+    const dv = try B.alloc(n_tok * rw);
+    defer B.free(dv);
+    try B.upload(dk, kv[0 .. n_tok * rw], gpu.stream);
+    try B.upload(dv, kv[n_tok * rw ..], gpu.stream);
+    try gpu.put(a.sel, @ptrCast(sel));
+    try gpu.put(a.q, q);
+    a.setMeta(n_tok);
+    try gpu.put(a.meta, a.host_meta);
+    const dp = try gpu.allocF32(proj.len);
+    defer gpu.freeDev(dp);
+    try gpu.put(dp, proj);
+    const dout = try gpu.allocF32(qd);
+    defer gpu.freeDev(dout);
+    try a.attend(dk, dv, dp, dout);
+    const out = try ar.alloc(f32, qd);
+    try gpu.get(out, dout);
+    var kr: Rows = .init(rw);
+    defer kr.deinit(gpa);
+    var vr: Rows = .init(rw);
+    defer vr.deinit(gpa);
+    for (0..n_tok) |i| {
+        @memcpy(try kr.put(gpa, i), kv[i * rw ..][0..rw]);
+        @memcpy(try vr.put(gpa, i), kv[(n_tok + i) * rw ..][0..rw]);
+    }
+    const ts = ng * m.gsz;
+    const n_vis = m.kb * m.gsz + n_tok - ts;
+    const w = try ar.alloc(f32, m.nh * n_vis);
+    const want = try ar.alloc(f32, qd);
+    attn.attend(attn.Paged(u8, .int8), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
     for (0..m.nh) |h| for (0..m.hd) |i| {
         want[h * m.hd + i] *= math.sigmoid(proj[h * 2 * m.hd + m.hd + i]);
     };

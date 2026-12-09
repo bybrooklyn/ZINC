@@ -12,6 +12,7 @@ const KvCodec = @import("state.zig").KvCodec;
 const Model = @import("model.zig").Model;
 const attn = @import("attn.zig");
 const nvfp4 = @import("../kv/nvfp4.zig");
+const int8kv = @import("../kv/int8kv.zig");
 const bf16ToF32 = @import("../pack/safetensors.zig").bf16ToF32;
 
 /// --kv-nvfp4-after N: below N tokens KV stays BF16 (exact); maxInt: never switch.
@@ -28,6 +29,15 @@ pub var avail: *const fn () ?u64 = procAvail;
 pub fn parseAfter(v: []const u8) ?usize {
     if (std.mem.eql(u8, v, "never") or std.mem.eql(u8, v, "off")) return std.math.maxInt(usize);
     return std.fmt.parseInt(usize, v, 10) catch null;
+}
+
+/// --kv int8 (ZINC_KV=int8): start in int8 KV. --kv bf16|nvfp4|f32 switch too.
+pub fn codecOf(v: []const u8) ?KvCodec {
+    if (std.mem.eql(u8, v, "int8")) return .int8;
+    if (std.mem.eql(u8, v, "nvfp4")) return .nvfp4;
+    if (std.mem.eql(u8, v, "bf16")) return .bf16;
+    if (std.mem.eql(u8, v, "f32")) return .bf16; // kv_f32 is set by callers that need it
+    return null;
 }
 
 /// KV bytes a token over every attention layer.
@@ -202,6 +212,38 @@ pub const Job = struct {
         }
     }
 };
+
+/// Re-encode st's BF16 KV rows as int8, layer at a time, and switch the codec.
+pub fn toInt8(st: *State, model: *const Model) !void {
+    if (st.kv_codec == .int8 or st.kv_f32) return;
+    const c = &model.cfg;
+    const hd = c.head_dim;
+    if (hd % int8kv.blk != 0) return error.UnsupportedHeadDim;
+    const rb = int8kv.rowBytes(hd);
+    const row = try st.allocator.alloc(f32, hd);
+    defer st.allocator.free(row);
+    for (st.layers) |*ls| if (ls.attn) |*as| {
+        for ([_][2]*@TypeOf(as.k){ .{ &as.k, &as.k8 }, .{ &as.v, &as.v8 } }) |p| {
+            const src = p[0];
+            const dst = p[1];
+            dst.truncate(0);
+            for (0..src.len) |t| {
+                const in = std.mem.bytesAsSlice(u16, src.row(t));
+                const out = try dst.put(st.allocator, t);
+                for (0..c.num_kv_heads) |h| {
+                    for (row, in[h * hd ..][0..hd]) |*x, b| x.* = bf16ToF32(b);
+                    int8kv.encodeRow(row, out[h * rb ..][0..rb]);
+                }
+            }
+            src.truncate(0);
+            src.trim();
+        }
+    };
+    st.kv_codec = .int8;
+}
+
+/// The codec a state starting fresh uses (`--kv`; tests set it per state).
+pub var start_codec: ?KvCodec = null;
 
 /// MemAvailable from /proc/meminfo.
 pub fn procAvail() ?u64 {

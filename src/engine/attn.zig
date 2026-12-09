@@ -18,6 +18,7 @@ const safetensors = @import("../pack/safetensors.zig");
 const f32ToBf16 = safetensors.f32ToBf16;
 const bf16ToF32 = safetensors.bf16ToF32;
 const nvfp4 = @import("../kv/nvfp4.zig");
+const int8kv = @import("../kv/int8kv.zig");
 const pages = @import("../kv/pages.zig");
 const Rows = pages.Rows;
 
@@ -40,6 +41,8 @@ pub const AttnState = struct {
     vf: Rows,
     k4: Rows, // NVFP4 rows (kv_heads each) when State.kv_codec == .nvfp4
     v4: Rows,
+    k8: Rows, // int8 rows when State.kv_codec == .int8
+    v8: Rows,
     groups: Rows, // f32 rows of D: the pooled index key of each complete group
     tail: []f32, // [D] running sum of the unfinished group
     tail_n: usize = 0,
@@ -48,16 +51,17 @@ pub const AttnState = struct {
     pub fn init(c: *const Config, tail: []f32) AttnState {
         const kv_dim = c.num_kv_heads * c.head_dim;
         const r4 = c.num_kv_heads * nvfp4.rowBytes(c.head_dim);
-        return .{ .k = .init(2 * kv_dim), .v = .init(2 * kv_dim), .kf = .init(4 * kv_dim), .vf = .init(4 * kv_dim), .k4 = .init(r4), .v4 = .init(r4), .groups = .init(4 * c.idx_head_dim), .tail = tail };
+        const r8 = if (c.head_dim % int8kv.blk == 0) c.num_kv_heads * int8kv.rowBytes(c.head_dim) else 0;
+        return .{ .k = .init(2 * kv_dim), .v = .init(2 * kv_dim), .kf = .init(4 * kv_dim), .vf = .init(4 * kv_dim), .k4 = .init(r4), .v4 = .init(r4), .k8 = .init(r8), .v8 = .init(r8), .groups = .init(4 * c.idx_head_dim), .tail = tail };
     }
 
     /// The KV tables, every codec's.
-    pub fn rows(as: *AttnState) [6]*Rows {
-        return .{ &as.k, &as.v, &as.kf, &as.vf, &as.k4, &as.v4 };
+    pub fn rows(as: *AttnState) [8]*Rows {
+        return .{ &as.k, &as.v, &as.kf, &as.vf, &as.k4, &as.v4, &as.k8, &as.v8 };
     }
 
     /// The KV tables and the index keys: what a snapshot forks.
-    pub fn tables(as: *AttnState) [7]*Rows {
+    pub fn tables(as: *AttnState) [9]*Rows {
         return as.rows() ++ [_]*Rows{&as.groups};
     }
 
@@ -154,6 +158,8 @@ fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []cons
         @memcpy(try rowOf(f32, &as.vf, alloc), vv);
     } else if (st.kv_codec == .nvfp4) {
         try putNvfp4(alloc, as, st.pos, hd, kk, vv);
+    } else if (st.kv_codec == .int8) {
+        try putInt8(alloc, as, st.pos, hd, kk, vv);
     } else {
         for (try rowOf(u16, &as.k, alloc), kk) |*d, x| d.* = f32ToBf16(x);
         for (try rowOf(u16, &as.v, alloc), vv) |*d, x| d.* = f32ToBf16(x);
@@ -202,11 +208,13 @@ fn finish(c: *const Config, st: *const State, as: *const AttnState, pool: ?*Pool
     const nkv = c.num_kv_heads;
     const hd = c.head_dim;
     if (st.kv_f32) {
-        attend(Paged(f32), .of(&as.kf, &as.vf, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
+        attend(Paged(f32, .bf16), .of(&as.kf, &as.vf, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     } else if (st.kv_codec == .nvfp4) {
-        attend(Paged(u8), .of(&as.k4, &as.v4, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
+        attend(Paged(u8, .nvfp4), .of(&as.k4, &as.v4, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
+    } else if (st.kv_codec == .int8) {
+        attend(Paged(u8, .int8), .of(&as.k8, &as.v8, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     } else {
-        attend(Paged(u16), .of(&as.k, &as.v, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
+        attend(Paged(u16, .bf16), .of(&as.k, &as.v, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     }
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
 }
@@ -380,17 +388,30 @@ fn putNvfp4(alloc: std.mem.Allocator, as: *AttnState, pos: usize, hd: usize, kk:
     }
 }
 
+/// Int8 KV, as putNvfp4.
+fn putInt8(alloc: std.mem.Allocator, as: *AttnState, pos: usize, hd: usize, kk: []const f32, vv: []const f32) !void {
+    if (hd % int8kv.blk != 0) return error.UnsupportedHeadDim;
+    const rb = int8kv.rowBytes(hd);
+    const ko = try as.k8.put(alloc, pos);
+    const vo = try as.v8.put(alloc, pos);
+    for (0..kk.len / hd) |h| {
+        int8kv.encodeRow(kk[h * hd ..][0..hd], ko[h * rb ..][0..rb]);
+        int8kv.encodeRow(vv[h * hd ..][0..hd], vo[h * rb ..][0..rb]);
+    }
+}
+
 /// KV cache bytes per token per attention layer (K and V, every KV head).
 pub fn kvBytesPerToken(codec: @import("state.zig").KvCodec, hd: usize, kv_heads: usize) usize {
     return 2 * kv_heads * switch (codec) {
         .bf16 => hd * 2,
         .nvfp4 => nvfp4.rowBytes(hd),
+        .int8 => int8kv.rowBytes(hd),
     };
 }
 
 /// K and V rows through page tables: token t is row t & mask of page t >> shift. T is the
-/// element: u16 BF16, f32, or u8 NVFP4 rows (one per KV head).
-pub fn Paged(comptime T: type) type {
+/// element: u16 BF16, f32, or u8 coded rows (NVFP4, or int8 when codec is .int8).
+pub fn Paged(comptime T: type, comptime codec: @import("state.zig").KvCodec) type {
     return struct {
         K: []const pages.Page,
         V: []const pages.Page,
@@ -408,7 +429,7 @@ pub fn Paged(comptime T: type) type {
         fn dotK(r: @This(), q: []const f32, t: usize, h: usize) f32 {
             const b = r.at(r.K, t, h);
             return switch (T) {
-                u8 => nvfp4.dotRow(q, b[0..r.hb]),
+                u8 => if (codec == .int8) int8kv.dotRow(q, b[0..r.hb]) else nvfp4.dotRow(q, b[0..r.hb]),
                 u16 => dotBf16(q, @as([*]const u16, @ptrCast(@alignCast(b)))[0..r.hd]),
                 else => dot(q, @as([*]const f32, @ptrCast(@alignCast(b)))[0..r.hd]),
             };
@@ -416,7 +437,7 @@ pub fn Paged(comptime T: type) type {
         fn axpyV(r: @This(), w: f32, t: usize, h: usize, y: []f32) void {
             const b = r.at(r.V, t, h);
             switch (T) {
-                u8 => nvfp4.axpyRow(w, b[0..r.hb], y),
+                u8 => if (codec == .int8) int8kv.axpyRow(w, b[0..r.hb], y) else nvfp4.axpyRow(w, b[0..r.hb], y),
                 u16 => axpyBf16(w, @as([*]const u16, @ptrCast(@alignCast(b)))[0..r.hd], y),
                 else => axpy(w, @as([*]const f32, @ptrCast(@alignCast(b)))[0..r.hd], y),
             }
@@ -478,7 +499,7 @@ pub fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []co
     // heads are independent; spread them once there is enough context to pay for it
     if (pool != null and n_tok >= 256) return pool.?.run(c.num_heads, &ctx, Ctx.work);
     const rep = c.num_heads / c.num_kv_heads;
-    if (R == Paged(u16) and c.head_dim % 16 == 0 and c.head_dim <= 256 and rep <= 16 and !noGroup()) {
+    if (R == Paged(u16, .bf16) and c.head_dim % 16 == 0 and c.head_dim <= 256 and rep <= 16 and !noGroup()) {
         for (0..c.num_kv_heads) |g| attendGroup(kv, c, sel, n_tok, tail_start, q, w_all, n_vis, attn_out, g);
     } else for (0..c.num_heads) |h| Ctx.work(&ctx, h);
 }
@@ -493,7 +514,7 @@ fn noGroup() bool {
 /// attendHead for every query head of KV head g: each BF16 K and V row is widened once for
 /// all of them (was once a head: 8x the cache traffic). Each head's operations are the same
 /// in the same order, so the result is bit for bit attendHead's.
-fn attendGroup(kv: Paged(u16), c: *const Config, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32, g: usize) void {
+fn attendGroup(kv: Paged(u16, .bf16), c: *const Config, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32, g: usize) void {
     const hd = c.head_dim;
     const gsz = c.idx_group;
     const rep = c.num_heads / c.num_kv_heads;
@@ -633,12 +654,12 @@ test "attend: a KV head's query heads at once give head-by-head bits, real shape
     var w: [16 * n_vis]f32 = undefined;
     var want: [16 * 256]f32 = undefined;
     var got: [16 * 256]f32 = undefined;
-    const kv = Paged(u16).of(&kp, &vp, 2, 256);
+    const kv = Paged(u16, .bf16).of(&kp, &vp, 2, 256);
     defer no_group = null;
     no_group = true;
-    attend(Paged(u16), kv, &c, null, &sel, n_tok, 200, &q, &w, n_vis, &want);
+    attend(Paged(u16, .bf16), kv, &c, null, &sel, n_tok, 200, &q, &w, n_vis, &want);
     no_group = false;
-    attend(Paged(u16), kv, &c, null, &sel, n_tok, 200, &q, &w, n_vis, &got);
+    attend(Paged(u16, .bf16), kv, &c, null, &sel, n_tok, 200, &q, &w, n_vis, &got);
     try std.testing.expectEqualSlices(f32, &want, &got);
 }
 
@@ -701,7 +722,7 @@ test "attend: paged rows give the contiguous layout's output, pooled or not" {
                 const V: []const T = @alignCast(std.mem.bytesAsSlice(T, vc));
                 attend(Plain(T), .{ .K = K, .V = V, .kv_dim = nkv * hd, .hd = hd }, &c, pl, &sel, n_tok, 296, &q, &w, n_vis, &want);
             }
-            attend(Paged(T), .of(&kp, &vp, nkv, hd), &c, pl, &sel, n_tok, 296, &q, &w, n_vis, &got);
+            attend(Paged(T, if (T == u8) .nvfp4 else .bf16), .of(&kp, &vp, nkv, hd), &c, pl, &sel, n_tok, 296, &q, &w, n_vis, &got);
             try std.testing.expectEqualSlices(f32, &want, &got);
         }
     }

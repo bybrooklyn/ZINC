@@ -444,7 +444,7 @@ fn attendAll(gpa: std.mem.Allocator, pool: *Pool, c: *const Config, kr: *const R
                 const n_tok = pos + 1;
                 const ts = n_tok / 4 * 4;
                 const n_vis = ns * 4 + (n_tok - ts);
-                attn.attend(attn.Paged(u16), .of(j.kr, j.vr, j.c.num_kv_heads, j.c.head_dim), j.c, null, j.sel[t * j.kb ..][0..ns], n_tok, ts, j.q[t * d ..][0..d], j.w[b * j.wn ..][0 .. j.c.num_heads * n_vis], n_vis, j.o[t * d ..][0..d]);
+                attn.attend(attn.Paged(u16, .bf16), .of(j.kr, j.vr, j.c.num_kv_heads, j.c.head_dim), j.c, null, j.sel[t * j.kb ..][0..ns], n_tok, ts, j.q[t * d ..][0..d], j.w[b * j.wn ..][0 .. j.c.num_heads * n_vis], n_vis, j.o[t * d ..][0..d]);
             }
         }
     };

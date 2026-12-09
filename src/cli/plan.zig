@@ -22,9 +22,11 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
     return .{
         .trunk = .{ int8, tier(z, prec.roomy_exact, prec.default_fine), tier(z, "all", "") },
         .mirror_tok = if (m.ok()) n_attn * m.tokBytes() else 0,
+        .mirror_tok_i8 = if (m.ok() and c.head_dim % @import("../kv/int8kv.zig").blk == 0) n_attn * (2 * m.nkv * @import("../kv/int8kv.zig").rowBytes(m.hd) + 4 * m.D / m.gsz) else 0,
         .mirror_align = 8 * m.gsz,
         .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size + draftRows(c),
         .mtp_tok = m.tokBytes(),
+        .mtp_tok_i8 = if (c.head_dim % @import("../kv/int8kv.zig").blk == 0) 2 * m.nkv * @import("../kv/int8kv.zig").rowBytes(m.hd) + 4 * m.D / m.gsz else 0,
         // only bitplane experts can be cached or resident
         .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, @import("../engine/bpx.zig").widest(model)) else 0,
         .layers = model.layers.len,
@@ -122,7 +124,7 @@ fn nonZero(x: u64) ?u64 {
     return if (x == 0) null else x;
 }
 
-/// `zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu]`
+/// `zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]`
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var w: placement.Want = .{ .sessions = 3 };
     var vram: ?u64 = null;
@@ -140,10 +142,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             gpu = false;
             continue;
         }
+        if (std.mem.eql(u8, a, "--borrow")) {
+            w.borrow = true;
+            continue;
+        }
         if (i + 1 >= args.len) return usage(out);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
+        if (std.mem.eql(u8, a, "--kv")) {
+            w.kv = if (std.mem.eql(u8, v, "int8")) .int8 else if (std.mem.eql(u8, v, "nvfp4")) .nvfp4 else if (std.mem.eql(u8, v, "bf16")) .bf16 else return usage(out);
+        } else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
             w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out);
             ctx_set = true;
         } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return usage(out) else return usage(out);
@@ -154,7 +162,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu]\n");
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
     try out.flush();
     return 2;
 }
@@ -177,7 +185,7 @@ test "the tiny model's sizes follow the allocators" {
 }
 
 test "plan arguments" {
-    var buf: [256]u8 = undefined;
+    var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));

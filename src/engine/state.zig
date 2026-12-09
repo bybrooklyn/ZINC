@@ -27,13 +27,16 @@ pub const Collect = struct {
     expert: *const fn (ctx: *anyopaque, e: usize, slots: []const u32, xs: []const f32, act: []const f32) void,
 };
 
-pub const KvCodec = enum { bf16, nvfp4 };
+pub const KvCodec = enum { bf16, nvfp4, int8 };
 
 fn kvCodecEnv() KvCodec {
     // tests choose their codec themselves; the environment must not change their bounds
     if (@import("builtin").is_test) return .bf16;
     const v = std.c.getenv("ZINC_KV") orelse return .bf16;
-    return if (std.mem.eql(u8, std.mem.span(v), "nvfp4")) .nvfp4 else .bf16;
+    const s = std.mem.span(v);
+    if (std.mem.eql(u8, s, "nvfp4")) return .nvfp4;
+    if (std.mem.eql(u8, s, "int8")) return .int8;
+    return .bf16;
 }
 
 pub const Trace = struct {
@@ -248,7 +251,7 @@ pub const State = struct {
 
         var self: State = .{
             .allocator = gpa,
-            .kv_codec = kvCodecEnv(),
+            .kv_codec = @import("kv_room.zig").start_codec orelse kvCodecEnv(),
             .ptrace = @import("predict_trace.zig").enabled(),
             .arena = undefined,
             .layers = layers,

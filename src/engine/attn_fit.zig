@@ -1,6 +1,7 @@
 //! VRAM the decode attention mirror (attn_dev.zig) takes, and what to mirror in a budget.
 const std = @import("std");
 const nvfp4 = @import("../kv/nvfp4.zig");
+const int8kv = @import("../kv/int8kv.zig");
 const fp8 = @import("../kv/fp8.zig");
 
 /// What the mirror holds: the KV codec, index keys in FP8 or f32.
@@ -10,11 +11,12 @@ pub const Shape = struct {
     D: usize,
     gsz: usize,
     nv4: bool = false,
+    i8: bool = false,
     f8: bool = false,
 
     /// Bytes of a token's K (or V) row, every KV head.
     pub fn kvRow(s: Shape) usize {
-        return if (s.nv4) s.nkv * nvfp4.rowBytes(s.hd) else s.nkv * s.hd * 2;
+        return if (s.i8) s.nkv * int8kv.rowBytes(s.hd) else if (s.nv4) s.nkv * nvfp4.rowBytes(s.hd) else s.nkv * s.hd * 2;
     }
 
     /// Bytes of a group's index key.
@@ -104,12 +106,15 @@ test "mirror bytes per token at the real shapes" {
     const bf = real;
     const nv = Shape{ .nkv = 2, .hd = 256, .D = 128, .gsz = 4, .nv4 = true };
     const nf = Shape{ .nkv = 2, .hd = 256, .D = 128, .gsz = 4, .nv4 = true, .f8 = true };
+    const i8s = Shape{ .nkv = 2, .hd = 256, .D = 128, .gsz = 4, .i8 = true };
     try std.testing.expectEqual(@as(usize, 1024), bf.kvRow());
     try std.testing.expectEqual(@as(usize, 296), nv.kvRow());
+    try std.testing.expectEqual(@as(usize, 576), i8s.kvRow());
     try std.testing.expectEqual(@as(usize, 132), nf.keyRow());
     // a layer at 4096 tokens: K + V + keys (+ tail), the shared scores
     try std.testing.expectEqual(@as(usize, 4096 * 2048 + 1024 * 512 + 512 + 4096), bf.bytes(1, 4096));
     try std.testing.expectEqual(@as(usize, 4096 * 592 + 1024 * 132 + 512 + 4096), nf.bytes(1, 4096));
+    try std.testing.expectEqual(@as(usize, 4096 * 1152 + 1024 * 512 + 512 + 4096), i8s.bytes(1, 4096));
 }
 
 test "plan: room, then the least room, then fewer layers, then none" {

@@ -61,14 +61,14 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     const w = try gpa.alloc(f32, 16 * (kb * 4 + 4));
     defer gpa.free(w);
     var want: [qd]f32 = undefined;
-    const kv = attn.Paged(u16).of(&as.k, &as.v, 2, 256);
+    const kv = attn.Paged(u16, .bf16).of(&as.k, &as.v, 2, 256);
     var worst: f32 = 0;
     for (0..n) |t| {
         const n_tok = p0 + t + 1;
         const ns: usize = @min(n_tok / 4, kb);
         const ts = n_tok / 4 * 4;
         const n_vis = ns * 4 + n_tok - ts;
-        attn.attend(attn.Paged(u16), kv, &c, null, sel[t * kb ..][0..ns], n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+        attn.attend(attn.Paged(u16, .bf16), kv, &c, null, sel[t * kb ..][0..ns], n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
         for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
     }
     // F16 Q, P, K and V on the tensor cores; F32 dots otherwise

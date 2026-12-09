@@ -73,7 +73,7 @@ test "conv: logits after restore equal logits after re-prefill, bit for bit" {
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
+    for ([_]KvCodec{ .bf16, .nvfp4, .int8 }) |codec| {
         var s = t.store();
         const all = tokens(53, @backingInt(codec));
         const ref = try saveAndRef(&t, &s, codec, &all, 40);

@@ -1776,7 +1776,7 @@ test "the GPU attention core at the real shapes: prep to the bit, output within 
         const n_vis = m.kb * m.gsz + n_tok - ts;
         const w = try ar.alloc(f32, m.nh * n_vis);
         const want = try ar.alloc(f32, qd);
-        attn.attend(attn.Paged(u16), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
+        attn.attend(attn.Paged(u16, .bf16), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
         for (0..m.nh) |h| for (0..m.hd) |i| {
             want[h * m.hd + i] *= math.sigmoid(proj[h * 2 * m.hd + m.hd + i]);
         };
@@ -1887,7 +1887,7 @@ test "ZINC_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU 
             for (0..20) |_| {
                 indexer.scoreGroups(pool, proj[2 * m.nh * m.hd + 2 * kvd ..][0 .. m.ih * m.D], .of(&gr, m.D), m.ih, m.D, scores);
                 math.selectTopK(scores, sel);
-                attn.attend(attn.Paged(u16), .of(&kr, &kr, m.nkv, m.hd), &c, pool, sel, n, n, proj[0 .. m.nh * m.hd], w, n_vis, &ao);
+                attn.attend(attn.Paged(u16, .bf16), .of(&kr, &kr, m.nkv, m.hd), &c, pool, sel, n, n, proj[0 .. m.nh * m.hd], w, n_vis, &ao);
             }
             c_ms = @min(c_ms, @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / 20);
         }

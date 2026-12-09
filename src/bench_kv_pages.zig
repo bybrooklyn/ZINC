@@ -81,8 +81,8 @@ pub fn main(init: std.process.Init) !void {
             best_c = @min(best_c, ns(init.io, t0));
             t0 = std.Io.Clock.awake.now(init.io);
             if (codec[0] == 'b') {
-                attn.attend(attn.Paged(u16), .of(&kp, &vp, nkv, hd), &c, pool, sel, n, n, q, w, n_vis, out_p);
-            } else attn.attend(attn.Paged(u8), .of(&kp, &vp, nkv, hd), &c, pool, sel, n, n, q, w, n_vis, out_p);
+                attn.attend(attn.Paged(u16, .bf16), .of(&kp, &vp, nkv, hd), &c, pool, sel, n, n, q, w, n_vis, out_p);
+            } else attn.attend(attn.Paged(u8, .nvfp4), .of(&kp, &vp, nkv, hd), &c, pool, sel, n, n, q, w, n_vis, out_p);
             best_p = @min(best_p, ns(init.io, t0));
         }
         const same = std.mem.eql(u8, std.mem.sliceAsBytes(out_c), std.mem.sliceAsBytes(out_p));

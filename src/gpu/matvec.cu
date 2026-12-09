@@ -1795,6 +1795,33 @@ __device__ __noinline__ void ad_nv4_row(const float *x, unsigned n, unsigned cha
     __syncthreads();
 }
 
+// int8kv.encodeRow of x[0..n) into out (src/kv/int8kv.zig): codes, then one f32 scale
+// per 32 values. The whole block calls it.
+__device__ __noinline__ void ad_i8_row(const float *x, unsigned n, unsigned char *out) {
+    __shared__ float ss[8]; // n/32 groups, n <= 256
+    if (threadIdx.x == 0) {
+        for (unsigned g = 0; g < n / 32; g++) {
+            float m = 0.f;
+            for (unsigned i = 0; i < 32; i++)
+                if (isfinite(x[g * 32 + i])) m = fmaxf(m, fabsf(x[g * 32 + i]));
+            ss[g] = __fdiv_rn(m, 127.f);
+            unsigned u = __float_as_uint(ss[g]);
+            for (int k = 0; k < 4; k++) out[n + g * 4 + k] = (unsigned char)(u >> 8 * k);
+        }
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        float s = ss[i / 32];
+        int c = 0;
+        if (!isnan(x[i]) && s > 0.f) {
+            float q = rintf(__fdiv_rn(x[i], s));
+            c = (int)fminf(fmaxf(q, -127.f), 127.f);
+        }
+        out[i] = (unsigned char)(c & 0xff);
+    }
+    __syncthreads();
+}
+
 // fp8.encodeRow of x[0..n) into out (n codes, the scale amax/448). The whole block calls it.
 __device__ __noinline__ void ad_fp8_row(const float *x, unsigned n, unsigned char *out) {
     __shared__ float ss;
@@ -1814,8 +1841,9 @@ __device__ __noinline__ void ad_fp8_row(const float *x, unsigned n, unsigned cha
 // One block a head: q heads, k heads (K and V rows into the cache), index queries, then the
 // open group (closed into a key when full). proj is [qg 2q_dim | k | v | iq ih*D | ik D];
 // norms [q hd | k hd | iq D | ik D]; stage gets [K row | V row | group | tail] for the host.
-// NV4: K and V rows in NVFP4 (rb bytes a head); F8: the mirror's group keys in FP8.
-template <bool NV4, bool F8>
+// NV4: K and V rows in NVFP4 (rb bytes a head); I8: int8 rows (rb bytes a head);
+// F8: the mirror's group keys in FP8.
+template <bool NV4, bool F8, bool I8 = false>
 __device__ void ad_prep(float *proj, float *q, void *K, void *V, void *groups, float *tail, unsigned *stage,
     const unsigned *meta, const float *norms, unsigned nh, unsigned nkv, unsigned hd, unsigned rot, unsigned ih,
     unsigned D, unsigned gsz, float eps, unsigned rb) {
@@ -1830,11 +1858,16 @@ __device__ void ad_prep(float *proj, float *q, void *K, void *V, void *groups, f
     } else if (b < nh + nkv) {
         unsigned h = b - nh;
         ad_norm_rope(kp + h * hd, norms + hd, y, hd, rot, eps, cs, sn);
-        if (NV4) {
+        if (NV4 || I8) {
             size_t ro = ((size_t)pos * nkv + h) * rb;
             unsigned char *kd = (unsigned char *)K + ro, *vd = (unsigned char *)V + ro;
-            ad_nv4_row(y, hd, kd);
-            ad_nv4_row(vp + h * hd, hd, vd);
+            if (NV4) {
+                ad_nv4_row(y, hd, kd);
+                ad_nv4_row(vp + h * hd, hd, vd);
+            } else {
+                ad_i8_row(y, hd, kd);
+                ad_i8_row(vp + h * hd, hd, vd);
+            }
             unsigned char *ks = (unsigned char *)stage + h * rb, *vs = ks + nkv * rb;
             for (unsigned i = threadIdx.x; i < rb; i += blockDim.x) {
                 ks[i] = kd[i];
@@ -2135,7 +2168,21 @@ __device__ __forceinline__ float ad_nv4_lane(const unsigned char *r, unsigned hd
     return __uint_as_float(gp[0] | gp[1] << 8 | gp[2] << 16 | (unsigned)gp[3] << 24);
 }
 
-template <bool NV4>
+// A lane's E values of an int8 head row r (hd from the row layout; a group is 32 values,
+// so a lane with E = 8 sits in one group): codes, the group's f32 scale folded into g.
+__device__ __forceinline__ float ad_i8_lane(const unsigned char *r, unsigned hd, unsigned lane, unsigned E, float *f) {
+    unsigned g = (lane * E) / 32;
+    const unsigned char *sp = r + hd + g * 4;
+    float s = __uint_as_float(sp[0] | sp[1] << 8 | sp[2] << 16 | (unsigned)sp[3] << 24);
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++) {
+        unsigned i = lane * E + e;
+        f[e] = e < E ? (float)(signed char)r[i] * s : 0.f;
+    }
+    return 1.f;
+}
+
+template <bool NV4, bool I8 = false>
 __device__ void ad_attend(const float *q, const void *K, const void *V, const unsigned *sel, const unsigned *meta,
     float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale,
     unsigned rb) {
@@ -2158,6 +2205,10 @@ __device__ void ad_attend(const float *q, const void *K, const void *V, const un
             size_t ro = ((size_t)t * nkv + kvh) * rb;
             gk = ad_nv4_lane((const unsigned char *)K + ro, hd, lane, E, rb % 4 == 0, kf);
             gv = ad_nv4_lane((const unsigned char *)V + ro, hd, lane, E, rb % 4 == 0, vf);
+        } else if (I8) {
+            size_t ro = ((size_t)t * nkv + kvh) * rb;
+            gk = ad_i8_lane((const unsigned char *)K + ro, hd, lane, E, kf);
+            gv = ad_i8_lane((const unsigned char *)V + ro, hd, lane, E, vf);
         } else if (E == 8) {
             const unsigned short *kr = (const unsigned short *)K + (size_t)t * kvd + col;
             const unsigned short *vr = (const unsigned short *)V + (size_t)t * kvd + col;
@@ -2183,11 +2234,11 @@ __device__ void ad_attend(const float *q, const void *K, const void *V, const un
 #pragma unroll
         for (unsigned e = 0; e < 8; e++) d += qr[e] * kf[e];
         for (unsigned o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-        if (NV4) d *= gk;
+        if (NV4 || I8) d *= gk;
         d *= scale;
         float mn = fmaxf(m, d), c = m == -INFINITY ? 0.f : expf(m - mn), p = expf(d - mn);
         l = l * c + p;
-        float pv = NV4 ? p * gv : p;
+        float pv = (NV4 || I8) ? p * gv : p;
 #pragma unroll
         for (unsigned e = 0; e < 8; e++) acc[e] = acc[e] * c + pv * vf[e];
         m = mn;
@@ -2268,13 +2319,16 @@ extern "C" __global__ void k_attn_combine_q(const float *part, const float *proj
     }
 }
 
-// ---- decode attention over NVFP4 K/V and FP8 index keys (attn_dev.zig: nv4, f8) ----
+// ---- decode attention over NVFP4/int8 K/V and FP8 index keys (attn_dev.zig) ----
 
-// flags: 1 NVFP4 K/V (rb bytes a head row), 2 FP8 group keys.
+// flags: 1 NVFP4 K/V (rb bytes a head row), 2 FP8 group keys, 4 int8 K/V (4|2 with FP8 keys).
 extern "C" __global__ void __launch_bounds__(256) k_attn_prepq(float *proj, float *q, void *K, void *V, void *groups,
     float *tail, unsigned *stage, const unsigned *meta, const float *norms, unsigned nh, unsigned nkv, unsigned hd,
     unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps, unsigned rb, unsigned flags) {
-    if (flags == 1) ad_prep<true, false>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+    if (flags & 4) {
+        if (flags & 2) ad_prep<false, true, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+        else ad_prep<false, false, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+    } else if (flags == 1) ad_prep<true, false>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
     else if (flags == 2) ad_prep<false, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
     else ad_prep<true, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
 }
@@ -2290,6 +2344,12 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend4(const float *q,
     ad_attend<true>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, rb);
 }
 
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend8(const float *q, const unsigned char *K, const unsigned char *V,
+    const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
+    unsigned kb, unsigned chunk, float scale, unsigned rb) {
+    ad_attend<false, true>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, rb);
+}
+
 // f32 keys of D (a block each) into FP8 rows of D+4 bytes, as the prep writes them.
 extern "C" __global__ void __launch_bounds__(128) k_attn_key8(const float *src, unsigned char *dst, unsigned D) {
     ad_fp8_row(src + (size_t)blockIdx.x * D, D, dst + (size_t)blockIdx.x * (D + 4));
@@ -2298,6 +2358,11 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_key8(const float *src, 
 // The NVFP4 encoder alone (tests): n_rows rows of n values.
 extern "C" __global__ void __launch_bounds__(128) k_nv4_rows(const float *src, unsigned char *dst, unsigned n) {
     ad_nv4_row(src + (size_t)blockIdx.x * n, n, dst + (size_t)blockIdx.x * (n / 2 + n / 16 + 4));
+}
+
+// The int8 encoder alone (tests): n_rows rows of n values.
+extern "C" __global__ void __launch_bounds__(128) k_i8_rows(const float *src, unsigned char *dst, unsigned n) {
+    ad_i8_row(src + (size_t)blockIdx.x * n, n, dst + (size_t)blockIdx.x * (n + n / 32 * 4));
 }
 
 // ---- rotated expert inputs (src/qwen4/rot.zig): signs, Walsh-Hadamard, int8 per 64 ----

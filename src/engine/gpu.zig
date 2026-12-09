@@ -745,6 +745,8 @@ pub const Gpu = struct {
         const f = B.getFunc(self.mod, name) catch |e| {
             // ZINC_METAL=1 tests: a kernel not ported to MSL yet (docs/32 §3) skips, as no GPU does
             if (hal.metal and @import("builtin").is_test and e == error.PtxFuncNotFound) return error.SkipZigTest;
+            // CUDA-only kernels (the int8 mirror's): callers fall back cleanly
+            if (e == error.PtxFuncNotFound and (std.mem.eql(u8, std.mem.span(name), "k_attn_attend8") or std.mem.eql(u8, std.mem.span(name), "k_i8_rows"))) return error.SkipZigTest;
             return e;
         };
         prof.name(f, name);
@@ -1755,7 +1757,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core", "k_q6_unpack", "k_rows_scatter", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core", "k_q6_unpack", "k_rows_scatter", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {
