@@ -85,3 +85,43 @@ test "ngram: checked-in eval texts share nothing with the built-in calibration t
         try t.expect(c <= ok);
     }
 }
+
+test "ngram: the balanced calibration mix (calib/mix) shares nothing with the checked-in eval texts" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const held = [_][]const u8{ "docs/04-quality-pipeline.md", "tools/gate/code.txt", "tools/gate/math.txt", "tools/gate/prose.txt", "tools/gate/tools.txt", "evals/coding/humaneval.jsonl", "evals/coding/original.jsonl", "evals/math/gsm8k.jsonl", "evals/math/hard.jsonl", "evals/tools/scenarios.jsonl" };
+    for ([_][]const u8{ "prose", "chat", "code", "math", "tools", "multi" }) |m| {
+        const path = try std.fmt.allocPrint(a, "calib/mix/{s}.txt", .{m});
+        const text = cwd.readFileAlloc(t.io, path, a, .limited(1 << 20)) catch |e| switch (e) {
+            error.FileNotFound => return error.SkipZigTest,
+            else => return e,
+        };
+        try t.expect(text.len > 10_000 and std.mem.indexOfScalar(u8, text, '\r') == null);
+        var s = try Set.init(a, text);
+        for (held) |f| {
+            const body = try cwd.readFileAlloc(t.io, f, a, .limited(64 << 20));
+            // the tool preamble is the chat template's own text, which gate/tools.txt has too (36 13-grams)
+            const ok: usize = if (std.mem.eql(u8, m, "tools") and std.mem.eql(u8, f, "tools/gate/tools.txt")) 36 else 0;
+            const c = s.count(body);
+            if (c > ok) std.debug.print("calib/mix/{s}.txt shares {d} 13-grams with {s}\n", .{ m, c, f });
+            try t.expect(c <= ok);
+        }
+    }
+}
+
+test "ngram: the calibration mix's chat-format files are well formed" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "chat", "math", "tools" }) |m| {
+        const path = try std.fmt.allocPrint(a, "calib/mix/{s}.txt", .{m});
+        const text = std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .limited(1 << 20)) catch return error.SkipZigTest;
+        try t.expectEqual(std.mem.count(u8, text, "<|im_start|>"), std.mem.count(u8, text, "<|im_end|>"));
+        // every assistant turn opens a think block, as the template's generation prompt does
+        try t.expectEqual(std.mem.count(u8, text, "<|im_start|>assistant\n"), std.mem.count(u8, text, "<|im_start|>assistant\n<think>"));
+        try t.expectEqual(std.mem.count(u8, text, "<think>"), std.mem.count(u8, text, "</think>"));
+        try t.expectEqual(std.mem.count(u8, text, "<tool_call>"), std.mem.count(u8, text, "</tool_call>"));
+    }
+}

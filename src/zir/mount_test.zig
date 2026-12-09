@@ -477,7 +477,7 @@ fn gpuLogitsC(a: std.mem.Allocator, model: *const engine.Model, q8: bool, dev: b
     if (dev) {
         try testing.expect(engine.devstep.allResident(gpu, model));
         d = try engine.devstep.Dev.init(gpa, gpu, model);
-        // no expert cache: its 66-byte rows at width 128 break k_xc_mv's 8-byte loads (an
+        // no expert cache: its 66-byte rows at width 128 break the cache kernels' 8-byte loads (an
         // xcache limit at this shape; the real model's rows are 1056 and 264 bytes)
         if (d.?.xc) |x| x.deinit();
         d.?.xc = null;

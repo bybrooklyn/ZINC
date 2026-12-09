@@ -8,6 +8,30 @@ pub inline fn silu(x: f32) f32 {
     return x * sigmoid(x);
 }
 
+/// e^x from IEEE ops alone (no libm), so the GPU's cached experts replay it bit for bit
+/// (xexact.cuh xeExp): Cody-Waite, Cephes polynomial, 2^k by bits; x clamped to [-87, 88].
+pub fn expX(x0: f32) f32 {
+    if (x0 != x0) return x0;
+    var x = if (x0 > 88.0) 88.0 else x0;
+    x = if (x < -87.0) -87.0 else x;
+    const kf = (x * 0x1.715476p+0 + 12582912.0) - 12582912.0;
+    const r = (x - kf * 0x1.63p-1) - kf * -0x1.bd0106p-13;
+    var p: f32 = 0x1.a0d2cep-13;
+    p = p * r + 0x1.6e879cp-10;
+    p = p * r + 0x1.111210p-7;
+    p = p * r + 0x1.555382p-5;
+    p = p * r + 0x1.555554p-3;
+    p = p * r + 0x1p-1;
+    const y = (p * (r * r) + r) + 1.0;
+    const k: i32 = @intFromFloat(kf);
+    return y * @as(f32, @bitCast((k + 127) << 23));
+}
+
+/// silu of the routed experts (CPU and VRAM cache alike): x / (1 + expX(-x)).
+pub inline fn siluX(x: f32) f32 {
+    return x * (1.0 / (1.0 + expX(-x)));
+}
+
 pub inline fn softplus(x: f32) f32 {
     return if (x > 20.0) x else std.math.log1p(@exp(x));
 }
@@ -104,4 +128,16 @@ test "selectTopK picks the largest scores, lower index on ties" {
     try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, out[0..2]);
     selectTopK(&.{ 3.0, 1.0 }, out[0..2]);
     try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, out[0..2]);
+}
+
+test "expX is within 2 ulp of e^x on [-87, 88]" {
+    var x: f32 = -87;
+    var worst: f64 = 0;
+    while (x < 88) : (x += 0.0137) {
+        const want = @exp(@as(f64, x));
+        worst = @max(worst, @abs(@as(f64, expX(x)) - want) / want);
+    }
+    try std.testing.expect(worst < 2.4e-7);
+    try std.testing.expect(std.math.isNan(expX(std.math.nan(f32))));
+    try std.testing.expectEqual(@as(f32, 1), expX(0));
 }

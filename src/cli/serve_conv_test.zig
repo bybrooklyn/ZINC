@@ -27,6 +27,24 @@ fn readAll(a: std.mem.Allocator, fd: c.fd_t, got: *std.ArrayList(u8)) !void {
     }
 }
 
+/// The warmed system prompt's length in tokens from /health (0: not warmed).
+fn warmTokens(a: std.mem.Allocator, port: u16) !u64 {
+    const s = st.connectWait(port);
+    if (s < 0) return error.NoServer;
+    defer _ = c.close(s);
+    const req = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    if (c.write(s, req.ptr, req.len) != @as(isize, @intCast(req.len))) return error.WriteFailed;
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(a);
+    try readAll(a, s, &got);
+    const key = "\"warm_prompt\":{\"tokens\":";
+    const at = (std.mem.indexOf(u8, got.items, key) orelse return 0) + key.len;
+    const obj = got.items[at .. at + (std.mem.indexOfScalar(u8, got.items[at..], '}') orelse return 0)];
+    const n = try std.fmt.parseInt(u64, obj[0 .. std.mem.indexOfScalar(u8, obj, ',') orelse return 0], 10);
+    for ([_][]const u8{ "\"how\":\"prefilled\"", "\"how\":\"held\"", "\"how\":\"disk\"" }) |h| if (std.mem.indexOf(u8, obj, h) != null) return n;
+    return 0;
+}
+
 test "serve: SIGINT mid batched stream saves the conversation; a restart restores it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -54,6 +72,7 @@ test "serve: SIGINT mid batched stream saves the conversation; a restart restore
     const opts = "\"chat_template_kwargs\":{{\"enable_thinking\":false}},\"temperature\":1,\"top_k\":0,\"seed\":1,";
     const user1 = try std.fmt.allocPrint(gpa, "{{\"role\":\"user\",\"content\":\"{s}\"}}", .{first});
     defer gpa.free(user1);
+    var warm_n: u64 = 0; // the warmed system prompt (serve's stop writes it to the store too)
 
     { // the first server: a stream, Ctrl+C a few tokens in
         const port = try st.freePort();
@@ -80,6 +99,7 @@ test "serve: SIGINT mid batched stream saves the conversation; a restart restore
             defer gpa.free(said);
             try std.testing.expectEqual(pid, try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10));
         }
+        warm_n = try warmTokens(gpa, port); // not warmed before the stream: none till its end
         try std.testing.expectEqual(@as(c_int, 0), c.kill(pid, .INT));
         try readAll(gpa, s, &got);
         try std.testing.expect(std.mem.endsWith(u8, got.items, "data: [DONE]\n\n"));
@@ -91,13 +111,19 @@ test "serve: SIGINT mid batched stream saves the conversation; a restart restore
         try std.testing.expect(std.mem.indexOf(u8, said, "zn serve: saving 1 conversation(s)") != null);
         try std.testing.expect(std.mem.indexOf(u8, said, "not saved") == null);
     }
-    { // one file in the store, no partial one
+    { // the conversation in one file, no partial one; and the warmed system prompt's, if it
+        // was warmed before the stream (serve's stop spills it after the conversations)
         var d = try tmp.dir.openDir(io, "home/.zinc/cache/conv", .{ .iterate = true });
         defer d.close(io);
         var it = d.iterate();
-        var files: usize = 0;
-        while (try it.next(io)) |e| : (files += 1) try std.testing.expect(std.mem.endsWith(u8, e.name, ".conv"));
-        try std.testing.expectEqual(@as(usize, 1), files);
+        var convs: usize = 0;
+        var warms: usize = 0;
+        while (try it.next(io)) |e| {
+            const x = @import("../engine/conv_store.zig").parseName(e.name) orelse return error.PartialFile;
+            if (x.n == warm_n) warms += 1 else convs += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), convs);
+        try std.testing.expectEqual(@intFromBool(warm_n > 0), warms);
     }
     { // a second server: the next turn starts from the saved state
         const port = try st.freePort();

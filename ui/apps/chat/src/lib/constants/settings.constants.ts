@@ -12,6 +12,7 @@ export const SETTING_CONFIG_DEFAULT: Record<string, SettingsConfigValue> = {
 	[SETTINGS_KEYS.NOTIFY]: false,
 	[SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN]: 2500,
 	[SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN]: true,
+	[SETTINGS_KEYS.READ_AHEAD]: true,
 	[SETTINGS_KEYS.RICH]: false,
 	[SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN]: true,
 	[SETTINGS_KEYS.SEND_ON_ENTER]: true,
@@ -20,7 +21,13 @@ export const SETTING_CONFIG_DEFAULT: Record<string, SettingsConfigValue> = {
 	[SETTINGS_KEYS.SYSTEM_MESSAGE]: '',
 	[SETTINGS_KEYS.THEME]: ColorMode.SYSTEM,
 	// ZInC: kept in zn too
-	zincThinking: 'high',
+	zincPersonality: 'friendly',
+	zincPersonalityText: '',
+	zincPrompt: '',
+	zincPromptApi: false,
+	zincPromptOn: true,
+	zincThinking: 'auto',
 	zincToolMode: 'auto',
-	zincTools: true
+	zincTools: true,
+	zincVerbosity: 'balanced'
 };

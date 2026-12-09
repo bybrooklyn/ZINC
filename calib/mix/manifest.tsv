@@ -1,0 +1,84 @@
+category	kind	source	license	url	tokens
+prose	enc	enc/en-wikipedia-Aqueduct_(water_supply).txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Aqueduct_%28water_supply%29&oldid=1390269770	509
+prose	narr	narr/austen-pride-and-prejudice.txt	public domain (Project Gutenberg)	https://www.gutenberg.org/cache/epub/1342/pg1342.txt	524
+prose	news	news/en-wikinews-"One_Battle_After_Another"_wins_6_Oscars_including_Best_Picture.txt	CC BY 2.5	https://en.wikinews.org/w/index.php?title=%22One_Battle_After_Another%22_wins_6_Oscars_including_Best_Picture&oldid=5024637	381
+prose	enc	enc/en-wikipedia-Bering_Strait.txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Bering_Strait&oldid=1386415260	458
+prose	enc	enc/en-wikipedia-Coffee.txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Coffee&oldid=1390042361	687
+prose	narr	narr/carroll-alice.txt	public domain (Project Gutenberg)	https://www.gutenberg.org/cache/epub/11/pg11.txt	521
+prose	news	news/en-wikinews-Boats_carrying_Kyoto_students_capsize_off_Okinawa,_fatalities_reported.txt	CC BY 2.5	https://en.wikinews.org/w/index.php?title=Boats_carrying_Kyoto_students_capsize_off_Okinawa%2C_fatalities_reported&oldid=5024643	166
+prose	enc	enc/en-wikipedia-Glacier.txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Glacier&oldid=1389978111	667
+prose	enc	enc/en-wikipedia-Honey_bee.txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Honey_bee&oldid=1390074737	490
+prose	narr	narr/doyle-adventures-of-sherlock-holmes.txt	public domain (Project Gutenberg)	https://www.gutenberg.org/cache/epub/1661/pg1661.txt	532
+prose	news	news/en-wikinews-Caloundra_win_round_3_game_in_Australian_soccer's_Football_Queensland_Premier_League_2_competition.txt	CC BY 2.5	https://en.wikinews.org/w/index.php?title=Caloundra_win_round_3_game_in_Australian_soccer%27s_Football_Queensland_Premier_League_2_competition&oldid=5024638	442
+prose	enc	enc/en-wikipedia-Hydroelectricity.txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Hydroelectricity&oldid=1390311405	796
+prose	enc	enc/en-wikipedia-Lighthouse.txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Lighthouse&oldid=1389174080	492
+prose	narr	narr/melville-moby-dick.txt	public domain (Project Gutenberg)	https://www.gutenberg.org/cache/epub/2701/pg2701.txt	537
+prose	news	news/en-wikinews-Musique_Libre_Femmes_plays_for_Women's_History_Month_at_Tompkins_Square_Library_in_New_York_City.txt	CC BY 2.5	https://en.wikinews.org/w/index.php?title=Musique_Libre_Femmes_plays_for_Women%27s_History_Month_at_Tompkins_Square_Library_in_New_York_City&oldid=5024622	442
+prose	enc	enc/en-wikipedia-Medieval_cuisine.txt	CC BY-SA 4.0	https://en.wikipedia.org/w/index.php?title=Medieval_cuisine&oldid=1390208414	544
+multi	wiki-de	multi/de-wikipedia-Leuchtturm.txt	CC BY-SA 4.0	https://de.wikipedia.org/w/index.php?title=Leuchtturm&oldid=272871968	462
+multi	wiki-es	multi/es-wikipedia-Café.txt	CC BY-SA 4.0	https://es.wikipedia.org/w/index.php?title=Caf%C3%A9&oldid=176606643	291
+multi	wiki-fr	multi/fr-wikipedia-Aqueduc.txt	CC BY-SA 4.0	https://fr.wikipedia.org/w/index.php?title=Aqueduc&oldid=238769577	309
+multi	wiki-it	multi/it-wikipedia-Acquedotto.txt	CC BY-SA 4.0	https://it.wikipedia.org/w/index.php?title=Acquedotto&oldid=151217430	261
+multi	wiki-ja	multi/ja-wikipedia-灯台.txt	CC BY-SA 4.0	https://ja.wikipedia.org/w/index.php?title=%E7%81%AF%E5%8F%B0&oldid=111632466	391
+multi	wiki-pt	multi/pt-wikipedia-Café.txt	CC BY-SA 4.0	https://pt.wikipedia.org/w/index.php?title=Caf%C3%A9&oldid=73639934	366
+multi	wiki-ru	multi/ru-wikipedia-Маяк.txt	CC BY-SA 4.0	https://ru.wikipedia.org/w/index.php?title=%D0%9C%D0%B0%D1%8F%D0%BA&oldid=153413130	713
+multi	wiki-zh	multi/zh-wikipedia-灯塔.txt	CC BY-SA 4.0	https://zh.wikipedia.org/w/index.php?title=%E7%81%AF%E5%A1%94&oldid=93686724	481
+code	python	code/python/encode_httpx-_client.py	BSD-3-Clause	https://raw.githubusercontent.com/encode/httpx/4189b7f051c6c51ce74c3bee1a5f269f9c50c6b2/httpx/_client.py	344
+code	js	code/js/expressjs_express-response.js	MIT	https://raw.githubusercontent.com/expressjs/express/8c2fcfcb7d37c9c2e89363b7b86a092768c3a8a3/lib/response.js	402
+code	ts	code/ts/colinhacks_zod-types.ts	MIT	https://raw.githubusercontent.com/colinhacks/zod/c987c29ef832d7bc084b0703d4ded981786066b1/packages/zod/src/v3/types.ts	577
+code	rust	code/rust/BurntSushi_memchr-mod.rs	MIT OR Unlicense	https://raw.githubusercontent.com/BurntSushi/memchr/87467c9ca52d40bb68978c1c7dc92097d0289833/src/memmem/mod.rs	436
+code	c	code/c/antirez_kilo-kilo.c	BSD-2-Clause	https://raw.githubusercontent.com/antirez/kilo/323d93b29bd89a2cb446de90c4ed4fea1764176e/kilo.c	333
+code	cpp	code/cpp/fmtlib_fmt-ranges.h	MIT	https://raw.githubusercontent.com/fmtlib/fmt/5d9b06707e213d1000b3bca8c94e49572b33e00a/include/fmt/ranges.h	356
+code	go	code/go/gin-gonic_gin-gin.go	MIT	https://raw.githubusercontent.com/gin-gonic/gin/d8f2d588d7573b3438cfc95b7a47f9ec8966273c/gin.go	389
+code	zig	code/zig/ziglang_zig-Scanner.zig	MIT	https://raw.githubusercontent.com/ziglang/zig/749f10af49022597d873d41df5c600e97e5c4a37/lib/std/json/Scanner.zig	501
+code	shell	code/shell/nvm-sh_nvm-nvm.sh	MIT	https://raw.githubusercontent.com/nvm-sh/nvm/3948c56f69d3fd08b38e424d8365b8a1ab20781d/nvm.sh	467
+code	sql	code/sql/lerocha_chinook-database-Chinook_PostgreSql.sql	MIT	https://raw.githubusercontent.com/lerocha/chinook-database/9ad881311025c290a911a0461dd9919317b09021/ChinookDatabase/DataSources/Chinook_PostgreSql.sql	384
+code	zig	code/zig/ziglang_zig-array_list.zig	MIT	https://raw.githubusercontent.com/ziglang/zig/b2895f356fa6203d0f3f1476c4e8fb9cf5b6d860/lib/std/array_list.zig	385
+code	python	code/python/pallets_flask-app.py	BSD-3-Clause	https://raw.githubusercontent.com/pallets/flask/bfc8f983871dcadf0492578d9ab72d951b34c19c/src/flask/app.py	341
+code	rust	code/rust/BurntSushi_ripgrep-mod.rs	MIT OR Unlicense	https://raw.githubusercontent.com/BurntSushi/ripgrep/5302ffaeb2d8b582603f5c88bf352d4c631cf684/crates/searcher/src/searcher/mod.rs	339
+code	zig	code/zig/ziglang_zig-fmt.zig	MIT	https://raw.githubusercontent.com/ziglang/zig/dec1163fbb892f276179ae74b51007c656157d99/lib/std/fmt.zig	514
+code	js	code/js/lodash_lodash-lodash.js	MIT	https://raw.githubusercontent.com/lodash/lodash/a666ba591064c8011988275790ad7d625279f09c/lodash.js	411
+code	ts	code/ts/sindresorhus_p-queue-index.ts	MIT	https://raw.githubusercontent.com/sindresorhus/p-queue/0ad6186f28a62f7e348830c596d026ace1d25983/source/index.ts	344
+code	c	code/c/antirez_sds-sds.c	BSD-2-Clause	https://raw.githubusercontent.com/antirez/sds/a9a03bb3304030bb8a93823a9aeb03c157831ba9/sds.c	360
+code	cpp	code/cpp/nlohmann_json-json.hpp	MIT	https://raw.githubusercontent.com/nlohmann/json/4f29dcf8a0dafc627becb1f1b367b40956fc419c/include/nlohmann/json.hpp	338
+code	go	code/go/spf13_cobra-command.go	Apache-2.0	https://raw.githubusercontent.com/spf13/cobra/fc81d2003469e2a5c440306d04a6d82a54065979/command.go	361
+code	shell	code/shell/ohmyzsh_ohmyzsh-install.sh	MIT	https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/f5d571c66d43c47e4e3b47df2fcd0b07c20f0c5a/tools/install.sh	418
+code	sql	code/sql/sqlfluff_sqlfluff-select.sql	MIT	https://raw.githubusercontent.com/sqlfluff/sqlfluff/36483a1842219c36fcba3e1074c6c493d30a9c13/test/fixtures/dialects/postgres/select.sql	381
+code	zig	code/zig/ziglang_zig-hash_map.zig	MIT	https://raw.githubusercontent.com/ziglang/zig/4b5351bc0ddc248d6935d7d160a57cb4dfe4dedd/lib/std/hash_map.zig	391
+code	python	code/python/psf_requests-sessions.py	Apache-2.0	https://raw.githubusercontent.com/psf/requests/661970d171d9c3e12e4c789c4768db647d8c4da0/src/requests/sessions.py	387
+code	rust	code/rust/tokio-rs_tokio-mutex.rs	MIT	https://raw.githubusercontent.com/tokio-rs/tokio/8ccf2fb92e7568bf16318dc8f3205cad14a9bc5d/tokio/src/sync/mutex.rs	340
+code	zig	code/zig/ziglang_zig-sort.zig	MIT	https://raw.githubusercontent.com/ziglang/zig/509639717ac8903fe340a02cef844383183bf716/lib/std/sort.zig	337
+code	python	code/python/encode_httpx-_client.py	BSD-3-Clause	https://raw.githubusercontent.com/encode/httpx/4189b7f051c6c51ce74c3bee1a5f269f9c50c6b2/httpx/_client.py	349
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	373
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	819
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	1137
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	1399
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	879
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	1337
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	1226
+chat	ultrachat	chat/ultrachat-30000.json	MIT	https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k	1045
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	135
+math	openr1	math/openr1.json	Apache-2.0	https://huggingface.co/datasets/open-r1/OpenR1-Math-220k	2763
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	267
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	291
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	64
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	122
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	139
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	90
+math	hendrycks-math	math/hendrycks-algebra.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	245
+math	hendrycks-math	math/hendrycks-counting_and_probability.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	218
+math	hendrycks-math	math/hendrycks-counting_and_probability.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	217
+math	hendrycks-math	math/hendrycks-counting_and_probability.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	237
+math	hendrycks-math	math/hendrycks-counting_and_probability.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	134
+math	hendrycks-math	math/hendrycks-counting_and_probability.json	MIT	https://huggingface.co/datasets/EleutherAI/hendrycks_math	144
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	387
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	452
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	445
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	515
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	832
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	197
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	469
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	479
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	566
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	532
+tools	glaive	tools/glaive.json	Apache-2.0	https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2	397

@@ -7,6 +7,8 @@ export const SETTINGS_KEYS = {
 	FULL_HEIGHT_BLOCKS: 'fullHeightBlocks',
 	/** ZInC: a browser notification when a long reply ends in a hidden tab */
 	NOTIFY: 'zincNotify',
+	/** ZInC: zn reads a draft ahead in its free time while the user types or pastes */
+	READ_AHEAD: 'zincReadAhead',
 	PASTE_LONG_TEXT_TO_FILE_LEN: 'pasteLongTextToFileLen',
 	RENDER_THINKING_AS_MARKDOWN: 'renderThinkingAsMarkdown',
 	RENDER_USER_CONTENT_AS_MARKDOWN: 'renderUserContentAsMarkdown',

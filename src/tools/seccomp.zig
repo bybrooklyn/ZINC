@@ -18,6 +18,10 @@ const kill = 0x80000000; // SECCOMP_RET_KILL_PROCESS
 const errno_ret = 0x00050000;
 const EPERM = 1;
 const ENOSYS = 38;
+const EOPNOTSUPP = 95;
+
+/// Denied with EOPNOTSUPP (glibc falls back to writing zeros).
+pub const eopnotsupp = [_][]const u8{"fallocate"};
 
 /// CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET|NEWTIME.
 pub const clone_new: u32 = 0x00020000 | 0x02000000 | 0x04000000 | 0x08000000 | 0x10000000 | 0x20000000 | 0x40000000 | 0x80;
@@ -48,6 +52,9 @@ pub fn program(a: std.mem.Allocator) !?[]Insn {
     var nrs: std.ArrayList(u32) = .empty;
     defer nrs.deinit(a);
     inline for (denied) |n| if (@hasField(SYS, n)) try nrs.append(a, @intCast(@backingInt(@field(SYS, n))));
+    var ens: std.ArrayList(u32) = .empty;
+    defer ens.deinit(a);
+    inline for (eopnotsupp) |n| if (@hasField(SYS, n)) try ens.append(a, @intCast(@backingInt(@field(SYS, n))));
 
     var p: std.ArrayList(Insn) = .empty;
     errdefer p.deinit(a);
@@ -57,8 +64,8 @@ pub fn program(a: std.mem.Allocator) !?[]Insn {
         .{ .code = ret_k, .jt = 0, .jf = 0, .k = kill },
         .{ .code = ld_w_abs, .jt = 0, .jf = 0, .k = 0 }, // nr
     });
-    // jumps to the tail: [allow, clone: ld arg0, jset, allow, deny, enosys]
-    const Fix = struct { at: usize, to: enum { deny, clone, enosys } };
+    // jumps to the tail: [allow, clone: ld arg0, jset, allow, deny, enosys, eopnotsupp]
+    const Fix = struct { at: usize, to: enum { deny, clone, enosys, eopnotsupp } };
     var fixes: std.ArrayList(Fix) = .empty;
     defer fixes.deinit(a);
     if (builtin.cpu.arch == .x86_64) { // x32 numbers
@@ -73,6 +80,10 @@ pub fn program(a: std.mem.Allocator) !?[]Insn {
     try p.append(a, .{ .code = jeq_k, .jt = 0, .jf = 0, .k = @intCast(@backingInt(SYS.clone)) });
     try fixes.append(a, .{ .at = p.items.len, .to = .enosys });
     try p.append(a, .{ .code = jeq_k, .jt = 0, .jf = 0, .k = @intCast(@backingInt(SYS.clone3)) });
+    for (ens.items) |nr| {
+        try fixes.append(a, .{ .at = p.items.len, .to = .eopnotsupp });
+        try p.append(a, .{ .code = jeq_k, .jt = 0, .jf = 0, .k = nr });
+    }
     try p.append(a, .{ .code = ret_k, .jt = 0, .jf = 0, .k = allow });
     const clone_at = p.items.len;
     try p.appendSlice(a, &.{
@@ -81,6 +92,7 @@ pub fn program(a: std.mem.Allocator) !?[]Insn {
         .{ .code = ret_k, .jt = 0, .jf = 0, .k = allow },
         .{ .code = ret_k, .jt = 0, .jf = 0, .k = errno_ret | EPERM },
         .{ .code = ret_k, .jt = 0, .jf = 0, .k = errno_ret | ENOSYS },
+        .{ .code = ret_k, .jt = 0, .jf = 0, .k = errno_ret | EOPNOTSUPP },
     });
     const deny_at = clone_at + 3;
     for (fixes.items) |f| {
@@ -88,6 +100,7 @@ pub fn program(a: std.mem.Allocator) !?[]Insn {
             .deny => deny_at,
             .clone => clone_at,
             .enosys => deny_at + 1,
+            .eopnotsupp => deny_at + 2,
         };
         const off = to - f.at - 1;
         if (off > 255) return error.FilterTooLong;
@@ -115,7 +128,8 @@ pub fn memfd(a: std.mem.Allocator) !i32 {
 test "seccomp: the filter's jumps land on its tail" {
     const p = (try program(std.testing.allocator)) orelse return error.SkipZigTest;
     defer std.testing.allocator.free(p);
-    try std.testing.expectEqual(@as(u32, allow), p[p.len - 3].k);
-    try std.testing.expectEqual(@as(u32, errno_ret | EPERM), p[p.len - 2].k);
+    try std.testing.expectEqual(@as(u32, allow), p[p.len - 4].k);
+    try std.testing.expectEqual(@as(u32, errno_ret | EPERM), p[p.len - 3].k);
+    try std.testing.expectEqual(@as(u32, errno_ret | EOPNOTSUPP), p[p.len - 1].k);
     for (p, 0..) |insn, i| if (insn.code == jeq_k or insn.code == jge_k) try std.testing.expect(i + 1 + insn.jt < p.len);
 }

@@ -22,6 +22,12 @@ pub const Ticket = struct {
     constraint: ?*Constraint = null,
     /// Its stop strings (Session.stops): the scheduler's until done, freed at retire.
     watch: @import("stops.zig").Watch = .{},
+    /// A draft (docs/29, read-ahead): prefill only, in the free time of an idle server. It
+    /// ends at the next chunk once `preempt` is set (a real request came in).
+    spec: bool = false,
+    preempt: ?*const std.atomic.Value(bool) = null,
+    /// Its conversation (a hash of the id): its prefix-cache checkpoints are kept per it.
+    conv: u64 = 0,
     // shared, under lock
     lock: std.atomic.Mutex = .unlocked,
     out: std.ArrayList(u32) = .empty, // tokens not yet taken (the scheduler's gpa)
@@ -31,6 +37,7 @@ pub const Ticket = struct {
     truncated: bool = false,
     reused: usize = 0,
     restored: usize = 0, // of them, from a saved conversation
+    src: ?@import("../engine/prefix_cache.zig").Source = null, // where the reused prefix came from
     restore_ns: u64 = 0,
     prompt_ns: u64 = 0,
     cancel: std.atomic.Value(bool) = .init(false),
@@ -115,6 +122,8 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     }
     s.reused_tokens = t.reused;
     s.restored_tokens = t.restored;
+    s.reuse_src = t.src;
+    @import("reqlog.zig").source(t.src);
     s.restore_ns = t.restore_ns;
     s.tokens_generated += produced;
     if (failure) |e| {

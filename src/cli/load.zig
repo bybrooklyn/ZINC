@@ -179,8 +179,7 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
             return error.InvalidArgument;
         };
     } else if (engine.ram_budget.request != null) {
-        try ramBudget(engine.placement.qwen4.experts_file, out, false); // the file is not attached yet
-        mb = engine.ram_budget.current.?.ple >> 20;
+        mb = try plePlanned(out);
     } else {
         const avail = availableRam(io);
         if (avail != 0) mb = @min(mb, avail / 8 >> 20);
@@ -229,7 +228,30 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
         try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
-    return attach(io, ckpt, m, mapped, path, out);
+    const bytes = try attach(io, ckpt, m, mapped, path, out);
+    try useQch(io, ckpt, m, path, mapped, out);
+    return bytes;
+}
+
+/// qch-train sets it: the experts' own outputs, without a correction head.
+pub var qch_off = false;
+
+/// The correction head `<experts>.qch` (engine/qch.zig), when present and ZINC_QCH is not 0.
+fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, xbytes: []const u8, out: *std.Io.Writer) !void {
+    m.qch = null;
+    if (qch_off or !engine.qch_mod.enabled()) return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const qp = std.fmt.bufPrint(&buf, "{s}.qch", .{path}) catch return;
+    std.Io.Dir.cwd().access(io, qp, .{}) catch return;
+    const b = ckpt.mapFile(io, qp) catch |e| {
+        try out.print("zn: cannot open '{s}' ({s})\n", .{ qp, @errorName(e) });
+        return e;
+    };
+    m.qch = engine.qch_mod.parse(@alignCast(b), m.cfg.hidden_size, engine.qch_mod.filePrint(xbytes)) catch |e| {
+        try out.print("zn: '{s}' is not a correction head for these experts ({s}); remove it or set ZINC_QCH=0\n", .{ qp, @errorName(e) });
+        return e;
+    };
+    try out.print("zn: correction head from {s}: rank {d}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "" });
 }
 
 /// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or
@@ -365,6 +387,33 @@ fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
     };
     engine.ram_budget.current = b;
     if (say) try engine.ram_budget.format(b, out);
+}
+
+/// `--ram`'s PLE share in MB. serve attaches the experts first: their file's plan stays;
+/// gen and chat come here first and plan for the usual file (attach plans again).
+fn plePlanned(out: *std.Io.Writer) !usize {
+    if (engine.ram_budget.current == null) try ramBudget(engine.placement.qwen4.experts_file, out, false);
+    return engine.ram_budget.current.?.ple >> 20;
+}
+
+test "--ram: the PLE share keeps the plan made for the attached experts file" {
+    const rb = engine.ram_budget;
+    const saved = .{ rb.request, rb.current };
+    defer rb.request, rb.current = saved;
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    rb.request = 24 << 30;
+    rb.current = null;
+    const file: u64 = 17 << 30; // not the usual file's size
+    try ramBudget(file, &w, false); // serve: the experts attached first
+    const mb = try plePlanned(&w);
+    try std.testing.expectEqual(file, rb.current.?.experts_file);
+    try std.testing.expectEqual(rb.current.?.ple >> 20, mb);
+    const b = rb.current.?;
+    try std.testing.expect(b.fixed + b.experts + b.ple + b.kv + b.sessions <= b.total);
+    rb.current = null; // gen, chat: the usual size until attach
+    _ = try plePlanned(&w);
+    try std.testing.expectEqual(engine.placement.qwen4.experts_file, rb.current.?.experts_file);
 }
 
 /// Whether the plan copies an experts file of `len` bytes into RAM (else it says why).

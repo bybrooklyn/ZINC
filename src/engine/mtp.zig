@@ -9,6 +9,7 @@ const qmat = @import("qmat.zig");
 const quantize = @import("quantize.zig");
 const trunk_cache = @import("trunk_cache.zig");
 const mtp_x = @import("mtp_x.zig");
+const lowrank = @import("lowrank_head.zig");
 
 pub const Mtp = struct {
     decoder: engine.Model,
@@ -35,6 +36,20 @@ pub const Mtp = struct {
     bp_bytes: ?[]align(64) u8 = null,
     bp: ?@import("bpx.zig").Layer = null,
     hold: ?*mtp_x.Hold = null,
+    /// Why drafts run on the host (null: its own device step); said by `where`.
+    host_why: ?[]const u8 = "no GPU",
+    /// Host drafts' head (ZINC_MTP_LOWRANK): the low-rank head's candidates, k a shard, scored
+    /// exactly; lr_check also runs the exact head and counts agreement. head_ns: the head's
+    /// time over host_drafts drafts (exact or low-rank).
+    lr: ?lowrank.LowRank = null,
+    lr_k: usize = 8,
+    lr_shards: usize = 16,
+    lr_check: bool = false,
+    lr_full: []f32 = &.{},
+    lr_seen: u64 = 0,
+    lr_agree: u64 = 0,
+    head_ns: u64 = 0,
+    host_drafts: u64 = 0,
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
     pub fn init(alloc: std.mem.Allocator, model: *const engine.Model, checkpoint: *const engine.Checkpoint) !Mtp {
@@ -69,6 +84,8 @@ pub const Mtp = struct {
         self.owned.deinit(self.state.allocator);
         if (self.bp_bytes) |b| self.state.allocator.free(b);
         if (self.hold) |h| self.state.allocator.destroy(h);
+        if (self.lr) |*l| l.deinit(self.state.allocator);
+        self.state.allocator.free(self.lr_full);
         self.tails.deinit(self.state.allocator);
         self.state.deinit();
         self.decoder.deinit();
@@ -84,17 +101,31 @@ pub const Mtp = struct {
     pub fn useGpu(self: *Mtp, gpu: *engine.Gpu) void {
         defer engine.placement.mtp_pending = 0; // its room is taken now
         // the plan left it no room: the head stays on the CPU
+        self.host_why = "the plan left it no VRAM";
         if (engine.placement.current) |p| if (p.vram != null and p.mtp_bytes == 0) return;
         self.state.gpu = gpu;
+        self.host_why = "its upload failed";
         _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
-            if (gpu.find(m) != null or gpu.freeVram() < (512 << 20)) continue;
+            if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20)) continue;
             (if (engine.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
         }
-        if (std.c.getenv("ZINC_MTP_HOST") != null or self.dev != null) return;
+        if (self.dev != null) {
+            self.host_why = null;
+            return;
+        }
+        self.host_why = "ZINC_MTP_HOST";
+        if (std.c.getenv("ZINC_MTP_HOST") != null) return;
+        self.host_why = "not all its matrices fit in VRAM";
         if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null or !engine.devstep.allResident(gpu, &self.decoder)) return;
         // (moe.bp is null here: not the main model's expert cache plan)
+        self.host_why = "its device step did not start";
         const d = engine.devstep.Dev.init(self.state.allocator, gpu, &self.decoder) catch return;
+        self.host_why = null;
+        // its mirror: the working context the plan gave it, past the main mirror's cap
+        if (engine.placement.current) |p| if (p.mtp_cap > 0) {
+            d.ad_cap = p.mtp_cap;
+        };
         d.want_streams = true; // chained drafts read them
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
@@ -110,6 +141,17 @@ pub const Mtp = struct {
     pub fn xPlanned() bool {
         if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
         return if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
+    }
+
+    /// One line: where drafts run, and once it has run, its attention and experts.
+    pub fn where(self: *const Mtp, out: *std.Io.Writer) !void {
+        if (self.host_why) |why| return out.print("zn: MTP head: drafts on the host ({s})\n", .{why});
+        const d = self.dev.?;
+        try out.writeAll("zn: MTP head: its own device step");
+        const q4 = self.decoder.layers[0].moe.q_gate_up != null;
+        const on = if (d.ad) |a| !a.off and a.cap > 0 else false;
+        if (self.prof.entries > 0) try out.print(", attention on the {s}, routed experts {s}", .{ if (on) "GPU" else "CPU", if (self.expertsHeld()) "in VRAM" else if (q4) "on the CPU (4-bit)" else "on the CPU" });
+        try out.writeAll("\n");
     }
 
     /// The routed experts as bitplane rows, for VRAM; made once through the cache. Before useGpu.
@@ -330,10 +372,42 @@ pub const Mtp = struct {
         errdefer self.rewind(pos);
         const logits = if (self.dev) |d| try self.devAppend(d, state_hidden, token, want_logits) else blk: {
             self.fuse(state_hidden, token, st.streams);
-            break :blk try self.decoder.stepFromStreams(st, token, want_logits, null);
+            _ = try self.decoder.stepFromStreams(st, token, false, null);
+            break :blk if (want_logits) try self.hostHead() else null;
         };
         self.tails.appendSliceAssumeCapacity(st.layers[0].attn.?.tail);
         return logits;
+    }
+
+    /// The low-rank head of rank r over the head's lm_head rows (after setVocab).
+    pub fn useLowRank(self: *Mtp, r: usize, iters: usize) !void {
+        if (self.lr != null) return;
+        self.lr = try lowrank.LowRank.build(self.state.allocator, self.state.pool, self.decoder.lm_head, r, iters, 0x10a);
+    }
+
+    /// A host draft's logits from st.x: the exact head's, or the low-rank candidates' (the
+    /// rest -inf).
+    fn hostHead(self: *Mtp) ![]const f32 {
+        const st = &self.state;
+        const lm = self.decoder.lm_head;
+        const x = st.x[0..lm.cols];
+        const lg = st.logits[0..lm.rows];
+        const t0 = engine.Gpu.now();
+        self.host_drafts += 1;
+        const l = &(self.lr orelse {
+            st.matvec(lm, x, lg);
+            self.head_ns += engine.Gpu.now() - t0;
+            return lg;
+        });
+        const id = l.argmax(st.pool, lm, x, self.lr_k, self.lr_shards, lg);
+        self.head_ns += engine.Gpu.now() - t0;
+        if (self.lr_check) {
+            if (self.lr_full.len == 0) self.lr_full = try st.allocator.alloc(f32, lm.rows);
+            st.matvec(lm, x, self.lr_full);
+            self.lr_seen += 1;
+            self.lr_agree += @intFromBool(sampler.argmax(self.lr_full) == id);
+        }
+        return lg;
     }
 
     /// append on the head's device step: the norms here, the fusion and the layer there.
@@ -605,6 +679,10 @@ test "4-bit routed experts keep the head's logits close to the BF16 ones" {
         }
     }
     try testing.expect(err < 0.1 * mag);
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try heads[1].where(&w);
+    try testing.expectEqualStrings("zn: MTP head: drafts on the host (no GPU)\n", w.buffered());
 }
 
 test "a draft vocabulary drafts the argmax over its ids, and full drafts are unchanged" {
@@ -637,6 +715,33 @@ test "a draft vocabulary drafts the argmax over its ids, and full drafts are unc
         try testing.expectEqual(best, try heads[1].draftNext(st.streams, t, pos));
         try testing.expectEqual(ids.len, heads[1].state.logits[0..heads[1].decoder.lm_head.rows].len);
     }
+}
+
+test "host drafts through the low-rank head: the exact head's drafts, agreement counted" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var base_ckpt = engine.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
+    defer model.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try tinyMtpFile(arena.allocator(), model.cfg));
+    var heads: [2]Mtp = undefined;
+    for (&heads) |*h| h.* = try Mtp.init(gpa, &model, &ckpt);
+    defer for (&heads) |*h| h.deinit();
+    try heads[1].useLowRank(32, 2);
+    heads[1].lr_check = true;
+    var st = try engine.State.init(gpa, &model);
+    defer st.deinit();
+    const toks = [_]u32{ 231, 101, 88, 175, 303, 257, 283, 173 };
+    for (toks, 0..) |t, pos| {
+        _ = try model.step(&st, t, false);
+        try testing.expectEqual(try heads[0].draftNext(st.streams, t, pos), try heads[1].draftNext(st.streams, t, pos));
+    }
+    try testing.expect(heads[1].lr_seen == toks.len and heads[1].lr_agree == toks.len and heads[1].host_drafts == toks.len);
 }
 
 test "compact q8 rows score as the full matrix's rows" {

@@ -48,6 +48,12 @@ pub const Hook = struct {
     f: *const fn (*anyopaque) anyerror!void,
 };
 
+/// Called with the HC streams after each layer of a host step (train/qch_test's adapters).
+pub const LayerHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (*anyopaque, usize, []f32) void,
+};
+
 /// CPU-only projection and lookup interception for the sensitivity search.
 pub const WeightProbe = struct {
     ctx: *anyopaque,
@@ -124,6 +130,8 @@ pub const State = struct {
     experts_skipped: u64 = 0,
     /// Count of each (layer, expert) routing choice in decode, [L][E] (zn kld --route-hist).
     route_hist: ?[]u32 = null,
+    /// Each row's routed experts while a speculative loop logs them (spec_sel.zig).
+    routes: ?*@import("spec_route.zig").Log = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// How the KV cache is stored when not kv_f32; set before the first token.
@@ -138,6 +146,7 @@ pub const State = struct {
     taps: ?*@import("taps.zig").Taps = null,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
+    layer_hook: ?LayerHook = null,
     layers: []LayerState,
     streams: []f32,
     logits: []f32,

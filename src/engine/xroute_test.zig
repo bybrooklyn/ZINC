@@ -9,15 +9,24 @@ const xroute = @import("xroute.zig");
 const offload = @import("offload.zig");
 const det = @import("determinism_test.zig");
 
+/// The GPU, where it has the routing kernels (CUDA's and HIP's, not Vulkan's).
+fn routingGpu() !*Gpu {
+    const gpu = Gpu.init(t.allocator, 0) catch return error.SkipZigTest;
+    if (!hal.vulkan()) return gpu;
+    gpu.deinit();
+    return @import("../testkit.zig").skip("GPU routing has no Vulkan kernels (the CPU routes there)", .{});
+}
+
 test "GPU routing and lookup: the CPU's experts and weights, ties too; hits in route order with their slots" {
     const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
     const H = 128;
     const E = 256;
     const xc = (try xcache.XCache.init(gpa, gpu, 1, E, H, 128, 0, 8, .{})).?;
     defer xc.deinit();
-    const r = try xroute.XRoute.init(gpa, gpu, 1, E);
+    const r = try xroute.XRoute.init(gpa, gpu, 1, E, H);
     defer r.deinit(gpu);
     const lg = try gpu.allocF32(E);
     defer gpu.freeDev(lg);
@@ -25,20 +34,20 @@ test "GPU routing and lookup: the CPU's experts and weights, ties too; hits in r
     defer gpu.freeDev(xin);
     const y = try gpu.allocF32(H);
     defer gpu.freeDev(y);
-    var ring = try hal.Backend.allocHostRing(2 * H * 4); // hx | hy
+    var ring = try hal.Backend.allocHostRing(H * 4); // hx
     defer hal.Backend.freeHostRing(&ring);
     const host: [*]f32 = @ptrCast(@alignCast(ring.host_ptr.?));
     var prng = std.Random.DefaultPrng.init(0x3c5);
     const rnd = prng.random();
     var xv: [H]f32 = undefined;
-    var yg: [H]f32 = undefined;
-    for (&xv, &yg) |*a, *b| {
-        a.* = rnd.floatNorm(f32);
-        b.* = rnd.floatNorm(f32);
-    }
+    for (&xv) |*a| a.* = rnd.floatNorm(f32);
     try gpu.put(xin, &xv);
-    try gpu.put(xc.yg, &yg);
-    for (host[H .. 2 * H]) |*v| v.* = rnd.floatNorm(f32);
+    // the hits' outputs (hit order) and the CPU's rows of the misses (miss order)
+    var yk: [8 * H]f32 = undefined;
+    for (&yk) |*v| v.* = rnd.floatNorm(f32);
+    try gpu.put(xc.yk, &yk);
+    const rows: [*]f32 = @ptrCast(@alignCast(r.rows.host_ptr.?));
+    for (rows[0 .. 8 * H]) |*v| v.* = rnd.floatNorm(f32);
     var l: [E]f32 = undefined;
     var map: [E]u32 = undefined;
     var all_hit: usize = 0;
@@ -80,16 +89,24 @@ test "GPU routing and lookup: the CPU's experts and weights, ties too; hits in r
         try gpu.get(&gw, xc.wts);
         try t.expectEqualSlices(u32, &want, @ptrCast(&tb));
         try t.expectEqualSlices(u32, @ptrCast(&ww), @ptrCast(&gw));
-        // x comes down only with a miss; y = the CPU's sum (after its go) or 0, plus the
-        // cached sum
+        // x comes down only with a miss; y = the k experts in routing order (hits from yk,
+        // misses from the CPU's rows after its go), as the CPU sums them
         const miss = want[0] < k;
         all_hit += @intFromBool(!miss);
         for (host[0..H], xv) |a, b| try t.expectEqual(if (miss) b else 0, a);
         if (miss) r.go(0);
-        try r.land(gpu, 0, ring.dev_ptr + H * 4, xc.yg, y, H);
+        try r.land(gpu, 0, xc.yk, y, H);
         var got: [H]f32 = undefined;
         try gpu.get(&got, y);
-        for (got, host[H .. 2 * H], yg) |g, h, c| try t.expectEqual((if (miss) h else 0) + c, g);
+        var ys: [H]f32 = @splat(0);
+        var nh: usize = 0;
+        var nc: usize = 0;
+        for (0..k) |o| {
+            const row = if (mask >> @intCast(o) & 1 != 0) yk[nh * H ..][0..H] else rows[nc * H ..][0..H];
+            if (mask >> @intCast(o) & 1 != 0) nh += 1 else nc += 1;
+            @import("math.zig").axpy(wts[o], row, &ys);
+        }
+        try t.expectEqualSlices(u32, @ptrCast(&ys), @ptrCast(&got));
     }
     try t.expect(all_hit > 5 and r.all_hit == all_hit);
 }
@@ -99,6 +116,8 @@ fn same(w: *det.Wide, gpu: *Gpu, pool: anytype, slots: usize) ![2]u64 {
     const gpa = t.allocator;
     var sa: [2]u64 = undefined;
     var sb: [2]u64 = undefined;
+    const saved = .{ xroute.on, xroute.pipe }; // the defaults again for the tests after
+    defer xroute.on, xroute.pipe = saved;
     xroute.on = false;
     const a = det.run(w, gpu, pool, slots, &sa);
     xroute.on = true;
@@ -122,14 +141,16 @@ fn same(w: *det.Wide, gpu: *Gpu, pool: anytype, slots: usize) ![2]u64 {
 
 test "decode with the GPU routing is the CPU routing's, bit for bit, the cache filling and evicting" {
     const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
     var w: det.Wide = undefined;
     try w.init();
     defer w.deinit();
     _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
     const pool = try @import("pool.zig").Pool.create(gpa, t.io, 4);
     defer pool.destroy();
+    const on0 = xroute.on;
     var every: u64 = 0;
     for ([_]usize{ 2, 4, 6, 7 }) |slots| {
         const n = try same(&w, gpu, pool, slots);
@@ -137,7 +158,10 @@ test "decode with the GPU routing is the CPU routing's, bit for bit, the cache f
         every += n[1];
     }
     try t.expect(every > 0); // and some layers needed nothing from the CPU
-    // lru2 evicts mid-token: the CPU routes
+    try t.expectEqual(on0, xroute.on); // same leaves the default (off) to the tests after
+    // lru2 evicts mid-token: the CPU routes, though GPU routing is on
+    xroute.on = true;
+    defer xroute.on = on0;
     det.cache_opts = .{ .policy = .lru2 };
     defer det.cache_opts = .{};
     const g = try det.run(&w, gpu, pool, 4, null);
@@ -147,9 +171,9 @@ test "decode with the GPU routing is the CPU routing's, bit for bit, the cache f
 }
 
 test "rotated experts routed on the GPU decode as when routed on the CPU" {
-    const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
     det.rotate_seed = 0x5eed;
     defer det.rotate_seed = null;
     var w: det.Wide = undefined;
@@ -161,9 +185,9 @@ test "rotated experts routed on the GPU decode as when routed on the CPU" {
 }
 
 test "with the attention core on the GPU too, GPU routing still decodes as the CPU's" {
-    const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
     const devstep = @import("devstep.zig");
     devstep.gpu_attn = true;
     defer devstep.gpu_attn = false;
@@ -179,6 +203,7 @@ test "a cache of resident layers only (an MTP head's) makes no GPU routing" {
     const gpa = t.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
     var w: det.Wide = undefined;
     try w.init();
     defer w.deinit();

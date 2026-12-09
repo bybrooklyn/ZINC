@@ -61,6 +61,7 @@ extern "c" fn zinc_vk_unload_module(m: Module) void;
 extern "c" fn zinc_vk_get_func(m: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_vk_param_sizes(f: Func, sizes: *[24]u8) c_int;
 extern "c" fn zinc_vk_launch(f: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
+extern "c" fn zinc_vk_pipe_creations() u32;
 
 pub const Backend = struct {
     pub fn init(ordinal: c_int) bool {
@@ -166,6 +167,10 @@ pub const Backend = struct {
         const n = zinc_vk_param_sizes(f, out);
         return if (n < 0) null else @intCast(n);
     }
+    /// Test only: pipelines created so far (rounded-smem key).
+    pub fn pipeCreations() u32 {
+        return zinc_vk_pipe_creations();
+    }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         if (!zinc_vk_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) return error.GpuLaunchFailed;
     }
@@ -225,6 +230,29 @@ test "Vulkan HAL: transfers, a kernel, mapped memory, events" {
     var back: [C]f32 = undefined;
     try B.download(std.mem.asBytes(&back), dw + 4, null);
     try std.testing.expectEqualSlices(f32, &x, &back);
+}
+
+test "Vulkan pipeline smem rounding: growing smem reuses pipelines" {
+    const B = Backend;
+    if (!@import("../testkit.zig").gpuAllowed() or !B.init(0)) return error.SkipZigTest;
+    const m = try B.loadModule();
+    defer B.unloadModule(m);
+    const f = try B.getFunc(m, "mv_warp_f32");
+    var wbase: u32 = 0;
+    var xbase: u32 = 0;
+    var ybase: u32 = 0;
+    var rows: u32 = 0;
+    var cols: u32 = 0;
+    var params = [_]?*anyopaque{ &wbase, &xbase, &ybase, &rows, &cols };
+    const s = B.createStream();
+    defer B.destroyStream(s);
+    const before = B.pipeCreations();
+    var smem: u32 = 4;
+    while (smem <= 4 * 300) : (smem += 4) try B.launch(f, .{ 1, 1, 1 }, .{ 256, 1, 1 }, smem, s, &params);
+    try B.syncStream(s);
+    const made = B.pipeCreations() - before;
+    std.debug.print("vulkan pipeline creations for smem 4..1200: {d}\n", .{made});
+    try std.testing.expect(made <= 10);
 }
 
 fn nz(p: DevPtr) !DevPtr {

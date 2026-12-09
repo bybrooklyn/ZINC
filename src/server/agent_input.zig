@@ -1,5 +1,5 @@
-//! Before the loop: URLs pasted in the last user message are fetched, attached files go
-//! in whole (or, when huge, a note pointing at search_files/read_file).
+//! Before the loop: URLs pasted in the last user message are fetched. Attached files go
+//! in whole in conv_turn.requestBodyFiles (documents-first, every turn), not here.
 const std = @import("std");
 const tools = @import("../tools/tools.zig");
 const loop = tools.loop;
@@ -10,6 +10,7 @@ pub const max_urls = 3;
 /// Add fetched pages and attachments to the last user message of `root`; their steps go
 /// into `o`.
 pub fn input(a: std.mem.Allocator, env: loop.Env, o: *loop.Outcome, root: *std.json.ObjectMap, conv: []const u8, attachments: []const []const u8, sink: loop.Sink) !void {
+    _ = attachments; // documents-first in requestBodyFiles; kept for the call shape
     const msgs = root.get("messages") orelse return;
     if (msgs != .array or msgs.array.items.len == 0) return;
     const last = &msgs.array.items[msgs.array.items.len - 1];
@@ -33,10 +34,6 @@ pub fn input(a: std.mem.Allocator, env: loop.Env, o: *loop.Outcome, root: *std.j
             try steps.append(a, r.step);
             try extra.print(a, "\n\n[Fetched {s}]\n{s}", .{ u, r.text });
         }
-    }
-    if (attachments.len > 0) {
-        const store = env.tenv.store orelse return error.NoFileStore;
-        for (attachments) |id| try extra.appendSlice(a, try store.attachBlock(a, env.tenv.io, conv, id));
     }
     o.steps = steps.items;
     if (extra.items.len == 0) return;

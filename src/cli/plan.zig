@@ -23,16 +23,22 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
         .trunk = .{ int8, tier(z, prec.roomy_exact, prec.default_fine), tier(z, "all", "") },
         .mirror_tok = if (m.ok()) n_attn * m.tokBytes() else 0,
         .mirror_align = 8 * m.gsz,
-        .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size,
+        .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size + draftRows(c),
         .mtp_tok = m.tokBytes(),
         // only bitplane experts can be cached or resident
-        .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytesFor(c.hidden_size, c.moe_inter, xcache.gu3For(model)) else 0,
+        .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, @import("../engine/bpx.zig").widest(model)) else 0,
         .layers = model.layers.len,
         .experts = c.num_experts,
         .experts_file = experts_file,
         .conv_tok = slots.perConversation(model, 1) - conv,
         .conv_fixed = conv,
     };
+}
+
+/// The MTP head's own lm_head rows (its draft vocabulary as int8; none: it shares the model's).
+fn draftRows(c: anytype) u64 {
+    const n = engine.draft_vocab.wanted();
+    return if (n == 0 or n >= c.vocab_size) 0 else n * @import("../engine/mat.zig").q8RowBytes(c.hidden_size);
 }
 
 /// VRAM of the trunk with `exact` classes bf16 and `fine` ones int8 per 32 (as gpu_prec.of).
@@ -147,4 +153,9 @@ test "plan arguments" {
     var w: std.Io.Writer = .fixed(&buf);
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));
+}
+
+test "the MTP head's draft vocabulary rows count in its VRAM (66 MiB for Qwen4's 32K)" {
+    try std.testing.expectEqual(@as(u64, 32768 * 2112), draftRows(.{ .vocab_size = 248320, .hidden_size = 2048 }));
+    try std.testing.expectEqual(@as(u64, 0), draftRows(.{ .vocab_size = 320, .hidden_size = 64 }));
 }

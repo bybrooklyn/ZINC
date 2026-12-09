@@ -255,10 +255,11 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     for (&toks) |*r| for (r) |*x| {
         x.* = prng.random().uintLessThan(u32, @intCast(V));
     };
-    const a = try gpa.alloc(f32, 2 * prompts.len * N * V);
+    const a = try gpa.alloc(f32, 3 * prompts.len * N * V);
     defer gpa.free(a);
     const one = a[0 .. prompts.len * N * V];
-    const all = a[prompts.len * N * V ..];
+    const all = a[prompts.len * N * V ..][0 .. prompts.len * N * V];
+    const cpu = a[2 * prompts.len * N * V ..]; // batched with the CPU's experts
     // with the CPU's experts, then every layer resident (routed on the GPU, then the CPU)
     if (dev.xc) |x| x.deinit();
     dev.xc = null;
@@ -276,6 +277,8 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
         defer bd.deinit();
         try forced(gpa, m, gpu, dev, &bd, &toks, all);
         kls[pass] = meanKl(one, all, V);
+        // the GPU's experts sum as the CPU's: no bit moves
+        if (pass == 0) @memcpy(cpu, all) else try testing.expectEqualSlices(u32, @ptrCast(cpu), @ptrCast(all));
     }
     // the batched GEMMs round unlike the int8 matvecs (as speculative rounds do): close,
     // not bit for bit; the experts add no gap of their own
@@ -290,7 +293,7 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     defer bd.deinit();
     try forced(gpa, m, gpu, dev, &bd, &toks, all);
     try testing.expect(dev.xc.?.s.hits > 0 and dev.xc.?.s.fills > 0);
-    try testing.expect(meanKl(one, all, V) < 1e-3);
+    try testing.expectEqualSlices(u32, @ptrCast(cpu), @ptrCast(all));
     try testing.expect(!gpu.failed);
 }
 

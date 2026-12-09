@@ -84,8 +84,8 @@ The rest is design: what each port needs, what it costs, and the order to do the
 Formats: the experts file is 8-row tiles of 128-weight groups, with f16 scales and int8
 activations in groups of 64.
 - It has no register-width assumption. AVX2 (32 B), NEON (16 B) and SVE all consume it.
-- The GPU expert cache already converts to its own 4-bit rows at upload, which is the
-  per-backend-variant pattern to keep.
+- The CUDA expert cache reads the tiles as stored (a fill is a copy); a backend that
+  wants its own layout can still convert at upload.
 - ZIR (`23`) is device-neutral.
 - So no port needs a new file format. At most a backend converts at load time.
 

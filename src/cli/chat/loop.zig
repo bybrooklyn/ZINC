@@ -22,11 +22,17 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     defer hist.deinit();
     hist.load(c.io, hist_path);
     defer hist.save(c.io, hist_path) catch {};
-    if (!c.disp.color) return cooked(c, &hist);
+    // the line editor needs cursor movement, not color: NO_COLOR keeps it, uncolored
+    if (!term.editable(0) or !term.editable(1)) return cooked(c, &hist);
     var raw = term.Raw.enter(0, c.disp.out) catch return cooked(c, &hist);
     defer raw.leave();
+    // engine diagnostics must not land in the live line: stderr to a file, shown above the prompt
+    var fp: [600]u8 = undefined;
+    if (std.fmt.bufPrintSentinel(&fp, "{s}/chat_diag.log", .{std.fs.path.dirname(hist_path) orelse "."}, 0)) |p| c.diag.start(p) else |_| {}
+    defer c.diag.stop(c.gpa);
     // Ctrl+C is a key here; SIGTERM ends the session like Ctrl+D
     shutdown.install() catch {};
+    term.watchResize();
     var poller: term.Poller = .{ .gpa = c.gpa };
     defer poller.typeahead.deinit(c.gpa);
     c.disp.poll = .{ .ctx = &poller, .f = term.Poller.check };
@@ -34,12 +40,13 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
 
     var ed = ed_zig.Editor.init(c.gpa, &hist);
     defer ed.deinit();
-    var view: View = .{};
+    var view: View = .{ .color = c.disp.color };
     var list: std.ArrayList([]const u8) = .empty;
     defer list.deinit(c.gpa);
     const out = c.disp.out;
     while (true) {
         ed.reset();
+        c.diag.flush(c.gpa, out, c.disp.color);
         const action = try readLine(c, &ed, &view, &poller, &list);
         switch (action) {
             .eof => {
@@ -79,6 +86,10 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
             if (n == 0) {
                 if (eof) return .eof;
                 ed.parser.timeout();
+                if (!term.resized()) continue;
+                view.width = term.width(1); // SIGWINCH: redraw at the new width now
+                try view.draw(out, ed.line(), ed.cur);
+                try out.flush();
                 continue;
             }
             chunk = buf[0..n];
@@ -89,6 +100,8 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                 .none => {},
                 .submit, .eof => |a| {
                     try poller.typeahead.insertSlice(c.gpa, 0, chunk[i + 1 ..]);
+                    // drawn first: a line typed ahead during the reply shows before it goes
+                    try view.draw(out, ed.line(), ed.cur);
                     try view.finish(out, ed.line());
                     try out.flush(); // Enter shows at once, not with the first token
                     return a;
@@ -96,10 +109,14 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                 .cancel => {
                     try out.writeAll(" \x1b[2m^C\x1b[0m");
                     try view.finish(out, "");
-                    // at an empty prompt Ctrl+C quits, unless it is a second tap of the one
-                    // that just stopped a reply
-                    if (was_empty and term.nowMs() - poller.stopped_ms > 500) return .eof;
-                    if (was_empty) try out.writeAll("\x1b[2m(Ctrl+C again or Ctrl+D to quit)\x1b[0m\n");
+                    // at an empty prompt a second Ctrl+C quits (not a double tap on the one
+                    // that just stopped a reply)
+                    const now = term.nowMs();
+                    if (was_empty and now - poller.cancel_ms < 2000 and now - poller.stopped_ms > 500) return .eof;
+                    if (was_empty) {
+                        poller.cancel_ms = now;
+                        try out.writeAll("\x1b[2m(Ctrl+C again or Ctrl+D to quit)\x1b[0m\n");
+                    }
                     try poller.typeahead.insertSlice(c.gpa, 0, chunk[i + 1 ..]);
                     return .cancel;
                 },
@@ -133,11 +150,18 @@ fn cooked(c: *Chat, hist: *History) !void {
     var r = std.Io.File.stdin().reader(c.io, &buf);
     var msg: std.ArrayList(u8) = .empty;
     defer msg.deinit(c.gpa);
+    var lb: std.Io.Writer.Allocating = .init(c.gpa); // a line of any length
+    defer lb.deinit();
     while (true) {
         try out.writeAll(if (msg.items.len == 0) "> " else ". ");
         try out.flush();
-        const l = (r.interface.takeDelimiter('\n') catch return) orelse return;
-        const t = std.mem.trimEnd(u8, l, "\r");
+        lb.clearRetainingCapacity();
+        const eof = if (r.interface.streamDelimiter(&lb.writer, '\n')) |_| blk: {
+            r.interface.toss(1);
+            break :blk false;
+        } else |e| if (e == error.EndOfStream) true else return;
+        if (eof and lb.written().len == 0) return;
+        const t = std.mem.trimEnd(u8, lb.written(), "\r");
         if (std.mem.endsWith(u8, t, "\\")) {
             try msg.appendSlice(c.gpa, t[0 .. t.len - 1]);
             try msg.append(c.gpa, '\n');

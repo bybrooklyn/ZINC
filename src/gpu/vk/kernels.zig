@@ -40,7 +40,8 @@ pub const list = [_]Kernel{
 }) ++ each("gdn", &.{
     "k_gdn_head1", "k_gdn_head1n", "k_gdn_conv_head1n", "k_gdn_conv_n", "k_l2norm_n", "k_gdn_head_n", "k_gdn_head_n128",
 }) ++ each("moe", &.{
-    "k_xc_act", "k_xc_sum", "k_route", "k_route_n", "k_rot_quant_x", "k_xc_act_rot", "k_rot_quant_xn",
+    "k_xc_act", "k_route",  "k_route_n",     "k_xc_act_rot", "k_rot_quant_xn", "k_xe_quant",
+    "k_xe_act", "k_xe_sum", "k_xe_sum_rows", "k_xe_rot_x",   "k_xe_act_rot",
 }) ++ each("attn", &.{
     "k_attn_prep",   "k_attn_prepq",   "k_attn_key8",    "k_nv4_rows",       "k_attn_score", "k_attn_score8", "k_attn_topk",
     "k_attn_attend", "k_attn_attend4", "k_attn_combine", "k_attn_combine_q", "k_pf_topk",    "k_pf_qprep",    "k_pf_score",
@@ -49,7 +50,7 @@ pub const list = [_]Kernel{
     .{ .name = "mm_q8q8", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
-    .{ .name = "k_xc_mv", .src = "moe", .dot = true },
+    .{ .name = "k_xe_mv", .src = "moe", .dot = true },
     // cooperative matrices: loaded where the device has them
     .{ .name = "mm_q8q8_tc", .src = "coop" },
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },

@@ -10,12 +10,36 @@ pub const Reply = struct { status: []const u8, body: []u8 };
 
 pub const Settings = struct {
     instructions: []const u8 = "",
-    thinking: []const u8 = "high",
+    thinking: []const u8 = "auto",
     tools: struct { enabled: bool = true, mode: []const u8 = "auto" } = .{},
     theme: []const u8 = "system",
+    /// ZInC's system prompt (sys_prompt.zig): text "" is the built-in one; api: also for
+    /// /v1/chat/completions (before the client's own system messages).
+    prompt: struct {
+        enabled: bool = true,
+        text: []const u8 = "",
+        personality: []const u8 = "friendly",
+        custom: []const u8 = "",
+        verbosity: []const u8 = "balanced",
+        api: bool = false,
+    } = .{},
 };
 
-const thinking_values = [_][]const u8{ "off", "low", "high", "xhigh" };
+const thinking_values = [_][]const u8{ "auto", "off", "low", "medium", "high", "xhigh" };
+const sys_prompt = @import("sys_prompt.zig");
+
+/// The prompt settings as sys_prompt takes them (valid: checked on load and PUT).
+pub fn promptOptions(s: Settings) sys_prompt.Options {
+    const p = s.prompt;
+    return .{
+        .enabled = p.enabled,
+        .text = p.text,
+        .personality = std.meta.stringToEnum(sys_prompt.Personality, p.personality) orelse .friendly,
+        .custom = p.custom,
+        .verbosity = std.meta.stringToEnum(sys_prompt.Verbosity, p.verbosity) orelse .balanced,
+        .instructions = s.instructions,
+    };
+}
 
 const tool_settings = @import("../tools/settings.zig");
 var tools_now: tool_settings.Settings = .{};
@@ -49,7 +73,8 @@ pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8) Settings {
 
 fn valid(s: Settings) bool {
     const t = for (thinking_values) |v| (if (std.mem.eql(u8, v, s.thinking)) break true) else false;
-    return t and (std.mem.eql(u8, s.tools.mode, "auto") or std.mem.eql(u8, s.tools.mode, "manual"));
+    const p = std.meta.stringToEnum(sys_prompt.Personality, s.prompt.personality) != null and std.meta.stringToEnum(sys_prompt.Verbosity, s.prompt.verbosity) != null;
+    return t and p and (std.mem.eql(u8, s.tools.mode, "auto") or std.mem.eql(u8, s.tools.mode, "manual"));
 }
 
 pub fn writeAtomic(a: std.mem.Allocator, io: std.Io, p: []const u8, data: []const u8) !void {
@@ -86,12 +111,20 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             const o = v.object;
             if (o.get("instructions")) |x| s.instructions = if (x == .string) x.string else return try bad(a, "instructions: a string");
             if (o.get("theme")) |x| s.theme = if (x == .string) x.string else return try bad(a, "theme: a string");
-            if (o.get("thinking")) |x| s.thinking = if (x == .string) x.string else return try bad(a, "thinking: off, low, high or xhigh");
+            if (o.get("thinking")) |x| s.thinking = if (x == .string) x.string else return try bad(a, "thinking: auto, off, low, medium, high or xhigh");
             if (o.get("tools")) |t| if (t == .object) {
                 if (t.object.get("enabled")) |x| s.tools.enabled = if (x == .bool) x.bool else return try bad(a, "tools.enabled: a boolean");
                 if (t.object.get("mode")) |x| s.tools.mode = if (x == .string) x.string else return try bad(a, "tools.mode: auto or manual");
             };
-            if (!valid(s)) return try bad(a, "thinking: off|low|high|xhigh; tools.mode: auto|manual");
+            if (o.get("prompt")) |p| if (p == .object) {
+                inline for (.{ "enabled", "api" }) |k| if (p.object.get(k)) |x| {
+                    @field(s.prompt, k) = if (x == .bool) x.bool else return try bad(a, "prompt." ++ k ++ ": a boolean");
+                };
+                inline for (.{ "text", "personality", "custom", "verbosity" }) |k| if (p.object.get(k)) |x| {
+                    @field(s.prompt, k) = if (x == .string) x.string else return try bad(a, "prompt." ++ k ++ ": a string");
+                };
+            };
+            if (!valid(s)) return try bad(a, "thinking: auto|off|low|medium|high|xhigh; tools.mode: auto|manual; prompt.personality: neutral|friendly|technical|professional|custom; prompt.verbosity: concise|balanced|detailed");
             try writeAtomic(a, io, try dataPath(a, io, home, "settings.json"), try std.json.Stringify.valueAlloc(a, s, .{ .whitespace = .indent_2 }));
             setTools(s);
         } else if (!get) return null;
@@ -280,7 +313,7 @@ test "settings, admin and MCP: read defaults, validate, persist" {
             return (try handle(al, std.testing.io, h, m, p, b, null)).?;
         }
     };
-    try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/settings", "")).body, "\"thinking\":\"high\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/settings", "")).body, "\"thinking\":\"auto\"") != null);
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/settings", "{\"thinking\":\"max\"}")).status);
     _ = try T.call(a, home, "PUT", "/zinc/settings", "{\"instructions\":\"Be brief.\",\"tools\":{\"mode\":\"manual\"}}");
     const s = load(a, io, home);
@@ -288,6 +321,16 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expectEqualStrings("manual", s.tools.mode);
     try std.testing.expectEqual(tool_settings.Mode.manual, toolSettings().mode);
     defer tools_now = .{};
+    // the system prompt: defaults, validated, partial updates keep the rest
+    try std.testing.expect(s.prompt.enabled and !s.prompt.api and std.mem.eql(u8, s.prompt.personality, "friendly"));
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/settings", "{\"prompt\":{\"personality\":\"pirate\"}}")).status);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/settings", "{\"prompt\":{\"enabled\":\"no\"}}")).status);
+    _ = try T.call(a, home, "PUT", "/zinc/settings", "{\"prompt\":{\"personality\":\"custom\",\"custom\":\"Dry wit.\",\"verbosity\":\"concise\"}}");
+    _ = try T.call(a, home, "PUT", "/zinc/settings", "{\"prompt\":{\"enabled\":false,\"api\":true}}");
+    const o = promptOptions(load(a, io, home));
+    try std.testing.expect(!o.enabled and o.personality == .custom and o.verbosity == .concise and load(a, io, home).prompt.api);
+    try std.testing.expectEqualStrings("Dry wit.", o.custom);
+    try std.testing.expectEqualStrings("Be brief.", o.instructions);
 
     const adm = try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":65536,\"host\":\"0.0.0.0\",\"mtp\":\"off\",\"experts\":\"none\",\"ram\":20000}");
     try std.testing.expect(std.mem.indexOf(u8, adm.body, "\"context\":65536") != null and std.mem.indexOf(u8, adm.body, "\"host\":\"0.0.0.0\"") != null);

@@ -91,6 +91,7 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
     var sel = st.moe_sel[0..top_k];
     var wts = st.moe_w[0..top_k];
     route(c, logits, sel, wts);
+    if (st.routes) |g| g.put(li, 1, sel, top_k);
 
     if (st.trace) |tr| {
         if (tr.router) |r| {
@@ -188,6 +189,14 @@ pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, s
         if (q and !bf16Down()) st.qmatvec(m.q_down.?.rowsView(e * H, H), gu[0..I], y) else st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);
         axpy(wt, y, out);
     }
+}
+
+/// The bitplane experts sel on x, each one's output unweighted: [sel.len][H] (moe_y).
+pub fn expertRows(c: *const Config, st: *State, m: *const Moe, x: []const f32, sel: []const u32) []const f32 {
+    const t0 = Gpu.now();
+    defer st.expert_ns += Gpu.now() - t0;
+    if (sel.len > 0) bpStep(c, st, m.bp.?, sel, x);
+    return st.moe_y[0 .. sel.len * c.hidden_size];
 }
 
 /// out += the shared expert's output, its gate/up already in moe_sg/moe_su.
@@ -293,6 +302,7 @@ pub fn sortSlots(b: *const Batch, ns: usize, E: usize) void {
 pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const router_start = st.decodeNow();
     routeBatch(c, li, b, n);
+    if (st.routes) |g| g.put(li, n, b.sel, c.top_k);
     st.timeDecode(.shared_router, router_start);
     batchChosen(c, st, m, li, b, n, x, out);
 }
@@ -308,6 +318,17 @@ pub fn routeBatch(c: *const Config, li: usize, b: *const Batch, n: usize) void {
 /// batchRouted with the choice made (b.sel, b.wts); slots of weight 0 are skipped (their
 /// experts run elsewhere, e.g. from the VRAM cache).
 pub fn batchChosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
+    chosen(c, st, m, li, b, n, x, out);
+}
+
+/// batchChosen for bitplane experts without the sums: each slot's output in b.slot_y, for
+/// a caller that adds them to the GPU's in routing order (round_x.mixed).
+pub fn batchSlots(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32) void {
+    std.debug.assert(m.bp != null and !st.bf16_experts);
+    chosen(c, st, m, li, b, n, x, null);
+}
+
+fn chosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out_: ?[]f32) void {
     const H = c.hidden_size;
     const E = c.num_experts;
     const I = c.moe_inter;
@@ -346,11 +367,12 @@ pub fn batchChosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
         wdn.rowsView(e * H, H).willNeed();
     };
 
-    @memset(out[0 .. n * H], 0);
+    if (out_) |o| @memset(o[0 .. n * H], 0);
     const t0 = Gpu.now();
     if (m.bp != null and !st.bf16_experts) {
-        bpBatch(c, st, m.bp.?, b, n, x, out, 0, E);
+        bpBatch(c, st, m.bp.?, b, n, x, out_, 0, E);
     } else for (0..E) |e| {
+        const out = out_.?;
         const slots = b.order[b.start[e]..b.start[e + 1]];
         const ne = slots.len;
         if (ne == 0) continue;
@@ -421,7 +443,7 @@ var parts: ?usize = null;
 fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: []const f32, gu: []f32, y: []f32) void {
     const I = c.moe_inter;
     bpx.xmat.gemv(&bp.gu[e], aq.ptr, sum.ptr, scale.ptr, gu.ptr);
-    for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
+    for (gu[0..I], gu[I..]) |*a, u| a.* = math.siluX(a.*) * u;
     var aq2: [8192]i8 align(64) = undefined;
     var sum2: [8192 / bpx.ag]i32 = undefined;
     var s2: [8192 / bpx.ag]f32 = undefined;
@@ -433,8 +455,8 @@ fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []cons
 /// Prefill: each active expert of [e_lo, e_hi) on a pool thread, its tokens through the
 /// bitplane kernels: batched (each tile decoded once) from bpx.gemm_min tokens, one by one
 /// below. out += their weighted outputs.
-pub fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32, e_lo: usize, e_hi: usize) void {
-    bpBatchOf(c, st, bp, b, n, x, out, e_lo, e_hi, null);
+pub fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out_: ?[]f32, e_lo: usize, e_hi: usize) void {
+    bpBatchOf(c, st, bp, b, n, x, out_, e_lo, e_hi, null);
 }
 
 /// bpBatch over the experts `ids` (xpf's CPU share).
@@ -442,7 +464,7 @@ pub fn bpBatchIds(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, 
     bpBatchOf(c, st, bp, b, n, x, out, 0, ids.len, ids);
 }
 
-fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32, e_lo: usize, e_hi: usize, ids: ?[]const u16) void {
+fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out_: ?[]f32, e_lo: usize, e_hi: usize, ids: ?[]const u16) void {
     const H = c.hidden_size;
     const k = c.top_k;
     const gH = bpx.actGroups(H);
@@ -485,6 +507,7 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
     };
     var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids };
     if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
+    const out = out_ orelse return; // the caller sums slot_y
     var mine: [1024]bool = undefined;
     if (ids) |d| {
         @memset(mine[0..c.num_experts], false);

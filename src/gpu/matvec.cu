@@ -950,109 +950,10 @@ extern "C" __global__ void __launch_bounds__(256) k_gdn_out(const float *qkv, un
     }
 }
 
-// ---- the VRAM expert cache: routed experts in 4-bit codes, run on the GPU ----
-// A cached expert is gate_up (2I x H) then down (H x I): each row is cols/2 bytes of codes,
-// where byte b of a 16-weight chunk holds weight b (low nibble) and b+8 (high), then the
-// row's f16 scales, one per 128. w = s * (code - zp): zp 3.5 for gate_up, 7.5 for down.
-// The hit list (slot, weight) lives in VRAM, so the launches are the same every token.
+// ---- the VRAM expert cache: its kernels are xexact.cuh's (the file's tiles, the CPU's bits) ----
 
-// rows padded to 8 bytes: the codes are read as uint2
-__device__ __forceinline__ size_t xcRow(unsigned cols) { return ((size_t)cols / 2 + cols / 128 * 2 + 7) & ~(size_t)7; }
-
-// Row `row` of one cached matrix against int8 x (scale per 64), lanes t, t+n, ...
-__device__ float xcPart(const unsigned char *m, const signed char *xq, const float *xs, unsigned row, unsigned cols, float zp, unsigned t, unsigned n) {
-    const unsigned char *r = m + (size_t)row * xcRow(cols);
-    const __half *sc = (const __half *)(r + cols / 2);
-    float acc = 0.f;
-    for (unsigned j = t; j < cols / 16; j += n) {
-        uint2 v = ((const uint2 *)r)[j];
-        int4 a = ((const int4 *)xq)[j];
-        int lo0 = v.x & 0x0F0F0F0F, lo1 = v.y & 0x0F0F0F0F; // weights 0..7
-        int hi0 = (v.x >> 4) & 0x0F0F0F0F, hi1 = (v.y >> 4) & 0x0F0F0F0F; // weights 8..15
-        int d = __dp4a(lo0, a.x, 0);
-        d = __dp4a(lo1, a.y, d);
-        d = __dp4a(hi0, a.z, d);
-        d = __dp4a(hi1, a.w, d);
-        int sx = __dp4a(0x01010101, a.x, 0);
-        sx = __dp4a(0x01010101, a.y, sx);
-        sx = __dp4a(0x01010101, a.z, sx);
-        sx = __dp4a(0x01010101, a.w, sx);
-        acc += __half2float(sc[j / 8]) * xs[j / 4] * ((float)d - zp * (float)sx);
-    }
-    return acc;
-}
-
-// out[i][row] for the hit experts i < count[0] (grid.y = max hits); one warp per row.
-extern "C" __global__ void k_xc_mv(const unsigned char *pool, const unsigned *slots, const unsigned *count,
-                                   unsigned long long slot_bytes, unsigned long long moff, const signed char *xq,
-                                   const float *xs, unsigned long long xstride, float *out, unsigned rows, unsigned cols, float zp) {
-    unsigned i = blockIdx.y;
-    if (i >= count[0]) return;
-    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
-    if (row >= rows) return;
-    const unsigned char *m = pool + (size_t)slots[i] * slot_bytes + moff;
-    float s = warpSum(xcPart(m, xq + i * xstride, xs + i * (xstride / 64), row, cols, zp, lane, 32));
-    if (lane == 0) out[(size_t)i * rows + row] = s;
-}
-
-// Compact BP3 rows (xpack.rows3): per 32 weights 3 u32 bit planes (bit j: weight j), then
-// the row's f16 scales per 128; w = s * (code - zp).
-__device__ __forceinline__ size_t xcRow3(unsigned cols) { return ((size_t)cols / 32 * 12 + cols / 128 * 2 + 7) & ~(size_t)7; }
-
-// bits 0..3 of n as bytes 0..3 (0 or 1)
-__device__ __forceinline__ unsigned xcSpread4(unsigned n) {
-    unsigned v = (n & 15u) * 0x01010101u & 0x08040201u;
-    return ((v + 0x7f7f7f7fu) >> 7) & 0x01010101u;
-}
-
-// codes of weights s..s+3 of a 32-weight step, one a byte
-__device__ __forceinline__ int xcCodes4(unsigned p0, unsigned p1, unsigned p2, unsigned s) {
-    return (int)(xcSpread4(p0 >> s) | xcSpread4(p1 >> s) << 1 | xcSpread4(p2 >> s) << 2);
-}
-
-__device__ float xcPart3(const unsigned char *m, const signed char *xq, const float *xs, unsigned row, unsigned cols, float zp, unsigned t, unsigned n) {
-    const unsigned char *r = m + (size_t)row * xcRow3(cols);
-    const __half *sc = (const __half *)(r + cols / 32 * 12);
-    float acc = 0.f;
-    for (unsigned j = t; j < cols / 32; j += n) {
-        const unsigned *p = (const unsigned *)(r + 12 * j);
-        unsigned p0 = p[0], p1 = p[1], p2 = p[2];
-        int4 a = ((const int4 *)xq)[2 * j], b = ((const int4 *)xq)[2 * j + 1];
-        int d = __dp4a(xcCodes4(p0, p1, p2, 0), a.x, 0);
-        d = __dp4a(xcCodes4(p0, p1, p2, 4), a.y, d);
-        d = __dp4a(xcCodes4(p0, p1, p2, 8), a.z, d);
-        d = __dp4a(xcCodes4(p0, p1, p2, 12), a.w, d);
-        d = __dp4a(xcCodes4(p0, p1, p2, 16), b.x, d);
-        d = __dp4a(xcCodes4(p0, p1, p2, 20), b.y, d);
-        d = __dp4a(xcCodes4(p0, p1, p2, 24), b.z, d);
-        d = __dp4a(xcCodes4(p0, p1, p2, 28), b.w, d);
-        int sx = __dp4a(0x01010101, a.x, 0);
-        sx = __dp4a(0x01010101, a.y, sx);
-        sx = __dp4a(0x01010101, a.z, sx);
-        sx = __dp4a(0x01010101, a.w, sx);
-        sx = __dp4a(0x01010101, b.x, sx);
-        sx = __dp4a(0x01010101, b.y, sx);
-        sx = __dp4a(0x01010101, b.z, sx);
-        sx = __dp4a(0x01010101, b.w, sx);
-        acc += __half2float(sc[j / 4]) * xs[j / 2] * ((float)d - zp * (float)sx);
-    }
-    return acc;
-}
-
-// k_xc_mv over compact BP3 rows (gate_up with xcache.gu3).
-extern "C" __global__ void k_xc_mv3(const unsigned char *pool, const unsigned *slots, const unsigned *count,
-                                    unsigned long long slot_bytes, unsigned long long moff, const signed char *xq,
-                                    const float *xs, unsigned long long xstride, float *out, unsigned rows, unsigned cols, float zp) {
-    unsigned i = blockIdx.y;
-    if (i >= count[0]) return;
-    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
-    if (row >= rows) return;
-    const unsigned char *m = pool + (size_t)slots[i] * slot_bytes + moff;
-    float s = warpSum(xcPart3(m, xq + i * xstride, xs + i * (xstride / 64), row, cols, zp, lane, 32));
-    if (lane == 0) out[(size_t)i * rows + row] = s;
-}
-
-// act = silu(gate) * up per hit, quantized to int8 per 64 (one warp per group of 64).
+// act = silu(gate) * up per hit, quantized to int8 per 64 (one warp per group of 64): prefill's
+// streamed experts (xpf.zig); the cache's is k_xe_act (xexact.cuh).
 extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, signed char *aq, float *as, unsigned I) {
     unsigned i = blockIdx.y;
     if (i >= count[0]) return;
@@ -1067,15 +968,6 @@ extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, sign
     aq[(size_t)i * I + g * 64 + lane] = (signed char)__float2int_rn(v0 * inv);
     aq[(size_t)i * I + g * 64 + 32 + lane] = (signed char)__float2int_rn(v1 * inv);
     if (lane == 0) as[(size_t)i * (I / 64) + g] = m / 127.f;
-}
-
-// y[j] = sum over hits of w[i] * yk[i][j]
-extern "C" __global__ void k_xc_sum(const float *yk, const float *w, const unsigned *count, float *y, unsigned H) {
-    unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= H) return;
-    float s = 0.f;
-    for (unsigned i = 0; i < count[0]; i++) s += w[i] * yk[(size_t)i * H + j];
-    y[j] = s;
 }
 
 // moe.route on the GPU, one warp: the k largest logits (lower index on ties), ascending
@@ -1163,10 +1055,11 @@ extern "C" __global__ void k_xroute(const float *l, unsigned E, unsigned k, unsi
     if (t == 0) *flag = miss ? 2 : 1;
 }
 
-// y = the CPU's sum (mapped hy) if k_xroute saw misses, else 0, plus the cached sum yg:
-// the put of hy and k_add in one launch. With misses it first waits for the host's *go.
-extern "C" __global__ void k_xland(const unsigned *st, const volatile unsigned *go, const float *hy, const float *yg,
-                                   float *y, unsigned n) {
+// y = the layer's k experts in routing order (log: ids 8 | wts 8 | hit mask | k), as the
+// CPU sums them: a hit is the cache's output (yk, hit order), a miss the CPU's row (mapped
+// rows, miss order). With misses it first waits for the host's *go.
+extern "C" __global__ void k_xland(const unsigned *st, const volatile unsigned *go, const volatile unsigned *log,
+                                   const volatile float *rows, const float *yk, float *y, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned miss = st[0];
     if (miss) {
@@ -1180,8 +1073,13 @@ extern "C" __global__ void k_xland(const unsigned *st, const volatile unsigned *
         __threadfence_system();
     }
     if (i >= n) return;
-    float h = miss ? ((const volatile float *)hy)[i] : 0.f;
-    y[i] = h + yg[i];
+    unsigned k = log[17], mask = log[16], h = 0, c = 0;
+    float s = 0.f;
+    for (unsigned o = 0; o < k; o++) {
+        float v = (mask >> o) & 1 ? yk[(size_t)(h++) * n + i] : rows[(size_t)(c++) * n + i];
+        s = __fadd_rn(s, __fmul_rn(__uint_as_float(log[8 + o]), v));
+    }
+    y[i] = s;
 }
 
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
@@ -1316,6 +1214,100 @@ extern "C" __global__ void k_mix_q(const float *normed, const float *gate, float
         s1 += sigm(gate[k * H + j1]) * normed[k * H + j1];
     }
     put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
+}
+
+// k_rank_act_q, mvs_q8q8_256_16 (the up projection, rank 256 -> 4 streams of H) and k_mix_q in one
+// launch (hc = 4). Block g owns outputs 64g..64g+63 of every stream: rows k * H + 64g + 0..63,
+// 16 threads a row, so the sums are mvs_q8q8_256_16's and the outputs k_mix_q's, bit for bit.
+extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned char *w, const float *r, const float *normed, float *out,
+                                                               signed char *xq, float *xs, unsigned H, float inv_hc) {
+    __shared__ __align__(16) signed char sq[256];
+    __shared__ float ss[4], sg[4][64], sn[4][64];
+    constexpr size_t RB = (256 + 256 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 15, rr = threadIdx.x >> 4, base = blockIdx.x * 64;
+    int4 v[4];
+    float s[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        const unsigned char *row = w + (size_t)(k * H + base + rr) * RB;
+        v[k] = ((const int4 *)row)[t];
+        s[k] = __half2float(((const __half *)(row + 256))[t / 4]);
+    }
+    float nv[4]; // the mixed values, loaded while the weights come
+    if (t == 0) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) nv[k] = normed[k * H + base + rr];
+    }
+    if (threadIdx.x < 128) { // the rank's int8 copy: a warp per 64, as put64q
+        unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
+        float a = siluf(r[b0 + lane] * inv_hc), b = siluf(r[b0 + 32 + lane] * inv_hc);
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        sq[b0 + lane] = (signed char)__float2int_rn(a * iv);
+        sq[b0 + 32 + lane] = (signed char)__float2int_rn(b * iv);
+        if (lane == 0) ss[b0 / 64] = m / 127.f;
+    }
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        int d = __dp4a(v[k].x, a.x, 0);
+        d = __dp4a(v[k].y, a.y, d);
+        d = __dp4a(v[k].z, a.z, d);
+        d = __dp4a(v[k].w, a.w, d);
+        float acc = 0.f;
+        acc += s[k] * sx * (float)d;
+        for (int o = 8; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        if (t == 0) {
+            sg[k][rr] = sigm(acc);
+            sn[k][rr] = nv[k];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        unsigned lane = threadIdx.x;
+        float s0 = 0.f, s1 = 0.f;
+        for (unsigned k = 0; k < 4; k++) {
+            s0 += sg[k][lane] * sn[k][lane];
+            s1 += sg[k][lane + 32] * sn[k][lane + 32];
+        }
+        put64q(out, xq, xs, base, lane, s0 / 4, s1 / 4);
+    }
+}
+
+// k_silu_mul_q then mvs_q8q8_512_32 (the shared expert's down projection) in one launch: each
+// block quantizes silu(g) * u itself (8 warps, a group of 64 each), then its 8 rows' sums are
+// mvs_q8q8_512_32's, bit for bit.
+extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q8_512(const unsigned char *w, const float *g, const float *u, float *y,
+                                                                   unsigned rows) {
+    __shared__ __align__(16) signed char sq[512];
+    __shared__ float ss[8];
+    constexpr size_t RB = (512 + 512 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 31, rr = threadIdx.x >> 5, row = blockIdx.x * 8 + rr;
+    const unsigned char *r = w + (size_t)(row < rows ? row : rows - 1) * RB;
+    const int4 v = ((const int4 *)r)[t];
+    const float s = __half2float(((const __half *)(r + 512))[t / 4]);
+    const unsigned b0 = rr * 64;
+    const float a0 = siluf(g[b0 + t]) * u[b0 + t], a1 = siluf(g[b0 + 32 + t]) * u[b0 + 32 + t];
+    float m = fmaxf(fabsf(a0), fabsf(a1));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float iv = m > 0.f ? 127.f / m : 0.f;
+    sq[b0 + t] = (signed char)__float2int_rn(a0 * iv);
+    sq[b0 + 32 + t] = (signed char)__float2int_rn(a1 * iv);
+    if (t == 0) ss[rr] = m / 127.f;
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+    int d = __dp4a(v.x, a.x, 0);
+    d = __dp4a(v.y, a.y, d);
+    d = __dp4a(v.z, a.z, d);
+    d = __dp4a(v.w, a.w, d);
+    float acc = 0.f;
+    acc += s * sx * (float)d;
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (t == 0 && row < rows) y[row] = acc;
 }
 
 extern "C" __global__ void k_silu_mul_q(float *gt, const float *u, signed char *xq, float *xs, unsigned n) {
@@ -2235,13 +2227,6 @@ __device__ void rotQuant(float *s, unsigned n, signed char *q, float *qs, float 
     }
 }
 
-// R x as int8 per 64 (one block, n <= ROT_MAX).
-extern "C" __global__ void __launch_bounds__(1024) k_rot_quant_x(const float *x, signed char *xq, float *xs, unsigned n, unsigned seed) {
-    __shared__ float s[ROT_MAX];
-    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) s[i] = x[i] * rotSign(seed, i);
-    rotQuant(s, n, xq, xs, rsqrtf((float)n));
-}
-
 // k_xc_act with h rotated: one block per hit (grid.x = max hits), I <= ROT_MAX.
 extern "C" __global__ void __launch_bounds__(1024) k_xc_act_rot(const float *gu, const unsigned *count, signed char *aq, float *as, unsigned I, unsigned seed) {
     __shared__ float s[ROT_MAX];
@@ -2259,6 +2244,8 @@ extern "C" __global__ void __launch_bounds__(1024) k_rot_quant_xn(const float *x
     for (unsigned i = threadIdx.x; i < cols; i += blockDim.x) s[i] = x[b * cols + i] * rotSign(seed, i);
     rotQuant(s, cols, xq + b * cols, xs + b * (cols / 64), rsqrtf((float)cols));
 }
+
+#include "xexact.cuh"
 
 // ---- prefill's routed experts streamed through VRAM (src/engine/xpf.zig) ----
 // A piece holds some experts of a layer in the file's own layout: BP3 gate_up tiles, their

@@ -3,6 +3,7 @@ const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat = @import("../tok/chat.zig");
 const tool_call = @import("tool_call.zig");
 const responses = @import("responses.zig");
+const think_req = @import("think_req.zig");
 const placement = @import("placement.zig");
 const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
@@ -27,6 +28,8 @@ const conv_store = @import("conv_store.zig");
 const conv_api = @import("conv_api.zig");
 const conv_turn = @import("conv_turn.zig");
 const settings_api = @import("settings_api.zig");
+const prompt_srv = @import("prompt_srv.zig");
+const warm_prompt = @import("warm_prompt.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -121,6 +124,8 @@ pub const ServerConfig = struct {
     home: ?[]const u8 = null,
     /// POST /zinc/admin/restart (serve re-execs itself); null: 501.
     restart: settings_api.Restart = null,
+    /// This computer for the system prompt's runtime block (runtime_info.machine); "" none.
+    machine: []const u8 = "",
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
@@ -803,11 +808,23 @@ fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
 
 /// Encode the prompt's images (under the model lock) and expand each pad to its patch count.
 /// Null when there are none; deinit the result after the request (the session's images
-/// point into it).
+/// point into it). `abort` (a draft's preempt flag) ends it between encoder layers.
 pub fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
+    return withImagesHook(alloc, cfg, tok, prompt, null);
+}
+
+/// withImages with an extra per-layer abort check (read-ahead: the scheduler's preempt).
+pub fn withImagesHook(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt, abort: ?*const std.atomic.Value(bool)) !?engine.vision_input.Out {
     var p = try planImages(alloc, cfg, tok, prompt) orelse return null;
     defer p.deinit(alloc);
-    return try encodeImages(alloc, cfg, tok, prompt, &p, null);
+    const hook: ?engine.Hook = if (abort) |flag| .{ .ctx = @constCast(flag), .f = abortCheck } else null;
+    return try encodeImages(alloc, cfg, tok, prompt, &p, hook);
+}
+
+fn abortCheck(ctx: *anyopaque) anyerror!void {
+    const flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ctx));
+    if (flag.load(.acquire)) return error.ClientDisconnected;
+    try shutdown.chunkCheck(ctx);
 }
 
 /// withImages after planImages; `hook` runs after each encoder layer.
@@ -1357,6 +1374,9 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer lm.stops = .{};
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
+            var think = try think_req.budget(tools_arena.allocator(), tok, req_root, prompt.thinking);
+            lm.think = if (think) |*b| b else null;
+            defer lm.think = null;
             const stop_id = tok.special_to_id.get("<|im_end|>");
             lm.generation_usage = &measurements;
             defer lm.generation_usage = null;
@@ -1446,8 +1466,13 @@ fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Re
             return try jsonResponse(alloc, .{ .stopped = conv_turn.stop(sp.id) });
         if (try conv_api.handle(a, st, method, target, body)) |r| return .{ .status = r.status, .content_type = r.content_type, .body = try alloc.dupe(u8, r.body) };
     }
-    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, std.mem.sliceTo(target, '?'), body, cfg.restart)) |r|
+    const path = std.mem.sliceTo(target, '?');
+    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, path, body, cfg.restart)) |r| {
+        // a new prompt, tools switch or thinking level: warm the prefix new chats start with
+        if (std.mem.eql(u8, method, "PUT") and std.mem.eql(u8, path, "/zinc/settings") and r.status[0] == '2') warm_prompt.kick(cfg);
         return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
+    };
+    if (try prompt_srv.handle(a, cfg, method, path)) |r| return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
     return null;
 }
 
@@ -1513,6 +1538,7 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
 /// The request line's figures from a reply's usage (reqlog.zig).
 fn logUsage(u: engine.Session.GenerationUsage, total: usize, lm: *const engine.Session) void {
     const c = ChatTimings.cachedOf(lm);
+    if (lm.runner == null) reqlog.source(lm.reuse_src); // serial serving; the scheduler's lane sets it
     const ms = std.time.ns_per_ms;
     reqlog.timings(total -| c.reused, c.reused, @as(f64, @floatFromInt(u.prompt_ns)) / ms, u.tokens, @as(f64, @floatFromInt(u.work_ns)) / ms);
 }
@@ -2130,7 +2156,7 @@ fn serveDisk(alloc: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: [
         rewritten = rootSpaIndex(alloc, io, asset) catch return;
     }
 
-    var header_buf: [512]u8 = undefined;
+    var header_buf: [1024]u8 = undefined;
     const size = if (rewritten) |html| html.len else asset.size;
     const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}Connection: close\r\n\r\n", .{
         asset.mime, size, static_ui.headers, static_ui.cacheControl(if (asset.index) "index.html" else relative),
@@ -2158,7 +2184,7 @@ fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: 
         return;
     };
     const gz = e.gzipped and ui_embed.acceptsGzip(req);
-    var header_buf: [512]u8 = undefined;
+    var header_buf: [1024]u8 = undefined;
     const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}{s}{s}Connection: close\r\n\r\n", .{
         e.mime,                                       if (gz) e.bytes.len else e.size,
         if (gz) "Content-Encoding: gzip\r\n" else "", if (e.gzipped) "Vary: Accept-Encoding\r\n" else "",
@@ -2203,7 +2229,11 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
     serveRequestInner(alloc, cfg, req, fd);
 }
 
-fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []const u8, fd: std.c.fd_t) void {
+    // settings prompt.api: Zinc's system prompt before a /v1/chat/completions client's own
+    var pa = std.heap.ArenaAllocator.init(alloc);
+    defer pa.deinit();
+    const req = (prompt_srv.forApi(pa.allocator(), cfg, req_in) catch null) orelse req_in;
     const api = chatApi(req);
     if (api == .openai) if (badParams(alloc, req)) |e| return reportChatFailure(fd, .openai, e, false);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
@@ -2278,6 +2308,12 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
             return;
         };
         defer unconstrain(alloc, lm, active);
+        var think = think_req.budget(tools_arena.allocator(), tok, req_root, prompt.thinking) catch |err| {
+            reportChatFailure(fd, api_now, err, hs);
+            return;
+        };
+        lm.think = if (think) |*b| b else null;
+        defer lm.think = null;
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
@@ -2287,6 +2323,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
         return;
     }
     if (conv_turn.route(req)) |r| if (verdict(cfg, req, fd) == .ok) return conv_turn.serve(alloc, cfg, req, fd, r.kind, r.id);
+    if (@import("draft.zig").route(req)) |id| if (verdict(cfg, req, fd) == .ok) return @import("draft.zig").serve(alloc, cfg, req, fd, id);
     if (std.mem.startsWith(u8, req, "GET ")) if (conv_api.split(std.mem.sliceTo(requestPath(req), '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stream") and verdict(cfg, req, fd) == .ok)
         return conv_turn.follow(fd, sp.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
@@ -3287,6 +3324,10 @@ test {
     _ = @import("scheduler.zig");
     _ = @import("http_sched_test.zig");
     _ = @import("prefix_http_test.zig");
+    _ = @import("sys_prompt.zig");
+    _ = @import("prompt_srv.zig");
+    _ = @import("runtime_info.zig");
+    _ = @import("warm_prompt.zig");
     _ = @import("stats.zig");
     _ = @import("ctx_limit.zig");
     _ = @import("setup_web.zig");
@@ -3298,12 +3339,14 @@ test {
     _ = @import("idle_api_test.zig");
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");
+    _ = @import("draft.zig");
     _ = @import("conv_live.zig");
     _ = @import("conv_ids.zig");
     _ = @import("conv_tools.zig");
     _ = @import("conv_tools_test.zig");
     _ = @import("conv_http_test.zig");
     _ = @import("spec_test.zig");
+    _ = @import("warm_prompt_test.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {
@@ -3517,6 +3560,8 @@ test "external UI serves assets and SPA fallback without exposing paths or bypas
         .{ "GET /%61pp.js", "200", "console.log(1);" },
         .{ "HEAD /app.js", "200", "Content-Length: 15\r\n" },
         .{ "GET /", "200", "Cross-Origin-Embedder-Policy: require-corp" },
+        .{ "GET /", "200", "Content-Security-Policy: default-src 'self'" },
+        .{ "GET /", "200", "img-src 'self' data: blob:" },
         .{ "GET /missing.js", "404", "" },
         .{ "GET /../outside.js", "400", "" },
         .{ "GET /%2e%2e/outside.js", "400", "" },
@@ -3611,6 +3656,8 @@ test "embedded UI: gzip when accepted, inflated otherwise, SPA fallback, caching
 
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "GET /", "200", "<base href=\"/\">" },
+        .{ "GET /", "200", "Content-Security-Policy: default-src 'self'" },
+        .{ "GET /", "200", "img-src 'self' data: blob:" },
         .{ "GET /chat/abc?x=1", "200", "Cache-Control: no-cache" },
         .{ "GET /licenses/llama-ui.txt", "200", "MIT License" },
         .{ "HEAD /licenses/llama-ui.txt", "200", "Content-Length: 24\r\n" },

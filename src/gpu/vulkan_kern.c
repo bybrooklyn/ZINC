@@ -2,7 +2,7 @@
 /* ---- kernels: SPIR-V per kernel; parameters are the push-constant block's members ---- */
 typedef struct { const char *name; const uint8_t *spv; size_t len; } Entry;
 typedef struct { const Entry *e; size_t n; } Module;
-enum { MAXP = 24, MAXPIPE = 16 };
+enum { MAXP = 24, MAXPIPE = 64 };
 typedef struct { uint32_t key[4]; VkPipeline p; } Pipe;
 typedef struct {
     VkShaderModule sm;
@@ -104,9 +104,22 @@ int zinc_vk_param_sizes(void *fp, unsigned char *sizes) {
     return f->n;
 }
 
-/* the pipeline for a block shape and shared size (specialization constants 0-3; 4: coop_k) */
+/* the pipeline for a block shape and shared size (specialization constants 0-3; 4: coop_k).
+   The smem key is rounded up to a power of two words (at least 64, capped at the device limit):
+   the shader's shared array is sized by that constant, so a larger array is safe, and a slowly
+   growing smem (dflash attention) reuses one pipeline instead of creating one per round. */
+static uint32_t smemWords(uint32_t smem) {
+    uint32_t cap = props.properties.limits.maxComputeSharedMemorySize / 4;
+    uint32_t w = (smem + 3) / 4;
+    if (w < 64) w = 64;
+    uint32_t p = 64;
+    while (p < w) p <<= 1;
+    return p < cap ? p : cap;
+}
+static int pipe_creations; /* test-only: pipelines created with a rounded smem key */
+uint32_t zinc_vk_pipe_creations(void) { return (uint32_t)pipe_creations; }
 static VkPipeline pipeline(Func *f, uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem) {
-    uint32_t key[4] = { bx, by, bz, smem / 4 > 0 ? (smem + 3) / 4 : 1 };
+    uint32_t key[4] = { bx, by, bz, smemWords(smem) };
     for (int i = 0; i < f->npipes; i++)
         if (!memcmp(f->pipes[i].key, key, sizeof key)) return f->pipes[i].p;
     uint32_t data[5] = { key[0], key[1], key[2], key[3], coop_k ? coop_k : 32 };
@@ -122,7 +135,12 @@ static VkPipeline pipeline(Func *f, uint32_t bx, uint32_t by, uint32_t bz, uint3
         fprintf(stderr, "zn: Vulkan kernel %s did not build for block %ux%ux%u\n", f->name, bx, by, bz);
         return 0;
     }
-    if (f->npipes == MAXPIPE) f->npipes = 0; /* (a leak, not a crash, past 16 shapes) */
+    pipe_creations++;
+    if (f->npipes == MAXPIPE) { /* keep up to 64 slots; past that, reuse the new one uncached (no destroy: a submitted command buffer may still use it) */
+        static bool warned;
+        if (!warned) { warned = true; fprintf(stderr, "zn: Vulkan kernel %s: over %d pipeline shapes, extra pipelines uncached\n", f->name, MAXPIPE); }
+        return p;
+    }
     memcpy(f->pipes[f->npipes].key, key, sizeof key);
     f->pipes[f->npipes++].p = p;
     return p;

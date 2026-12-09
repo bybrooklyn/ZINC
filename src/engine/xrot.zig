@@ -1,6 +1,6 @@
 //! Rotated experts (rot.zig) in the VRAM expert cache: x rotated and quantized into buffers
 //! of its own (the router and shared expert keep the plain int8 x), h rotated per hit in
-//! place of k_xc_act. One block an FWHT: sizes up to max_n.
+//! place of k_xe_act (xexact.cuh: the CPU's bits). One block an FWHT: sizes up to max_n.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
@@ -25,7 +25,7 @@ pub const XRot = struct {
         errdefer gpu.freeDev(xq);
         const xs = try gpu.allocF32(hidden / 64);
         errdefer gpu.freeDev(xs);
-        r.* = .{ .gpu = gpu, .hidden = hidden, .xq = xq, .xs = xs, .k_x = try gpu.func("k_rot_quant_x"), .k_act = try gpu.func("k_xc_act_rot") };
+        r.* = .{ .gpu = gpu, .hidden = hidden, .xq = xq, .xs = xs, .k_x = try gpu.func("k_xe_rot_x"), .k_act = try gpu.func("k_xe_act_rot") };
         return r;
     }
 

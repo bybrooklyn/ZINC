@@ -16,6 +16,11 @@ pub const Drafter = struct {
     /// A block drafter (DFlash2): accept reads the target's taps of the tokens (State.taps,
     /// taps.zig, its own), not the final streams, and a proposal costs the same at any depth.
     taps: bool = false,
+    /// The last proposal's confidences (each draft's probability under the drafter), one
+    /// a draft; the count written (spec_pick cuts low ones).
+    confidence: ?*const fn (ctx: *anyopaque, out: []f32) usize = null,
+    /// After a round: each verified node and the model's top token after it (recycling).
+    rows: ?*const fn (ctx: *anyopaque, nodes: []const u32, top: []const u32) void = null,
 };
 
 /// Each batch with drafts copies the recurrent state once. Rejection
@@ -34,7 +39,18 @@ pub const Options = struct {
     adapt: bool = false,
     /// Several sources (spec_mix.zig): it plans each round; drafter and alt are its two.
     mix: ?*@import("spec_mix.zig").Mix = null,
+    /// Depth's acceptance by position before its first round (null: 0.5 each).
+    prior: ?[]const f64 = null,
 };
+
+/// The untuned Qwen4 MTP head's chained acceptance on a chat reply (zn mtp-accept, 400
+/// positions, 2026-12-08): ZINC_SPEC_PRIOR=1 starts Depth there (code accepts ~0.8).
+pub const mtp_prior = [_]f64{ 0.69, 0.65, 0.63, 0.58 };
+
+/// MTP drafts start from mtp_prior unless ZINC_SPEC_PRIOR=0.
+pub fn priorDefault() bool {
+    return if (std.c.getenv("ZINC_SPEC_PRIOR")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+}
 
 /// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).
 pub fn adaptDefault() bool {
@@ -51,31 +67,149 @@ pub fn treeAt(temperature: f32) bool {
 /// dropped: graphs record then); picks the depth with the most tokens a second (spec_cost),
 /// 0 when plain steps win. Plain steps come first, until one is timed, and every 64th round
 /// after; every 8th goes one deeper than the best, so the next position's acceptance stays
-/// known. Sizes not timed yet take the cost model's shape through the closest timed one.
+/// known (probe). Sizes not timed yet take the cost model's shape through the closest timed
+/// one. For spec_pick: the second branch's acceptance, each size's distinct CPU experts,
+/// the ms of one (fit to rounds' deviations from their size's mean), guess calibration.
 pub const Depth = struct {
     pub const max = 8;
+    pub const sizes = 2 * max + 3; // rows of a two-branch round, + 1
+    pub const bins = 10;
     p: [max]f64 = @splat(0.5),
-    ms: [max + 2]f64 = @splat(0), // [rows], 0: not timed yet
-    seen: [max + 2]u8 = @splat(0),
+    pb: [max]f64 = @splat(0.5),
+    pn: [max]f64 = @splat(prior_weight), // observations behind p (the prior counts prior_weight)
+    pbn: [max]f64 = @splat(prior_weight),
+    from_table: bool = false, // costs from table_ms before any is timed (seed: the MTP head); else the shape's
+    cur: usize = 2, // the last pick, kept unless another beats it by switch_gain
+    ms: [sizes]f64 = @splat(0), // [rows], 0: not timed yet
+    dist: [sizes]f64 = @splat(-1), // [rows] distinct CPU experts, -1: not known
+    seen: [sizes]u8 = @splat(0),
     draft_ms: f64 = 0,
     rounds: u64 = 0,
     /// A proposal's time does not grow with its depth (a block drafter): draft_ms is a
     /// proposal's, not a draft's.
     fixed_draft: bool = false,
+    probe: bool = false, // the last pick went one deeper
+    cal: [bins]f64 = @splat(0.5), // acceptance by draft confidence (tenths), and its weight
+    cal_n: [bins]f64 = @splat(0),
+    fit_rd: f64 = 0, // decayed sums: ms deviation x distinct deviation, distinct deviation^2
+    fit_dd: f64 = 0,
+    guessed: f64 = 0, // decayed sums of spec_pick's guesses and the distinct that came
+    got: f64 = 0,
+    /// Round costs by context (below 4K, 16K, 64K tokens, past): ms, dist and seen are the
+    /// bucket's in use; atContext swaps them (a bucket new to it starts from the last one's).
+    tab: [ctx_edges.len + 1]Costs = @splat(.{}),
+    bucket: usize = 0,
+
+    pub const ctx_edges = [_]usize{ 4096, 16384, 65536 };
+    const Costs = struct { ms: [sizes]f64 = @splat(0), dist: [sizes]f64 = @splat(-1), seen: [sizes]u8 = @splat(0), used: bool = false };
+
+    pub const prior_weight = 3.0;
+    pub const min_gain = 0.06; // the slowest an acceptance estimate moves
+    pub const switch_gain = 1.03;
+    /// Measured verify rounds of 1, 2, 3, 5 rows on the real model (bf16 trunk, 2026-12-08;
+    /// 4 interpolated), ms: the cost before any round of the run is timed.
+    pub const table_ms = [_]f64{ 20.2, 31.5, 37.1, 44.1, 51.1 };
+
+    fn priorMs(d: *const Depth, n: usize) f64 {
+        return if (d.from_table) tableMs(n) else shape.roundMs(n);
+    }
+
+    fn tableMs(n: usize) f64 {
+        if (n <= table_ms.len) return table_ms[n - 1];
+        return table_ms[table_ms.len - 1] + 7 * @as(f64, @floatFromInt(n - table_ms.len));
+    }
+
+    // zn bench round's rig at 40 layers, 20% of expert uses from VRAM
+    const shape: cost.Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
 
     pub fn observe(d: *Depth, accepted: usize, drafted: usize) void {
-        for (0..@min(drafted, max, accepted + 1)) |i| {
-            const hit: f64 = @floatFromInt(@intFromBool(i < accepted));
-            d.p[i] += 0.15 * (hit - d.p[i]);
+        update(&d.p, &d.pn, accepted, drafted);
+    }
+
+    /// The drafts' confidences of a round that accepted `accepted` of them.
+    pub fn observeConf(d: *Depth, conf: []const f32, accepted: usize) void {
+        for (conf[0..@min(conf.len, accepted + 1)], 0..) |c, i| {
+            const b = bin(c);
+            d.cal_n[b] = @min(d.cal_n[b] + 1, 50);
+            d.cal[b] += (@as(f64, @floatFromInt(@intFromBool(i < accepted))) - d.cal[b]) / d.cal_n[b];
         }
     }
 
-    /// A round of `rows` took ns, its drafts draft_ns.
-    pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize) void {
+    /// Acceptance of draft position i at confidence c: its bin's, toward position i's.
+    pub fn confAccept(d: *const Depth, i: usize, c: f32) f64 {
+        const b = bin(c);
+        return (d.cal_n[b] * d.cal[b] + 4 * d.p[@min(i, max - 1)]) / (d.cal_n[b] + 4);
+    }
+
+    fn bin(c: f32) usize {
+        return @min(bins - 1, @as(usize, @intFromFloat(@max(0, c) * bins)));
+    }
+
+    /// A two-branch round's second branch, `drafted` of its drafts verified.
+    pub fn observeAlt(d: *Depth, accepted: usize, drafted: usize) void {
+        update(&d.pb, &d.pbn, accepted, drafted);
+    }
+
+    /// A mean of the prior and what came, then a running average once min_gain is the larger.
+    fn update(p: *[max]f64, n: *[max]f64, accepted: usize, drafted: usize) void {
+        for (0..@min(drafted, max, accepted + 1)) |i| {
+            const hit: f64 = @floatFromInt(@intFromBool(i < accepted));
+            n[i] += 1;
+            p[i] += @max(min_gain, 1 / n[i]) * (hit - p[i]);
+        }
+    }
+
+    /// A round of `rows` took ns, its drafts draft_ns; distinct: CPU experts read, if known.
+    pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize, distinct: ?usize) void {
         if (rows == 0 or rows >= d.ms.len) return;
         if (drafted > 0) ema(&d.draft_ms, @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(if (d.fixed_draft) 1 else drafted)));
         d.seen[rows] +|= 1;
-        if (d.seen[rows] > 1) ema(&d.ms[rows], @as(f64, @floatFromInt(ns)) / 1e6);
+        if (d.seen[rows] <= 1) return;
+        const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+        if (distinct) |n| {
+            const x: f64 = @floatFromInt(n);
+            if (d.seen[rows] > 2 and d.dist[rows] >= 0) {
+                const dx = x - d.dist[rows];
+                d.fit_rd = 0.98 * d.fit_rd + (ms - d.ms[rows]) * dx;
+                d.fit_dd = 0.98 * d.fit_dd + dx * dx;
+            }
+            d.dist[rows] = if (d.dist[rows] < 0) x else d.dist[rows] + 0.2 * (x - d.dist[rows]);
+        }
+        ema(&d.ms[rows], ms);
+    }
+
+    /// spec_pick guessed `guess` distinct experts for a round that read `got`.
+    pub fn calibrate(d: *Depth, guess: f64, got: usize) void {
+        d.guessed = 0.9 * d.guessed + guess;
+        d.got = 0.9 * d.got + @as(f64, @floatFromInt(got));
+    }
+
+    pub fn ratio(d: *const Depth) f64 {
+        if (d.guessed < 1) return 1;
+        return std.math.clamp(d.got / d.guessed, 0.25, 4);
+    }
+
+    /// ms of one CPU expert: the fit, pulled toward the shape's (2000 expert^2 of weight).
+    pub fn expertMs(d: *const Depth) f64 {
+        const w0 = 2000;
+        const e0 = shape.expert_ms;
+        return std.math.clamp((d.fit_rd + w0 * e0) / (d.fit_dd + w0), e0 / 4, e0 * 4);
+    }
+
+    fn distAt(d: *const Depth, n: usize) f64 {
+        var near: usize = 0;
+        for (1..d.dist.len) |i| if (d.dist[i] >= 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
+            near = i;
+        };
+        const f: f64 = @floatFromInt(n);
+        if (near == 0) return shape.layers * (1 - shape.vram) * shape.distinct(f);
+        return d.dist[near] * shape.distinct(f) / shape.distinct(@floatFromInt(near));
+    }
+
+    /// ms of a round of n rows less its routed experts (at least a quarter of it).
+    pub fn baseMs(d: *const Depth, n: usize) f64 {
+        const all = d.roundMs(n);
+        return @max(all / 4, all - d.expertMs() * d.distAt(n));
     }
 
     fn ema(x: *f64, v: f64) void {
@@ -84,14 +218,12 @@ pub const Depth = struct {
 
     pub fn roundMs(d: *const Depth, n: usize) f64 {
         if (d.ms[n] > 0) return d.ms[n];
-        // zn bench round's rig at 40 layers, 20% of expert uses from VRAM
-        const shape: cost.Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
         var near: usize = 0; // the closest timed size
         for (1..d.ms.len) |i| if (d.ms[i] > 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
             near = i;
         };
-        if (near == 0) return shape.roundMs(n);
-        return d.ms[near] * shape.roundMs(n) / shape.roundMs(near);
+        if (near == 0) return d.priorMs(n);
+        return d.ms[near] * d.priorMs(n) / d.priorMs(near);
     }
 
     fn absDiff(a: usize, b: usize) usize {
@@ -101,19 +233,73 @@ pub const Depth = struct {
     pub fn pick(d: *Depth, most: usize) usize {
         const top = @min(most, max);
         d.rounds += 1;
-        if (d.ms[1] == 0 or d.rounds % 64 == 0) return 0; // a plain step's time first
+        d.probe = false;
+        if ((d.ms[1] == 0 and !d.from_table) or d.rounds % 64 == 0) return 0; // a plain step's time first, then fresh
         var k: usize = 0;
         var best: f64 = 1 / d.roundMs(1);
+        var at_cur: f64 = 0;
         for (1..top + 1) |i| {
             const draft = if (d.fixed_draft) d.draft_ms else @as(f64, @floatFromInt(i)) * d.draft_ms;
             const v = cost.chainTokens(&d.p, i) / (d.roundMs(i + 1) + draft);
+            if (i == d.cur) at_cur = v;
             if (v > best) {
                 best = v;
                 k = i;
             }
         }
-        if (d.rounds % 8 == 0) return @min(top, k + 1);
+        if (d.cur == 0) at_cur = 1 / d.roundMs(1);
+        if (d.cur <= top and best < at_cur * switch_gain) k = d.cur; // no flapping on noise
+        d.cur = k;
+        if (d.rounds % d.probeEvery(k) == 0 and k < top) {
+            d.probe = true;
+            return k + 1;
+        }
         return k;
+    }
+
+    /// Rounds between probes: 16 when drafting; when plain, from 4 (drafts nearly pay) to 64.
+    fn probeEvery(d: *const Depth, k: usize) u64 {
+        if (k > 0) return 16;
+        return 4 + @as(u64, @intFromFloat(60 * (1 - @min(1, d.p[0] / 0.6))));
+    }
+
+    /// Acceptance by position before the first round (the last repeats).
+    pub fn seed(d: *Depth, prior: []const f64) void {
+        if (d.rounds > 0 or prior.len == 0) return;
+        d.from_table = true;
+        if (d.draft_ms == 0) d.draft_ms = 0.6; // bench mtp's, until timed
+        for (&d.p, 0..) |*x, i| x.* = prior[@min(i, prior.len - 1)];
+    }
+
+    /// Round costs for a context of pos tokens from here on.
+    pub fn atContext(d: *Depth, pos: usize) void {
+        var b: usize = 0;
+        while (b < ctx_edges.len and pos >= ctx_edges[b]) b += 1;
+        if (b == d.bucket) return;
+        d.tab[d.bucket] = .{ .ms = d.ms, .dist = d.dist, .seen = d.seen, .used = true };
+        if (d.tab[b].used) {
+            d.ms = d.tab[b].ms;
+            d.dist = d.tab[b].dist;
+            d.seen = d.tab[b].seen;
+        }
+        d.bucket = b;
+    }
+
+    /// The measured round costs by context and rows (ms, distinct CPU experts) beside the
+    /// model's (spec_cost at the bench rig's shape), one line a context seen.
+    pub fn table(d: *const Depth, out: *std.Io.Writer) !void {
+        var t = d.tab;
+        t[d.bucket] = .{ .ms = d.ms, .dist = d.dist, .seen = d.seen, .used = true };
+        for (t, 0..) |c, b| {
+            if (!c.used) continue;
+            if (b < ctx_edges.len) try out.print("  verify cost, context < {d}K:", .{ctx_edges[b] / 1024}) else try out.print("  verify cost, context >= {d}K:", .{ctx_edges[b - 1] / 1024});
+            for (1..9) |n| if (c.seen[n] > 1) {
+                try out.print(" {d} rows {d:.1} ms", .{ n, c.ms[n] });
+                if (c.dist[n] >= 0) try out.print(" ({d:.0} experts)", .{c.dist[n]});
+                try out.print(" [modelled {d:.1}]", .{shape.roundMs(n)});
+            };
+            try out.print("; {d:.3} ms a CPU expert (fit)\n", .{d.expertMs()});
+        }
     }
 
     /// The most common pick of n (tests).
@@ -126,10 +312,89 @@ pub const Depth = struct {
 
 const cost = @import("spec_cost.zig");
 
-test "Depth: plain steps first; deep while drafts hold, plain once they miss, back after" {
+/// Rounds of the measured cost table: drafts hold with per-position acceptance `a` (given the
+/// ones before them); the controller from `mtp_prior` (or cold); tokens a ms. Fixed depth
+/// `fixed` (0..4) instead when given. The costs jitter +-5% from a fixed generator.
+fn simulate(accept: []const []const f64, per: usize, fixed: ?usize, seeded: bool) f64 {
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
     var d: Depth = .{};
-    try std.testing.expectEqual(0, d.pick(8)); // nothing timed
-    for (0..2) |_| for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0); // cheap rows
+    if (seeded) d.seed(&mtp_prior);
+    var toks: f64 = 0;
+    var ms: f64 = 0;
+    for (accept) |a| for (0..per) |_| {
+        const k = fixed orelse d.pick(4);
+        var acc: usize = 0;
+        while (acc < k and rnd.float(f64) < a[@min(acc, a.len - 1)]) acc += 1;
+        const v = Depth.tableMs(k + 1) * (0.95 + 0.1 * rnd.float(f64));
+        const t = v + 0.6 * @as(f64, @floatFromInt(k));
+        d.timed(k + 1, @intFromFloat(v * 1e6), @intFromFloat(0.6e6 * @as(f64, @floatFromInt(k))), k, null);
+        d.observe(acc, k);
+        toks += @floatFromInt(acc + 1);
+        ms += t;
+    };
+    return toks / ms;
+}
+
+fn bestFixed(accept: []const []const f64, per: usize) f64 {
+    var best: f64 = 0;
+    for (0..5) |k| best = @max(best, simulate(accept, per, k, true));
+    return best;
+}
+
+test "Depth: simulated rounds on the measured costs, within 3% of the best fixed depth, never below plain" {
+    const code = [_]f64{ 0.785, 0.80, 0.805, 0.82 };
+    const chat = [_]f64{ 0.69, 0.65, 0.63, 0.58 };
+    const junk = [_]f64{ 0.05, 0.05 };
+    const plain = 1 / Depth.table_ms[0];
+    for ([_][]const []const f64{ &.{&code}, &.{&chat} }) |seq| {
+        const ad = simulate(seq, 6000, null, true);
+        try std.testing.expect(ad >= 0.97 * bestFixed(seq, 6000));
+    }
+    // code, then a chat reply, then code again: the controller follows (800 rounds each)
+    const swing: []const []const f64 = &.{ &code, &chat, &code };
+    try std.testing.expect(simulate(swing, 800, null, true) >= 0.97 * bestFixed(swing, 800));
+    // drafts that never hold: close to plain steps
+    try std.testing.expect(simulate(&.{&junk}, 6000, null, true) >= 0.97 * plain);
+    // cold start on a short reply is no worse than plain either
+    try std.testing.expect(simulate(&.{&chat}, 150, null, true) >= plain);
+}
+
+test "Depth: a prior seeds acceptance before the first round only" {
+    var d: Depth = .{};
+    d.seed(&mtp_prior);
+    try std.testing.expectEqual(@as(f64, 0.69), d.p[0]);
+    try std.testing.expectEqual(@as(f64, 0.58), d.p[7]);
+    _ = d.pick(4);
+    d.observe(0, 1);
+    const p0 = d.p[0];
+    d.seed(&.{0.9});
+    try std.testing.expectEqual(p0, d.p[0]);
+}
+
+test "Depth: round costs by context, each bucket kept, a new one starting from the last" {
+    var d: Depth = .{};
+    for (0..3) |_| for (1..4) |n| d.timed(n, 10 * n * std.time.ns_per_ms, 0, 0, null);
+    const short = d.ms;
+    d.atContext(20000);
+    try std.testing.expectEqual(short, d.ms); // the start
+    for (0..20) |_| for (1..4) |n| d.timed(n, 30 * n * std.time.ns_per_ms, 0, 0, null);
+    try std.testing.expect(d.ms[2] > 50);
+    const long = d.ms;
+    d.atContext(100);
+    try std.testing.expectEqual(short, d.ms);
+    d.atContext(17000);
+    try std.testing.expectEqual(long, d.ms);
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try d.table(&w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "context < 4K: 1 rows 10.0 ms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "context < 64K:") != null);
+}
+
+test "Depth: deep while drafts hold, plain once they miss, back after" {
+    var d: Depth = .{};
+    for (0..2) |_| for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0, null); // cheap rows
     for (0..60) |_| {
         const k = d.pick(8);
         d.observe(k, k); // every draft holds
@@ -147,7 +412,7 @@ test "Depth: plain steps first; deep while drafts hold, plain once they miss, ba
     try std.testing.expect(d.usual(16) >= 4);
     // dear rows: shallower
     var e: Depth = .{};
-    for (0..2) |_| for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0);
+    for (0..2) |_| for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0, null);
     @memset(&e.p, 0.7);
     try std.testing.expect(e.usual(16) <= 1);
 }
@@ -215,21 +480,50 @@ pub const MtpDrafter = struct {
     /// ZINC_SPEC_MIN_P (0: off): the chain ends before the draft where the product of the
     /// head's top-1 probabilities falls under this (EVICT's confidence, as a threshold).
     min_p: f32 = 0,
+    conf: [32]f32 = undefined, // the last proposal's top probabilities (ZINC_SPEC_CONF=0: none)
+    n_conf: usize = 0,
+    conf_on: bool = true,
+    /// The first draft's runner-up as a second branch (sibling(); ZINC_SPEC_SIBLING=n): sib_len
+    /// tokens, the head drafting on from it; sib_at: the history length they are for.
+    sib_len: usize = 0,
+    sib: [8]u32 = undefined,
+    sib_n: usize = 0,
+    sib_at: usize = 0,
+    sib_hidden: []f32 = &.{}, // the head's streams after the first draft's entry
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
         const w = mtp.state.streams.len;
-        const hidden = try alloc.alloc(f32, 2 * w);
+        const hidden = try alloc.alloc(f32, 3 * w);
         const min_p: f32 = if (std.c.getenv("ZINC_SPEC_MIN_P")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
-        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..], .min_p = min_p };
+        const off = if (std.c.getenv("ZINC_SPEC_CONF")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..][0..w], .sib_hidden = hidden[2 * w ..], .min_p = min_p, .conf_on = !off };
     }
 
     pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
-        alloc.free(self.hidden.ptr[0 .. 2 * self.hidden.len]);
+        alloc.free(self.hidden.ptr[0 .. 3 * self.hidden.len]);
         self.seen.deinit(self.alloc);
     }
 
     pub fn drafter(self: *MtpDrafter) Drafter {
-        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark };
+        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark, .confidence = confidence };
+    }
+
+    fn confidence(ctx: *anyopaque, out: []f32) usize {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        const n = @min(out.len, self.n_conf);
+        @memcpy(out[0..n], self.conf[0..n]);
+        return n;
+    }
+
+    /// Mtp.draftNext, the draft's top probability kept as conf[i].
+    fn next(self: *MtpDrafter, hidden: []const f32, token: u32, pos: usize, i: usize) !u32 {
+        const m = self.mtp;
+        if (!self.conf_on or i >= self.conf.len) return m.draftNext(hidden, token, pos);
+        const lg = try m.draftLogits(hidden, token, pos);
+        const j = sampler.argmax(lg);
+        self.conf[i] = topProb(lg, j);
+        self.n_conf = i + 1;
+        return if (m.vocab) |v| v[j] else @intCast(j);
     }
 
     /// Bring the cache to `prefix`: keep it, cut it back to the last mark, or start empty
@@ -275,28 +569,63 @@ pub const MtpDrafter = struct {
         }
         const pos = m.state.pos;
         var path: f32 = 1;
+        self.n_conf = 0;
+        self.sib_n = 0;
         var n: usize = 0;
         while (n < out.len) : (n += 1) {
-            const logits = m.draftLogits(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n) catch break;
+            const tok = self.next(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n, n) catch break;
             self.fed = true;
-            const i = sampler.argmax(logits);
-            if (self.min_p > 0) {
-                path *= topProbability(logits, i);
+            if (n == 0 and self.sib_len > 0) if (self.runnerUp(tok)) |t| {
+                self.sib[0] = t;
+                self.sib_n = 1;
+                self.sib_at = history.len;
+                @memcpy(self.sib_hidden, m.hidden());
+            };
+            if (self.min_p > 0 and n < self.n_conf) {
+                path *= self.conf[n];
                 if (path < self.min_p) break;
             }
-            out[n] = if (m.vocab) |v| v[i] else i;
+            out[n] = tok;
         }
         if (!self.fed) return 0;
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
+        if (self.sib_n > 0 and self.sib_len > 1) { // the sibling's own chain, then cut back
+            while (self.sib_n < @min(self.sib_len, self.sib.len)) : (self.sib_n += 1) {
+                const h = if (self.sib_n == 1) self.sib_hidden else m.hidden();
+                self.sib[self.sib_n] = m.draftNext(h, self.sib[self.sib_n - 1], pos + self.sib_n) catch break;
+            }
+            m.truncate(pos + 1) catch unreachable;
+        }
         self.drafted = true;
         return n;
     }
 
-    /// softmax(logits)[best], best being the argmax.
-    fn topProbability(logits: []const f32, best: usize) f32 {
-        var sum: f32 = 0;
-        for (logits) |x| sum += @exp(x - logits[best]);
-        return 1 / sum;
+    /// The best draft but `best` of the last draft's logits (as a token id).
+    fn runnerUp(self: *MtpDrafter, best: u32) ?u32 {
+        const m = self.mtp;
+        const lg = m.state.logits[0..m.decoder.lm_head.rows];
+        var j: ?usize = null;
+        for (lg, 0..) |v, i| {
+            const t: u32 = if (m.vocab) |vv| vv[i] else @intCast(i);
+            if (t == best or !std.math.isFinite(v)) continue;
+            if (j == null or v > lg[j.?]) j = i;
+        }
+        const i = j orelse return null;
+        return if (m.vocab) |vv| vv[i] else @intCast(i);
+    }
+
+    /// The second branch: the last proposal's runner-up chain (a two-branch round's).
+    pub fn sibling(self: *MtpDrafter) Drafter {
+        return .{ .ctx = self, .propose = sibPropose };
+    }
+
+    fn sibPropose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        if (self.sib_n == 0 or history.len != self.sib_at) return 0;
+        const n = @min(self.sib_n, out.len);
+        @memcpy(out[0..n], self.sib[0..n]);
+        self.sib_n = 0;
+        return n;
     }
 
     fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
@@ -323,6 +652,26 @@ pub const MtpDrafter = struct {
 const std = @import("std");
 const Mtp = @import("mtp.zig").Mtp;
 const sampler = @import("../tok/sampler.zig");
+
+/// softmax(lg)[j] for j the argmax: 1 / sum of exp(l - lg[j]).
+fn topProb(lg: []const f32, j: usize) f32 {
+    const V = @Vector(16, f32);
+    const top = lg[j];
+    var acc: V = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= lg.len) : (i += 16) acc += @exp(@as(V, lg[i..][0..16].*) - @as(V, @splat(top)));
+    var s = @reduce(.Add, acc);
+    while (i < lg.len) : (i += 1) s += @exp(lg[i] - top);
+    return if (s > 0 and std.math.isFinite(s)) 1 / s else 0;
+}
+
+test "topProb and the confidence calibration" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), topProb(&.{ 0, 0, -std.math.inf(f32) }, 0), 1e-6);
+    var d: Depth = .{};
+    for (0..40) |_| d.observeConf(&.{ 0.95, 0.15 }, 1); // sure drafts hold, unsure miss
+    try std.testing.expect(d.confAccept(0, 0.97) > 0.85 and d.confAccept(1, 0.1) < 0.15);
+    try std.testing.expectApproxEqAbs(0.5, d.confAccept(0, 0.5), 1e-9); // no data: position's
+}
 
 test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-forced head" {
     const gpa = std.testing.allocator;

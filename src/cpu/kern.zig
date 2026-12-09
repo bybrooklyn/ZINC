@@ -59,10 +59,11 @@ pub const x86 = struct {
         .isa = .x86,
         .bp2 = zinc_gemv_bp2g_avx512, // each falls back to its oracle without AVX-512
         .bp3 = bp3Best,
-        .q4 = q4.zinc_gemv_q4_avx512,
+        .q4 = if (zen5) zinc_gemv_q4_zen5 else q4.zinc_gemv_q4_avx512,
         .q8 = zinc_gemv_q8_avx512,
-        .mm_bp3 = if (gemm_ok) zinc_gemm_bp3 else null,
-        .mm_q4 = if (gemm_ok) zinc_gemm_q4 else null,
+        .mm_bp2 = if (zen5) zinc_gemm_bp2_zen5 else null,
+        .mm_bp3 = if (zen5) zinc_gemm_bp3_zen5 else if (gemm_ok) zinc_gemm_bp3 else null,
+        .mm_q4 = if (zen5) zinc_gemm_q4_zen5 else if (gemm_ok) zinc_gemm_q4 else null,
         .mm_q8 = zinc_gemm_q8,
     };
     // the .S Q4 gemv and Q4/BP3/BP2 gemm (zen5 builds); the C above stays their oracle

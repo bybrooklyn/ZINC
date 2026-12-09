@@ -283,4 +283,9 @@ test "train head: tuning lowers held-out KL and keeps or raises acceptance of th
 test {
     _ = gemm;
     _ = @import("loss.zig");
+    _ = @import("rrr.zig");
+    _ = @import("qch_test.zig");
+    _ = @import("qch_sweep.zig");
+    _ = @import("qch_sweep_c.zig");
+    _ = @import("eora.zig");
 }

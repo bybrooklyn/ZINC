@@ -57,7 +57,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (server/slots.zig).
 /// Their requests decode together in one batch (server/scheduler.zig), drafts included.
-/// --conv-budget GB (default 20, 0: off): conversations idle --conv-idle MIN (default 5),
+/// --conv-budget GB (default 10% of the disk's free space, 2-20 GB; 0: off): conversations idle --conv-idle MIN (default 5),
 /// evicted or open at shutdown (SIGINT/SIGTERM) are saved to <data dir>/cache/conv and
 /// restored when a prompt extends one (engine/conv_store.zig).
 /// A flag zn serve does not know, or one without its value or with a bad one: say which.
@@ -90,7 +90,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
     var image_px: ?usize = null; // unset: vision_input.budget
-    var conv_gb: u64 = conv_setup.default_budget_gb;
+    var conv_gb: ?u64 = null; // unset: a tenth of the disk's free space (conv_store.autoBudget)
     var conv_idle_min: u64 = conv_setup.default_idle_min;
     var api_key: ?[]const u8 = if (std.c.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
@@ -159,7 +159,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return usage;
     };
     defer if (ui_dir) |d| d.close(io);
-    if (ui_dir != null) try out.print("zn serve: chat UI from {s}\n", .{ui_path orelse default_ui}) else if (bundle != null) try out.print("zn serve: chat UI built in ({d} files)\n", .{bundle.?.entries.len});
+    try ui_embed.announce(out, if (bundle) |b| b.entries.len else 0, if (ui_dir != null) (ui_path orelse default_ui) else null, @import("build_info").commit);
 
     const sp = engine.startup;
     sp.begin();
@@ -169,11 +169,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
-    defer idle_state.deinit(); // the idle refill, then the tiers' driver and moves end (after
-    defer @import("../engine/xtier.zig").stop(); // warm.stop cuts them short), all before the unmap
     filt.facts.model = load.modelName(model_dir);
     filt.facts.model_bytes = ckpt.file_bytes;
-    defer engine.warm.stop(); // before the mappings go
     engine.trunk_cache.source = &ckpt;
     sp.mark("open");
     const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
@@ -183,6 +180,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
+    // before the model (the tiers read its layers) and the mappings go: the idle refill, then
+    // the tiers' driver and moves end (warm.stop cuts them short), as in chat
+    defer idle_state.deinit();
+    defer @import("../engine/xtier.zig").stop();
+    defer engine.warm.stop();
     sp.mark("model");
     load.background = true;
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
@@ -225,6 +227,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const variant = conv_setup.variant(&ckpt, &model, xbytes);
     settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = variant };
     settings.conv = try conv_setup.store(io, arena, gpa, home, variant, conv_gb);
+    if (settings.conv) |cv| try out.print("zn serve: saved conversations and spilled prefixes: {d} GB budget ({s}, {s})\n", .{ cv.budget >> 30, cv.dir, if (cv.auto) "10% of the disk's free space, 2-20 GB" else "--conv-budget" });
     settings.gpu = gpu;
     // adaptive VRAM (docs/26 §11): a cache with no slots yet still made, to grow later
     const adapt_on = gpu != null and !(if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
@@ -277,6 +280,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var prefixes = PrefixCache.init(gpa, prefix_budget); // ZINC_SERIAL's (the scheduler has one)
     defer prefixes.deinit();
     settings.turn = tok.special_to_id.get("<|im_start|>");
+    prefixes.spill = settings.conv;
+    const prefix_every: ?usize = if (std.c.getenv("ZINC_PREFIX_EVERY")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
+    if (prefix_every) |n| prefixes.every = n;
     if (serial) settings.prefixes = &prefixes;
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
@@ -294,7 +300,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // continuous batching (drafts too: each slot its own MTP head, rounds batched);
     // ZINC_SERIAL=1 serves one request at a time instead
     const sched: ?*Scheduler = if (!serial)
-        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = prefix_budget, .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
+        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = prefix_budget, .prefix_every = prefix_every, .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
     else
         null;
     defer if (sched) |s| s.destroy();
@@ -355,12 +361,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         gc.done.store(true, .release);
         t.join();
     };
-    const clean = try http.serve(gpa, .{
+    const scfg: http.ServerConfig = .{
         .tools = if (tools_on) &rt else null,
         .io = io,
         .ui_dir = ui_dir,
         .ui_bundle = bundle,
-        .max_tokens = 8192, // agents often send no limit; their replies run long
+        .max_tokens = 131072, // agents often send no limit; replies run long (thinking included)
         .host = host,
         .extra_host = if (saved.tailscale) @import("../server/access.zig").tailscaleAddr() else null,
         .port = port,
@@ -375,7 +381,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .scheduler = sched,
         .governor = if (g.thread != null) &g else null,
         .tokenizer = &tok,
-        .chat = .{ .ascii_only = ascii_only },
+        .chat = .{ .ascii_only = ascii_only, .stable_effort = true },
         .vision = if (vis) |*v| v else null,
         .image_max_pixels = image_px,
         .image_cache = &image_cache,
@@ -388,7 +394,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .home = home,
         .restart = restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
-    }, out);
+        .machine = @import("../server/runtime_info.zig").machine(arena, io, if (gpu != null) gpuFacts(arena) else null) catch "",
+    };
+    // the prefix new chats start with (system prompt, tools): prefilled or read from disk
+    // while serve takes requests (the scheduler runs it when idle); ZINC_WARM=0: off
+    if (sched != null) @import("../server/warm_prompt.zig").kick(scfg) else @import("../server/warm_prompt.zig").now(scfg);
+    const clean = try http.serve(gpa, scfg, out);
     // stopped (sys/shutdown.zig): streams ended at their next token, the queue got 503s;
     // the scheduler and the governor stop, then conversations are saved until a second
     // before the watchdog's forced exit (5 s after the signal)
@@ -401,6 +412,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const left = sessions.saveAll();
         if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
     }
+    // the warmed system prompt to disk, after the conversations (saving one that extends it
+    // would supersede the file): a restart reads it back instead of prefilling
+    if (sched) |s| s.cache.spillPinned() else prefixes.spillPinned();
     _ = std.c.unlink(pid_file); // ours: only reached after a successful bind
     if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
         try out.writeAll("zn serve: restarting\n");
@@ -464,6 +478,12 @@ test "restart drops the flags the admin page owns" {
     try std.testing.expectEqual(@as(usize, 4), argv.len);
     try std.testing.expectEqualStrings("--port", std.mem.span(argv[2].?));
     try std.testing.expectEqualStrings("9000", std.mem.span(argv[3].?));
+}
+
+/// The GPU serve runs on, for the system prompt's runtime block.
+fn gpuFacts(arena: std.mem.Allocator) ?@import("../server/runtime_info.zig").Gpu {
+    const d = hal.Backend.info() orelse return null;
+    return .{ .name = arena.dupe(u8, d.nameSlice()) catch return null, .vram = d.vram_total };
 }
 
 /// Config "vram_mib": the governor sees at most this much VRAM free (0: no cap).

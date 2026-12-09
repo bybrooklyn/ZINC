@@ -207,11 +207,16 @@ fn steps(model: *const engine.Model, st: *engine.State, n: usize, salt: usize) !
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     defer out.flush() catch {};
     if (std.c.getenv("ZINC_XCACHE_MB") == null) _ = setenv("ZINC_XCACHE_MB", "128", 0);
+    _ = setenv("ZINC_XCACHE_SEED", "0", 0); // random experts: keep the real model's saved counts
     const gpu = Gpu.init(gpa, 0) catch {
         try out.writeAll("zn bench step: no GPU (CUDA or Vulkan)\n");
         return 1;
     };
     defer gpu.deinit();
+    {
+        var tb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try out.print("tune file {s}: {d} picks\n", .{ gpu.tunePath(&tb) catch "(none)", gpu.spec.tuned.count() });
+    }
     const n_layers = env("ZINC_BENCH_LAYERS", 4);
     const vocab = env("ZINC_BENCH_VOCAB", full_vocab / 4);
     var model = try build(gpa, n_layers, vocab, null);

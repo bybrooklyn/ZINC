@@ -355,7 +355,23 @@ B's trunk, then B's while the GPU runs A's next layer. Same per-row math as a ba
 tests match each stream alone. A PLE layer or the CPU attention core waits for the queue (no
 overlap in that layer); deferral rounds run batched. `zn bench step streams` (synthetic,
 loaded box): two streams 1.68-1.77 ms a token ping-ponged against 2.37-2.50 batched (+40%),
-1.78-2.00 for one stream alone. The real model is not measured yet.
+1.78-2.00 for one stream alone.
+
+*Measured 2026-12-08, real model* (`tools/loadgen.py` against `zn serve --sessions 8`, 128 tokens
+each, greedy, lookup drafts, no MTP; 2 servers x 2 reps per cell; box shared, load 4-10, so one
+stream alone swung 61-94 tok/s between runs). Aggregate tok/s, median of 4:
+
+| Streams | Lockstep | Ping-pong |
+|---|---|---|
+| 1 | 69 | 78 |
+| 2 | 69 | 82 |
+| 4 | 76 | 85 |
+| 8 | 79 | 88 |
+
+Lockstep batching does not scale: expert bytes grow n-fold (8 streams x 8 experts of 256 overlap
+~11%), so the CPU's DRAM reads (~54 GB/s, 8 ms a token) set the ceiling near 125 tok/s total,
+and the runs reach ~65-70% of it. Ping-pong adds +10-20% at n >= 2 (it hides the GPU half, not
+the DRAM reads); hundreds of tok/s total need fewer expert bytes a token, not more overlap.
 
 ### 6.1.1 What overlaps inside one token, exactly
 
@@ -610,19 +626,29 @@ every layer as Strata counts them, warm (skip 1024; cold skip 0 is ~1.4 points l
   shares, a ranked quota from the counts, or one pool scored by decayed heat) moves at most
   ~1 point even on the wide trace. Strata's batched swaps reach the same hits with 3-6x the
   fills. All stay opt-in (`ZINC_XCACHE_REBAL`, `ZINC_XCACHE_STRATA`); a real trace decides.
-- More fills help only with raw-copy fills (`--conv-us 0`): f16 is +2-3 points.
+- More fills help only with cheap fills: f16 is +2-3 points with raw copies (built since:
+  below; `--conv-us 250` replays the old conversion).
 - The lever is slots. At 4.4 GB free the plan reserves the attention mirror for 40K tokens
   (~0.85 GB); sized to a 4K conversation the cache goes 512 -> 1,280 MB: 30.9% -> 48.0%,
   60.6 -> 65.7 tok/s modelled. `zn gen` now sizes the mirror for prompt + reply (same trunk
   tier: `Want.need`); serve can lend the unbuilt room to the cache (`ZINC_MIRROR_BORROW=1`,
   opt-in, untested on the real model). KV on the CPU instead loses: CPU attention
   costs ~7 ms a token at 8K (37 vs 50 tok/s) for ~110 MB more slots.
-- Miss split (xsplit.zig): with the ~250 us host conversion an upload needs, the CPU should take
-  every miss; with raw-copy fills it uploads 1 of 7 misses, ~14% of a layer's expert time
-  (less if unlocked experts must be staged through a pinned ring). `zn bench dma` (load ~26,
-  provisional): the CPU reads 50 GB/s alone and 45 beside 24 GB/s of uploads, so uploads mostly
-  add bandwidth (steal ~0.1); with that the split saves ~10% of a layer's expert time. Not built
-  in the engine: it needs raw-copy fills first.
+- Raw-copy fills (built 2026-12-08, `xexact.cuh`): a slot holds the file's tiles, so a fill
+  copies an expert's four blocks into the pinned ring and uploads them. Measured (`zn bench
+  vram`, random experts): 27-31 us to copy an expert against 180 us to convert it before; the
+  upload 67-71 us (1.6 MB at Q4 size). `zn bench step` (4 layers, 128 MB cache, median of 3,
+  shared GPU): fills cost the step thread 0.058 ms a token against 0.483. BP3/Q4 slots are
+  1.36 MB, not 1.62 (19% more slots, modelled). The kernels decode the tiles bit for bit as
+  the CPU does. Against the old 4-bit-row kernels at equal slots (4 layers, gate_up / down):
+  97% hits 84.6 / 48.5 vs 84.5 / 49.3 us, 59% 51.7 / 31.7 vs 46.2 / 30.2, 18% 31.4 / 19.6 vs
+  27.1 / 19.2 (the inexact kernels before them ~24 / 22 at 18%, an earlier run). BP3 gate_up
+  is 12-16% slower below full hits; why is not established (2-row warps were slower still).
+- Miss split (xsplit.zig): the CPU took every miss while a fill needed the conversion; with
+  the 27 us copy it uploads 1 of 7 misses, ~12% of a layer's expert time (14% from page-locked
+  experts). `zn bench dma` (load ~26, provisional): the CPU reads 50 GB/s alone and 45 beside
+  24 GB/s of uploads, so uploads mostly add bandwidth (steal ~0.1); with that the split saves
+  ~10% of a layer's expert time (modelled). Not built in the engine yet.
 - A saved profile (the counts at exit, `~/.zinc/cache/xfreq.bin`, xfreq.zig) fills the slots
   at start: on a 600-token cold trace of the same model, 41 -> 61% at 3.1 GB and 39 -> 46% at
   1.5 GB; once warm it changes nothing (as the community found).

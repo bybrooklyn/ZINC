@@ -252,7 +252,7 @@ const Fake = struct {
 
 fn timedDepth(row_ms: f64) spec.Depth {
     var d: spec.Depth = .{};
-    for (0..2) |_| for (1..d.ms.len) |n| d.timed(n, @intFromFloat((10 + row_ms * @as(f64, @floatFromInt(n))) * 1e6), 0, 0);
+    for (0..2) |_| for (1..d.ms.len) |n| d.timed(n, @intFromFloat((10 + row_ms * @as(f64, @floatFromInt(n))) * 1e6), 0, 0, null);
     return d;
 }
 

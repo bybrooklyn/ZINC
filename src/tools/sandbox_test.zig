@@ -173,6 +173,43 @@ test "sandbox: an unreadable dir in the workspace does not break this or later r
     try t.expectEqualStrings("x\n", again.stdout);
 }
 
+test "sandbox: the quota is enforced during a run, not only after" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    const L: sb.Limits = .{ .quota_bytes = 4 << 20, .wall_ms = 60_000 };
+    var r = try w.run(.bash, "for i in $(seq 1 200); do head -c 1048576 /dev/urandom > f$i; sleep 0.01; done", L);
+    defer r.deinit(t.allocator);
+    // measure the workspace on the host (a fresh handle: the TmpDir's may be spent)
+    var total: u64 = 0;
+    var n: usize = 0;
+    {
+        var d = try std.Io.Dir.cwd().openDir(t.io, w.path, .{ .iterate = true });
+        defer d.close(t.io);
+        var it = d.iterate();
+        while (try it.next(t.io)) |e| {
+            if (e.kind != .file) continue;
+            total += (try d.statFile(t.io, e.name, .{})).size;
+            n += 1;
+        }
+    }
+    std.debug.print("quota test: {d} files, {d} bytes on disk, exit {d}\n", .{ n, total, r.exit_code });
+    try t.expect(r.quota_full);
+    try t.expect(total < 16 << 20);
+    try t.expect(r.exit_code != 0 or n < 200);
+}
+
+test "sandbox: fallocate is refused (EOPNOTSUPP)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var r = try w.run(.bash, "command -v fallocate >/dev/null || { echo missing; exit 42; }; fallocate -l 4M g1 && echo ok", .{});
+    defer r.deinit(t.allocator);
+    if (r.exit_code == 42) return error.SkipZigTest;
+    try t.expect(r.exit_code != 0);
+    try t.expect(!has(r.stdout, "ok"));
+}
+
 test "sandbox: seccomp refuses namespaces, io_uring, keyrings, bpf, perf, ptrace, mount" {
     var w: Ws = undefined;
     try w.init();
@@ -229,7 +266,7 @@ test "sandbox: the workspace quota stops writes until files are removed" {
     try w.tmp.dir.deleteFile(t.io, "big");
     var three = try w.run(.python, "for i in range(3): open(f'f{i}', 'wb').write(b'x' * 600_000)", L);
     defer three.deinit(t.allocator);
-    try t.expect(three.exit_code == 0 and three.quota_full);
+    try t.expect(three.exit_code != 0 and three.quota_full); // killed mid-run, past the quota
     var more = try w.run(.bash, "echo x > g", L);
     defer more.deinit(t.allocator);
     try t.expect(more.exit_code != 0 and more.quota_full);

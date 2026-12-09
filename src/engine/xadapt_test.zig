@@ -189,7 +189,7 @@ fn expectIntact(x: *xcache.XCache, m: *const qwen4.Model) !void {
                 if (sl < 0) continue;
                 break :blk x.pool + x.phys[@intCast(sl)] * x.stride;
             };
-            x.convert(&bp.gu[e], &bp.dn[e], want);
+            x.stage(&bp.gu[e], &bp.dn[e], want);
             try hal.Backend.download(got, at, x.gpu.stream);
             try hal.Backend.syncStream(x.gpu.stream);
             try t.expectEqualSlices(u8, want, got);

@@ -187,11 +187,12 @@ kld: build
     {{bin}} kld --model {{model}} --experts {{experts}} --ref {{ref}}
 
 # Maps the 112 GB checkpoint with BF16 experts (needs RAM to cache most of it, else slow);
-# ~1 MB a token on disk, 4 sets x 512 tokens ~2 GB. Held out: never pass them to `just calib`.
+# ~1 MB a scored token on disk, ~2.5 GB in all. The chat text (tools) is read whole and
+# keeps only its assistant turns. Held out: never pass them to `just calib`.
 # (real model) BF16 gate references, one per tools/gate/*.txt
 gate-refs tokens="512": build
     mkdir -p {{gate_refs}}
-    for t in tools/gate/*.txt; do {{bin}} kld --model {{model}} --text $t --save {{gate_refs}}/$(basename $t .txt).logits --tokens {{tokens}} || exit 1; done
+    for t in tools/gate/*.txt; do n={{tokens}}; [ "$(basename $t)" = tools.txt ] && n=all; {{bin}} kld --model {{model}} --text $t --save {{gate_refs}}/$(basename $t .txt).logits --tokens $n || exit 1; done
 
 # (real model) the quality gate on the experts file; exit 3 on a hard fail (docs/04)
 gate: build

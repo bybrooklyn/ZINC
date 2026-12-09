@@ -9,6 +9,22 @@ const KvCodec = @import("state.zig").KvCodec;
 const Snapshot = @import("snapshot.zig").Snapshot;
 const shutdown = @import("../sys/shutdown.zig");
 
+pub const auto_min: u64 = 2 << 30;
+pub const auto_max: u64 = 20 << 30;
+
+/// The default budget: a tenth of the filesystem's free space, within 2 and 20 GiB.
+pub fn autoBudget(free: u64) u64 {
+    return std.math.clamp(free / 10, auto_min, auto_max);
+}
+
+/// Free bytes on the filesystem holding `path` (tests swap it).
+pub var freeBytes: *const fn (path: []const u8) u64 = realFree;
+
+fn realFree(path: []const u8) u64 {
+    const fs = @import("../cli/fsinfo.zig");
+    return if (fs.stat(fs.existing(path))) |s| s.free else auto_max * 10;
+}
+
 pub const Entry = struct { hash: u64, n: u64, size: u64 = 0, mtime: i96 = 0 };
 
 pub const Store = struct {
@@ -19,6 +35,8 @@ pub const Store = struct {
     budget: u64,
     /// Shorter conversations are cheap to prefill again (each file has ~60 MB of fixed state).
     min_tokens: usize = 2048,
+    /// The budget follows the disk (autoBudget), looked at again at each save.
+    auto: bool = false,
     lock: std.atomic.Mutex = .unlocked, // one budget pass at a time
     saves: std.atomic.Value(u64) = .init(0),
     loads: std.atomic.Value(u64) = .init(0),
@@ -30,6 +48,13 @@ pub const Store = struct {
         return .{ .io = io, .gpa = gpa, .dir = dir, .variant = variant, .budget = budget };
     }
 
+    /// A store whose budget is autoBudget of its disk's free space.
+    pub fn initAuto(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, variant: u64) Store {
+        var s = init(io, gpa, dir, variant, autoBudget(freeBytes(dir)));
+        s.auto = true;
+        return s;
+    }
+
     fn seed(self: *const Store, codec: KvCodec) u64 {
         return self.variant ^ (@as(u64, @backingInt(codec)) +% 0x9E37_79B9_7F4A_7C15);
     }
@@ -39,12 +64,16 @@ pub const Store = struct {
         var d = std.Io.Dir.cwd().openDir(self.io, self.dir, .{ .iterate = true }) catch return null;
         defer d.close(self.io);
         var best: ?Entry = null;
+        var buf: [64]u8 = undefined;
         var it = d.iterate();
         while (it.next(self.io) catch null) |e| {
             const x = parseName(e.name) orelse continue;
             if (x.n >= prompt.len or (best != null and x.n <= best.?.n)) continue;
             if (keyHash(self.seed(codec), prompt[0..@intCast(x.n)]) == x.hash) best = x;
         }
+        if (best) |*b| if (d.statFile(self.io, nameOf(&buf, b.*), .{})) |st| {
+            b.size = st.size;
+        } else |_| {};
         return best;
     }
 
@@ -66,10 +95,23 @@ pub const Store = struct {
     /// Save `snap` (the state after `tokens`); the files it extends go, then the budget is kept.
     pub fn save(self: *Store, snap: *const Snapshot, tokens: []const u32) !void {
         if (tokens.len < self.min_tokens) return;
+        return self.saveWith(snap, tokens, true);
+    }
+
+    /// save for the prefix cache's evicted entries: any length (the caller weighed it), and
+    /// the shorter files of the same tokens stay (an edit resumes from them).
+    pub fn saveKeep(self: *Store, snap: *const Snapshot, tokens: []const u32) !void {
+        return self.saveWith(snap, tokens, false);
+    }
+
+    fn saveWith(self: *Store, snap: *const Snapshot, tokens: []const u32, prune_shorter: bool) !void {
         const e: Entry = .{ .hash = keyHash(self.seed(snap.codec), tokens), .n = tokens.len };
         var buf: [64]u8 = undefined;
         const final = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.dir, nameOf(&buf, e) });
         defer self.gpa.free(final);
+        if (!prune_shorter) { // held already: refresh it
+            if (std.Io.Dir.cwd().statFile(self.io, final, .{})) |_| return touch(self.io, final) else |_| {}
+        }
         var r: [8]u8 = undefined;
         self.io.random(&r);
         const tmp = try std.fmt.allocPrint(self.gpa, "{s}.{x}.tmp", .{ final, std.mem.readInt(u64, &r, .little) });
@@ -85,10 +127,11 @@ pub const Store = struct {
         _ = self.saves.fetchAdd(1, .monotonic);
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
         defer self.lock.unlock();
-        self.prune(tokens, e, snap.codec) catch {};
+        if (self.auto) self.budget = autoBudget(freeBytes(self.dir)); // a filling disk lowers it
+        self.prune(tokens, e, snap.codec, prune_shorter) catch {};
     }
 
-    fn prune(self: *Store, tokens: []const u32, keep: Entry, codec: KvCodec) !void {
+    fn prune(self: *Store, tokens: []const u32, keep: Entry, codec: KvCodec, prune_shorter: bool) !void {
         var d = try std.Io.Dir.cwd().openDir(self.io, self.dir, .{ .iterate = true });
         defer d.close(self.io);
         var list: std.ArrayList(Entry) = .empty;
@@ -104,7 +147,7 @@ pub const Store = struct {
                 continue;
             };
             // a shorter state of this conversation: the new file covers it
-            if (x.n < keep.n and keyHash(self.seed(codec), tokens[0..@intCast(x.n)]) == x.hash) {
+            if (prune_shorter and x.n < keep.n and keyHash(self.seed(codec), tokens[0..@intCast(x.n)]) == x.hash) {
                 d.deleteFile(self.io, nameOf(&buf, x)) catch {};
                 continue;
             }

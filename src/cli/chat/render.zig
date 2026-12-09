@@ -99,6 +99,10 @@ pub const Renderer = struct {
     }
 
     fn cp(r: *Renderer, s: []const u8) !void {
+        // control bytes (an ESC from the model, \r) never reach the terminal: no stray
+        // styles or cursor moves, and the columns stay counted
+        if (s.len == 1 and ((s[0] < 0x20 and s[0] != '\n' and s[0] != '\t') or s[0] == 0x7f)) return;
+        if (s.len == 2 and s[0] == 0xc2 and s[1] < 0xa0) return; // C1 controls
         if (r.line_start) {
             if (s[0] == '\n') {
                 if (r.hn > 0) try r.decide(true);
@@ -420,4 +424,51 @@ test "C1 controls in UTF-8 (OSC, CSI as U+009D, U+009B) are dropped, at any spli
         try std.testing.expect(std.mem.indexOf(u8, out, "52;c;") != null and std.mem.indexOf(u8, out, "2J") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "\xc3\xa9\xc2\xa0z") != null); // é and NBSP stay
     };
+}
+
+fn renderAt(a: std.mem.Allocator, src: []const u8, width: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    var r: Renderer = .{ .out = &out.writer, .width = width, .markdown = false, .base = "\x1b[2;3m" };
+    for (src) |b| try r.feed(&.{b});
+    try r.finish();
+    return out.toOwnedSlice();
+}
+
+test "thinking wraps at word boundaries; wide characters and escapes keep the columns" {
+    const a = std.testing.allocator;
+    const src = "思考は日本語で続きます、とても長い文です。 then English words 🙂🙂 mixed in, " ++
+        "an escape \x1b[31mred\x1b[0m and a\rcarriage return, e\u{301}tude.";
+    for ([_]usize{ 12, 17, 30 }) |w| {
+        const out = try renderAt(a, src, w);
+        defer a.free(out);
+        // only the renderer's own styles: the model's ESC was dropped
+        try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[31m") == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, out, '\r') == null);
+        const vis = try visible(a, out);
+        defer a.free(vis);
+        try std.testing.expect(std.mem.indexOf(u8, vis, "red") != null);
+        var lines = std.mem.splitScalar(u8, vis, '\n');
+        while (lines.next()) |l| {
+            try std.testing.expect(text.width(l) <= w);
+            try std.testing.expect(!std.mem.startsWith(u8, l, " ")); // breaks eat the space
+        }
+    }
+}
+
+test "a narrower width takes effect mid-stream" {
+    const a = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var r: Renderer = .{ .out = &out.writer, .width = 60, .markdown = false };
+    try r.feed("one two three four five six seven eight nine ten\n");
+    r.width = 12;
+    try r.feed("one two three four five six seven eight nine ten");
+    try r.finish();
+    const vis = try visible(a, out.written());
+    defer a.free(vis);
+    var lines = std.mem.splitScalar(u8, vis, '\n');
+    var n: usize = 0;
+    while (lines.next()) |l| : (n += 1) if (n >= 1) try std.testing.expect(text.width(l) <= 12);
+    try std.testing.expect(n >= 6);
 }

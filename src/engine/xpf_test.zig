@@ -121,6 +121,12 @@ fn run(gpu: *Gpu, x: *xpf.XPf, a: std.mem.Allocator, r: Rig, c: Chunk, n: usize,
     return got;
 }
 
+test "init refuses experts past max_experts" {
+    const gpu = Gpu.init(std.testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    try testing.expect((try xpf.XPf.init(std.testing.allocator, gpu, null, &.{}, 1025, H, I, K, 80, .{})) == null);
+}
+
 test "streamed experts match the CPU's, plain and rotated, pinned and staged, with a CPU share" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;

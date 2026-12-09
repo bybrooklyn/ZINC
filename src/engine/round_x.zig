@@ -1,7 +1,8 @@
 //! A round's routed experts (round_dev.zig): every row's resident and cached experts on
 //! the GPU, queued before the CPU runs the rest (grouped by expert, each read once for all
-//! rows); deferred experts (defer_rows.zig) leave both. The launches are the same whatever
-//! the hits, so the round's graphs replay.
+//! rows); deferred experts (defer_rows.zig) leave both. Each row's experts are summed in
+//! routing order, as the CPU sums them (mixed): the cache changes no bit. The launches are
+//! the same whatever the hits, so the round's graphs replay.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const devstep = @import("devstep.zig");
@@ -18,19 +19,22 @@ const Ptr = hal.DevPtr;
 const off = Dev.off;
 const mh = xcache.max_hits;
 
-/// Device rows for cap tokens: int8 x, hit tables and weights, the hits' sums.
+/// Device rows for cap tokens: int8 x, hit tables, the sums' codes and weights, the hits'
+/// and the CPU's expert outputs.
 pub const Scratch = struct {
     xq: Ptr, // [cap][H] i8
     xs: Ptr, // [cap][H/64]
-    tw: Ptr, // [cap][1 + mh] u32 tables, then [cap][mh] weights
-    yc: Ptr, // [cap][H]
-    host: []u32, // tw's host copy
+    tw: Ptr, // [cap][1 + mh] u32 tables, [cap][1 + mh] codes, [cap][mh] weights (mixed)
+    yk: Ptr, // [cap][mh][H] the hits' outputs
+    yc: Ptr, // [cap * mh][H] the CPU's
+    host: []u32, // tw's host copy, then [cap * mh] the CPU's slots (mixed)
     cap: usize,
     k_quant: hal.Func = null,
 
     /// v: anything with alloc(d, floats) !Ptr (Verify), a: host memory.
     pub fn make(v: anytype, d: *Dev, a: std.mem.Allocator, H: usize, cap: usize) !Scratch {
-        return .{ .xq = try v.alloc(d, cap * H / 4), .xs = try v.alloc(d, cap * H / 64), .tw = try v.alloc(d, cap * (1 + 2 * mh)), .yc = try v.alloc(d, cap * H), .host = try a.alloc(u32, cap * (1 + 2 * mh)), .cap = cap };
+        const tw = cap * (2 + 3 * mh);
+        return .{ .xq = try v.alloc(d, cap * H / 4), .xs = try v.alloc(d, cap * H / 64), .tw = try v.alloc(d, tw), .yk = try v.alloc(d, cap * mh * H), .yc = try v.alloc(d, cap * mh * H), .host = try a.alloc(u32, tw + cap * mh), .cap = cap };
     }
 };
 
@@ -100,47 +104,79 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         return cnt;
     }
     moe.routeBatch(c, li, &ch.mb, n);
+    if (st.routes) |g| g.put(li, n, ch.mb.sel, k);
     if (d.dfr) |f| try defer_rows.split(f, m, st, li, p == .resident, &ch.mb, n); // weight 0
-    // each row's hits ([count | slots]) and their weights; a hit leaves the CPU's share
-    const T = rx.host[0 .. n * (1 + mh)];
-    const W: []f32 = @ptrCast(rx.host[rx.cap * (1 + mh) ..][0 .. n * mh]);
-    @memset(T, 0);
-    @memset(W, 0);
-    var missed: [16]u64 = @splat(0); // distinct misses, one bit an expert
-    for (0..n) |r| for (0..k) |j| {
-        const e = ch.mb.sel[r * k + j];
-        if (ch.mb.wts[r * k + j] == 0) continue; // deferred
-        const slot: ?u32 = if (p == .resident) e else x.lookupW(li, e, ch.mb.wts[r * k + j]);
-        if (slot) |s| {
-            const t = &T[r * (1 + mh)];
-            T[r * (1 + mh) + 1 + t.*] = s;
-            W[r * mh + t.*] = ch.mb.wts[r * k + j];
-            t.* += 1;
-            ch.mb.wts[r * k + j] = 0;
-        } else {
-            missed[e / 64] |= @as(u64, 1) << @intCast(e % 64);
+    try quant(d, rx, bp, H, n);
+    const R = struct {
+        d: *Dev,
+        x: *xcache.XCache,
+        rx: *Scratch,
+        bp: bpx.Layer,
+        H: usize,
+        pub fn row(r: @This(), i: usize) ![2]Ptr {
+            return rowX(r.d, r.x, r.rx, r.bp, r.H, i);
         }
     };
-    try gpu.put(rx.tw, @ptrCast(rx.host[0 .. rx.cap * (1 + mh) + n * mh]));
-    try quant(d, rx, bp, H, n);
-    const pool = if (p == .resident) x.res[li] else x.pool;
-    for (0..n) |r| {
-        const q = try rowX(d, x, rx, bp, H, r);
-        try x.runRow(pool, off(rx.tw, r * (1 + mh)), off(rx.tw, rx.cap * (1 + mh) + r * mh), q[0], q[1], off(rx.yc, r * H));
-    }
-    try gpu.segEnd(); // the GPU's share runs while the CPU runs the rest
-    var hits: u64 = 0;
-    for (0..n) |r| hits += T[r * (1 + mh)];
-    cnt.gpu = hits;
-    moe.batchChosen(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+    cnt.gpu = try mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], p == .resident, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, bf.y);
     cnt.distinct = distinct(ch, E);
-    try gpu.put(bf.y, ch.ys[0 .. n * H]);
-    try add(d, x, bf.y, rx.yc, n * H);
-    if (p == .cached) for (missed, 0..) |w, i| {
+    return cnt;
+}
+
+/// n rows' cached (or resident) experts, each row's summed into y + r H as the CPU sums
+/// them (routing order: sumRows), so the cache changes no bit. Hits run on the GPU (each
+/// row's int8 x from xr.row(r)), the rest on the CPU (hits' weights go to 0 in mb) while
+/// they do; misses may fill the cache. How many hits.
+pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *State, mo: anytype, li: usize, mb: *const moe.Batch, n: usize, xs: []const f32, resident: bool, xr: anytype, y: Ptr) !u64 {
+    const k = c.top_k;
+    const H = c.hidden_size;
+    const bp = mo.bp.?;
+    const T = rx.host[0 .. n * (1 + mh)];
+    const O = rx.host[rx.cap * (1 + mh) ..][0 .. n * (1 + mh)];
+    const W: []f32 = @ptrCast(rx.host[2 * rx.cap * (1 + mh) ..][0 .. n * mh]);
+    @memset(T, 0);
+    @memset(O, 0);
+    var misses: [16]u64 = @splat(0); // distinct, one bit an expert
+    const slots = rx.host[rx.cap * (2 + 3 * mh) ..][0 .. n * k]; // the CPU's, in order
+    var nm: u32 = 0;
+    var hits: u64 = 0;
+    for (0..n) |r| for (0..k) |j| {
+        const w = mb.wts[r * k + j];
+        if (w == 0) continue; // deferred
+        const e = mb.sel[r * k + j];
+        const t = &T[r * (1 + mh)];
+        const o = &O[r * (1 + mh)];
+        W[r * mh + o.*] = w;
+        if (if (resident) e else x.lookupW(li, e, w)) |s| {
+            T[r * (1 + mh) + 1 + t.*] = s;
+            O[r * (1 + mh) + 1 + o.*] = t.*;
+            t.* += 1;
+            hits += 1;
+            mb.wts[r * k + j] = 0; // not on the CPU
+        } else {
+            O[r * (1 + mh) + 1 + o.*] = xcache.XCache.miss_bit | nm;
+            slots[nm] = @intCast(r * k + j);
+            nm += 1;
+            misses[e / 64] |= @as(u64, 1) << @intCast(e % 64);
+        }
+        o.* += 1;
+    };
+    try d.gpu.put(rx.tw, @ptrCast(rx.host[0 .. 2 * rx.cap * (1 + mh) + n * mh]));
+    const pool = if (resident) x.res[li] else x.pool;
+    for (0..n) |r| {
+        const q = try xr.row(r);
+        try x.hitsRow(pool, off(rx.tw, r * (1 + mh)), q[0], q[1], off(rx.yk, r * mh * H));
+    }
+    try d.gpu.segEnd(); // the GPU's share runs while the CPU runs the rest
+    moe.batchSlots(c, st, mo, li, mb, n, xs);
+    // the CPU's rows packed in their codes' order (slots[i] >= i: in place)
+    for (slots[0..nm], 0..) |sl, i| if (sl != i) @memcpy(mb.slot_y[i * H ..][0..H], mb.slot_y[sl * H ..][0..H]);
+    if (nm > 0) try d.gpu.put(rx.yc, mb.slot_y[0 .. nm * H]);
+    try x.sumRows(n, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)), rx.yk, rx.yc, y);
+    if (!resident) for (misses, 0..) |w, i| {
         var b = w;
         while (b != 0) : (b &= b - 1) try x.missed(li, i * 64 + @ctz(b), bp);
     };
-    return cnt;
+    return hits;
 }
 
 /// Experts the CPU read (ch.mb grouped by batchChosen).
@@ -153,7 +189,7 @@ fn distinct(ch: *const prefill.Chunk, E: usize) u64 {
 /// Every row's x as int8 per 64, in one launch.
 fn quant(d: *Dev, rx: *Scratch, bp: bpx.Layer, H: usize, n: usize) !void {
     if (bp.rot != null) return; // rowX makes R x
-    if (rx.k_quant == null) rx.k_quant = try d.gpu.func("k_quant_x");
+    if (rx.k_quant == null) rx.k_quant = try d.gpu.func("k_xe_quant");
     var px = d.pf.x;
     var pq = rx.xq;
     var ps = rx.xs;
@@ -170,13 +206,4 @@ fn rowX(d: *Dev, x: *xcache.XCache, rx: *Scratch, bp: bpx.Layer, H: usize, r: us
         return .{ x.rot.?.xq, x.rot.?.xs };
     }
     return .{ rx.xq + r * H, off(rx.xs, r * H / 64) };
-}
-
-/// y += x over n floats.
-fn add(d: *Dev, x: *xcache.XCache, y: Ptr, src: Ptr, n: usize) !void {
-    var yp = y;
-    var sp = src;
-    var nn: u32 = @intCast(n);
-    var a = [_]?*anyopaque{ &yp, &sp, &nn };
-    try d.gpu.launch(x.k[3], .{ @intCast((n + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &a);
 }

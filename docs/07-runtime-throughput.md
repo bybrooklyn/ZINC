@@ -81,7 +81,7 @@ With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s i
 
 ## MTP drafts (2026-12-07)
 
-A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM as 4-bit bitplane rows while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; taken once rounds draft, given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
+A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM (the experts file's tiles) while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; taken once rounds draft, given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
 
 | | a draft | a feed (cut back + entry) |
 |---|---|---|
@@ -100,6 +100,60 @@ Modelled tok/s (spec_cost, constant acceptance p, best depth; plain step 18.9 ms
 | 0.90 | 86 | 103 | 114 | 148 |
 
 Plain: 53 and 70. Real chained acceptance falls with depth, so these are upper bounds.
+
+### Real model, 8 GB (2026-12-08, measured)
+
+The runner's 3070 Ti (5.5-5.7 GiB free, bf16 trunk, no expert cache), the untuned head, load ~8 from other jobs. The plan used to give the mirror all the room after the trunk, so the head drafted on the host; it now comes before the mirror (`placement.zig`; the mirror fell from ~33K to 23-30K tokens).
+
+| `zn mtp-accept`, tools/gate/code.txt, 2000 tokens | before (host) | after (its own device step) |
+|---|---|---|
+| a draft, cut backs included | 9.12 ms | 0.65 ms (host norms 0.03, routed experts on the CPU 0.24, GPU calls 0.35; 2 trips) |
+| accepted, drafts 1..8 given the ones before | 78.4 / 79.8 / 80.2 / 81.8 % | 78.5 / 79.8 / 80.3 / 81.8 / 79.9 / 79.3 / 77.3 / 76.9 % |
+| tokens a round at depth 1 / 2 / 4 / 6 / 8 | | 1.79 / 2.41 / 3.33 / 3.92 / 4.27 |
+
+`zn gen --user "Write a Python LRU cache with tests" --max-tokens 400`, tok/s, three runs interleaved in one hold of the lock (median, runs):
+
+| | measured | modelled (spec_cost with the runs' round times, p = 0.8) |
+|---|---|---|
+| plain (`--spec 0`) | 47.6 (46.9, 47.6, 49.1) | 48.5 |
+| prompt lookup (default) | 47.6 (46.0, 47.6, 48.9) | |
+| lookup + token recycling | 46.8 (46.4, 47.1; a third run planned the tiered trunk) | |
+| MTP, adaptive depth up to 4 | 49.0 (48.5, 49.5; warm-up run 51.1; a third, discarded: the first tiered-trunk run, writing that trunk's cache as it went, 89 ms of host time a round: 19.3) | 55 at depth 2-3 |
+| MTP, up to 6 | 50.0 (49.8, 50.0, 51.0) | |
+| MTP + lookup branch (`ZINC_SPEC_TREE=1`) | 49.1 (44.4, 49.7, 49.1) | |
+
+A head entry costs 0.7-0.8 ms in gen (1.0-2.2 ms of head a round, drafts and the accepted tokens' feeds). What bounds MTP here is verify: a round of 1 / 2 / 3 / 4 / 5 rows took ~21 / 35 / 42 / 49 / 55 ms. The second row costs ~15 ms where each later one costs ~6: all experts are on the CPU (a 2.6-row round read 596 distinct CPU experts against a step's 320, 16.4 ms of them) and the round's GPU calls took 15.4 ms against the step's ~9. The adaptive depth (and spec_pick's cuts) verified drafts on only 34-69% of rounds (1.4-1.9 tokens a round against mtp-accept's 3.3 at depth 4; chat replies accept less than code). On the reply itself (`mtp-accept --text` the gen output, 400 positions) the head accepts 69.0 / 64.9 / 62.6 / 58.0 / 53.9 % at drafts 1..5 (1.69 / 2.14 / 2.42 / 2.58 tokens a round at depth 1..4), against code's ~80.
+
+Fixed depths against the adaptive one (`ZINC_SPEC_FIXED=1 --spec k`, the bf16 trunk pinned, two runs each, interleaved in one hold; load ~8):
+
+| | tok/s | tokens a round |
+|---|---|---|
+| plain | 41.9, 49.6 | 1 |
+| fixed depth 1 | 49.6, 54.0 | 1.81 |
+| fixed depth 2 | 56.2, 60.1 | 2.45 |
+| fixed depth 3 | 54.5, 56.4 | 2.75 |
+| fixed depth 4 | 52.9, 53.6 | 3.07 |
+| adaptive up to 4 | 54.2, 54.9 | 1.54, 1.80 |
+| adaptive, no expert-cost pick (`ZINC_SPEC_EVICT=0`) | 53.6, 56.8 | 1.93, 1.88 |
+
+Where a verify round's time goes (ms a round, from the fixed runs' second repeat; plain from its own run, 400 tokens):
+
+| rows | wall | routed experts (CPU) | distinct CPU experts | in GPU calls | rest |
+|---|---|---|---|---|---|
+| 1 (plain step) | 20.2 | 8.3 | 320 | 10.5 | ~1.5 |
+| 2 | 31.5 | 14.1 | 505 | 14.0 | 3.4 |
+| 3 | 37.1 | 17.7 | 660 | 15.7 | 3.8 |
+| 5 | 51.1 | 25.1 | 925 | 21.2 | 4.8 |
+
+A CPU expert costs ~0.027 ms and consecutive tokens share few (8 n^0.66 a layer, not spec_cost's n^0.6), so every row adds ~5-6 ms of experts; the round path also costs ~3.5 ms more GPU time and ~2 ms more host time than the device step at its second row. With no VRAM left for an expert cache at 8 GB, that is the bound on speculation here.
+
+gen's verify cost table (one run, adaptive MTP, context under 4K) against spec_cost's bench-rig shape: 1 / 2 / 3 / 4 rows 21.9 / 32.0 / 40.3 / 52.1 ms measured, 18.9 / 24.1 / 28.6 / 32.7 modelled; 0.023 ms a CPU expert (fit). The shape assumes 20% of expert uses from VRAM and more overlap than this card sees. With the head's 32K lm_head rows now counted (MTP 0.21 GiB) and the bf16 trunk pinned, 5.3 GiB free left the main mirror 5K tokens: on this card the head comes at the cost of the mirror past a few thousand tokens of context.
+
+Depth 2 is best, and the adaptive depth leaves ~5-10% of it. Likely (not shown): it starts every position at p = 0.5, and with a second row costing ~11-15 ms a deeper position only pays above ~0.55-0.6, so it stays shallow and learns deeper positions from one probe in 8 rounds; the `ZINC_SPEC_EVICT=0` runs do not separate Depth from spec_pick. `ZINC_SPEC_PRIOR=1` starts it at the chat reply's rates (`spec.mtp_prior`); not yet measured.
+
+Not measured yet: the head before the mirror at long context (past the smaller mirror, attention layers go to the CPU: 37 against 50 tok/s at 8K in placement.zig's note, more than MTP gains here), the head's own mirror cap past a few hundred tokens, the low-rank head (`ZINC_MTP_LOWRANK`) and the runner-up branch (`ZINC_SPEC_SIBLING`) on the real model.
+
+Greedy outputs of every speculative mode, prompt lookup included, part from plain decoding's within the first ~50 tokens at near ties (batched verify rounds logits differently, docs/16); plain runs match each other, and so do two runs at the same fixed depth. Free VRAM drifts by ~0.5 GiB with other GPU users and the plan then picks the tiered trunk; later runs pin `ZINC_GPU_WEIGHTS=bf16`.
 
 ### Measurement run (from the repo root; needs the box to itself, ~1.5 h, times estimated)
 

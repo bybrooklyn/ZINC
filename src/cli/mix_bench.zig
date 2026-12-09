@@ -64,7 +64,7 @@ fn simulate(srcs: []const Sim, c: cost.Costs, rounds: usize, tree_ok: bool) f64 
             draft_ms += s.fixed + s.per * @as(f64, @floatFromInt(pk.k));
         };
         const round = c.roundMs(rows) * (0.95 + 0.1 * r.float(f64));
-        depth.timed(rows, @intFromFloat(round * 1e6), 0, 0);
+        depth.timed(rows, @intFromFloat(round * 1e6), 0, 0, null);
         ms += round + draft_ms;
         toks += @floatFromInt(1 + got);
     }

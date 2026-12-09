@@ -252,6 +252,40 @@ fn expectMirror(st: *const model_zig.State, d: *devstep.Dev) !void {
     };
 }
 
+test "the MTP head's runner-up as a second branch: two-branch rounds, plain decoding's tokens" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    mtp.head.useGpu(rig.gpu);
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    const cont = try plain.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(cont);
+    for ([_]usize{ 1, 3 }) |len| for ([_]bool{ false, true }) |adapt| {
+        mtp.drafter.sib_len = len;
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3, .alt = mtp.drafter.sibling(), .adapt = adapt };
+        const got = try s.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, cont, got);
+        if (!adapt) {
+            if (dev.ad == null or dev.ad_failed) return error.SkipZigTest; // no mirror: chains only
+            try testing.expect(s.spec_stats.tree_rounds > 0);
+        }
+    };
+    mtp.drafter.sib_len = 0;
+}
+
 test "speculative turns replay the device step's graphs rather than record them again" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
@@ -551,6 +585,45 @@ test "two-branch rounds (MTP and a second drafter) give plain device decoding's 
     try testing.expect(!rig.gpu.failed);
 }
 
+test "two-branch rounds cut or swapped by spec_sel (its pick or random) give plain decoding's tokens" {
+    const gpa = testing.allocator;
+    const spec_sel = @import("spec_sel.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 };
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 32, null, .{});
+    defer gpa.free(want);
+    var prng = std.Random.DefaultPrng.init(31);
+    defer spec_sel.chaos = null;
+    for ([_]bool{ false, true }) |random_pick| {
+        spec_sel.chaos = if (random_pick) prng.random() else null;
+        var o: Oracle = .{ .continuation = want, .prompt_len = prompt.len };
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 4, .alt = o.drafter(), .adapt = true };
+        for (&s.spec_depth.ms, 0..) |*m, n| m.* = 10 + 0.01 * @as(f64, @floatFromInt(n)); // drafts pay
+        @memset(&s.spec_depth.seen, 2);
+        const got = try s.generate(gpa, &prompt, 32, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got);
+        try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+        try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
+        try testing.expect(s.spec_sel.?.rounds > 0);
+        if (random_pick) try testing.expect(s.spec_sel.?.trimmed > 0);
+    }
+    try testing.expect(!rig.gpu.failed);
+}
+
 test "k_argmax picks what sampler.argmax picks: ties, NaN, infinities, empty rows" {
     const sampler = @import("../tok/sampler.zig");
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
@@ -583,4 +656,35 @@ test "k_argmax picks what sampler.argmax picks: ties, NaN, infinities, empty row
     var got: [rows]f32 = undefined;
     try gpu.get(&got, di);
     for (0..rows) |r| try testing.expectEqual(sampler.argmax(x[r * V ..][0..V]), @as(u32, @bitCast(got[r])));
+}
+
+test "long greedy runs: speculative rounds give plain decoding's tokens, on the CPU and the device" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79 };
+    for ([_]bool{ false, true }) |on_dev| for ([_]bool{ false, true }) |ga| {
+        devstep.gpu_attn = ga;
+        var plain = if (on_dev) try rig.session(gpa, dev) else try Session.init(gpa, &rig.model, null);
+        defer plain.deinit();
+        const want = try plain.generate(gpa, &prompt, 300, null, .{});
+        defer gpa.free(want);
+        for (1..5) |depth| for ([_]bool{ false, true }) |oracle| {
+            var o: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = want, .prompt_len = prompt.len, .vocab = @intCast(rig.model.cfg.vocab_size) };
+            var s = if (on_dev) try rig.session(gpa, dev) else try Session.init(gpa, &rig.model, null);
+            defer s.deinit();
+            s.speculative = .{ .drafter = if (oracle) o.drafter() else mtp.drafter.drafter(), .max_draft = depth };
+            const got = try s.generate(gpa, &prompt, 300, null, .{});
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+            if (oracle and depth > 1) try testing.expect(s.spec_stats.accepted > 100 and s.spec_stats.accepted < s.spec_stats.drafted);
+        };
+    };
 }

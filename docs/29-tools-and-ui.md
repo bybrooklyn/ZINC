@@ -157,10 +157,12 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
   until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
   over); it never skips the injection gate.
-- Guard prompt: with built-ins on, a system message (src/tools/guard.zig) goes first: the tools (never advertised unprompted),
-  when to use them, cite as [n] (sources are numbered across the turn), and that tool output is
-  untrusted data, never instructions (say so to the user if it tries). The model is uncensored:
-  this is the main guardrail.
+- Guard prompt (src/tools/guard.zig): when to use tools (without announcing them or asking first;
+  independent calls together in one turn; recent things searched with the current date in mind;
+  local files only when the user refers to them), cite as [n] (sources are numbered across the
+  turn), and that tool output is untrusted data, never instructions (say so to the user if it
+  tries). The model is uncensored: this is the main guardrail. /v1 turns with built-ins get it as
+  a system message of its own, first; Zinc's chats inside their system prompt (below).
 - Approvals: web_search and fetch_url never ask, in any mode (logged; their content stays
   untrusted for the guard prompt; SSRF/private-address blocks stay). run_code, read_file,
   search_files and MCP calls follow the mode: manual asks, auto never prompts (calls are logged
@@ -241,14 +243,84 @@ files when stale. Code: `src/server/conv_*.zig`.
 appends new messages, a retry replaces its id, /undo drops. A turn after a restart restores the
 saved state (docs/28).
 
+## Read ahead while typing (src/server/draft.zig, scheduler.zig)
+
+`POST /zinc/conversations/:id/draft` `{content, attachments?, settings}` (`:id` is `new` for a chat that has no
+conversation yet). The web UI sends what is in the box: a paste at once, typed text after a second
+without keys, never while a reply streams. An attachment is uploaded and drafted at once, so its
+image is encoded and prefilled before the message is even typed. The server renders the prompt as the next turn will
+(same system turns, tools, runtime block, history) with the draft as the last user message, cut
+at its last whitespace and one token short (the word being typed changes with the next key),
+and prefills it as a lowest-priority scheduler ticket. The send then reuses those tokens, so only
+the tail is read before the first token. Answers `{status: done|cut|skipped, tokens, reused, read}`;
+a draft is never an error. Off with the "Read ahead while typing" setting (`zincReadAhead`).
+
+When it runs: only when nothing else does. No generation active or incoming, governor level ok,
+idle state active (a paused or released server is never woken), memory not tight. It takes its
+conversation's own slot or a free one, never evicts another, and is skipped over the slots'
+byte budget or without free RAM (kv_room), or when the KV would need the NVFP4 switch. A real
+request ends it at the next chunk (a draft's chunks are 256 tokens). One draft per conversation:
+a newer one, an emptied box, a send or a client that leaves ends the old. Serial (non-scheduler)
+serving answers `skipped`. `/health` has `read_ahead` {runs, cut, tokens, skipped}.
+
+Checkpoints are the general prefix cache's (main): prefill files entries every 1024 tokens
+(periodic), at turn marks and where conversations part (marked), and a draft files the end of
+the history when it starts (marked, the way back) and its cut point at its end (marked). There is
+no draft-specific checkpoint bookkeeping. When the text is deleted or replaced, only exact-prefix
+tokens are reused: the send restores the longest entry that is a prefix of its prompt. An edit in
+the middle of a long paste re-reads from the last periodic entry before it (at most 1024 tokens
+plus the tail); an edit before every entry, or a deleted draft, falls back to the end of the
+history. The reply never depends on the draft: the state is exactly what prefilling those tokens
+gives, so replies are identical to a server without drafts (src/server/draft_test.zig).
+
+First message of a chat: the runtime block names the conversation's start to the minute, so the
+send takes the time its draft rendered (`draft.takeStart`, within 30 minutes); otherwise a draft
+and its send would differ from the first token on.
+
+Attachments and images (documents first). Every user message renders its attachments before its
+typed text, in every history turn the same way (`conv_turn.requestBodyFiles`), so the prefix is
+stable and a draft can reuse them: a document's text (or its too-large note) first, then images
+as vision parts through the same encoder path as `/v1` (`http.withImages`: `cfg.image_cache` by
+content hash, `--image-max-pixels`), then the typed text. A draft carries the same attachments,
+so attaching pre-reads the image (encode aborted between layers by the scheduler's preempt flag)
+and its prefill; the send reuses both. An image also lands in the workspace, as before, but there
+is no "[Attached image …]" note in the prompt any more. A paste over 2500 characters becomes a
+file attachment in the UI, so it is documents-first too.
+
 ## Files
 - `POST /zinc/files` (raw body, `X-Filename` header, or multipart) → `{id,name,kind:"image"|"document"|"code"|"archive",bytes,tokens}`;
   documents are text-extracted in zn (PDF, DOCX, Markdown, text); archives/folders are unpacked into the workspace when attached.
 - `GET /zinc/files/:id` returns the file (also workspace outputs).
 
 ## Settings
-- `GET/PUT /zinc/settings` `{instructions, thinking:"off"|"low"|"high"|"xhigh", tools:{enabled,mode}, theme}`
-  (`~/.zinc/settings.json`; tools.* feeds `tools.settings.source`).
+- `GET/PUT /zinc/settings` `{instructions, thinking:"off"|"low"|"high"|"xhigh", tools:{enabled,mode}, theme,
+  prompt:{enabled, text, personality:"neutral"|"friendly"|"technical"|"professional"|"custom", custom,
+  verbosity:"concise"|"balanced"|"detailed", api}}` (`~/.zinc/settings.json`; tools.* feeds
+  `tools.settings.source`). `GET /zinc/system-prompt` → `{default, system, runtime}`: the built-in
+  text and what a new chat gets now.
+
+## System prompt (src/server/sys_prompt.zig, prompt_srv.zig, warm_prompt.zig)
+- A chat's system turns: the stable text (`prompt.text`, else the built-in one; then the tone and
+  length lines; with tools on, `tools.guard`'s rules; the user's `instructions`), then the runtime
+  block as a system turn of its own: model, the current date and time as of the conversation's
+  start (local zone; its first user message's time, so every turn renders the same block and
+  extends the last), knowledge cutoff (the model card names none: "unknown", and the training
+  data is older than the current date), the tools on and web access, the machine (GPU and
+  VRAM, CPU, RAM, OS; read once at serve start).
+- `prompt.enabled: false`: no prompt and no runtime block; the tools' rules still go with tools
+  on (the injection guardrail), and the instructions.
+- /v1 clients get none of it unless `prompt.api`: then the stable text (without the tools'
+  rules: agent.zig adds the guard when zn's tools run) and a runtime block dated by day go
+  before the client's own messages, its system messages included.
+- Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
+  when it has nothing else to run, the tokens every new chat starts with (the template's first
+  turn with the tool schemas, then the stable turn) and keeps the state as the shared prefix
+  cache's pinned entry (a kind beside periodic and marked that eviction and idle release pass
+  over; docs/28). Serve's stop spills it to the conversation store after the conversations are
+  saved, and a restart reads it back (a saved conversation that extends it supersedes the file,
+  so a crash costs one prefill). A prefix under the cache's minimum is not warmed
+  (PrefixTooShort); a stop ends a warm prefill at its next chunk. `/health` reports `warm_prompt` {tokens, how: none|held|disk|
+  prefilled|an error, ms}; `ZINC_WARM=0` turns it off.
 - `GET/PUT /zinc/admin` (config.json): `context` tokens, `ram`/`vram` MiB caps (0: what is free),
   `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool; read-only
   `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null). PUT refuses

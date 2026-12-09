@@ -1,6 +1,7 @@
 // Dev-only mock of zn's API (docs/29) with canned replies; not shipped.
 // bun mock/server.ts [--port 9932] [--legacy] [--key SECRET] [--setup] [--dist DIR] [--rich]
 // Serves dist/ too, so `bun run build && bun mock/server.ts` is the whole app.
+// --think-ms N slows the thinking (40); --think-art puts code fences and block art in it.
 // --legacy answers only /v1 (an old zn); --key wants a Bearer key; --setup shows the wizard;
 // --rich seeds rich answers (mock/rich.ts), which a turn with settings.rich also gets.
 import { existsSync, readdirSync } from 'node:fs';
@@ -13,6 +14,10 @@ const PORT = Number(opt('--port') ?? 9932);
 const LEGACY = argv.includes('--legacy');
 const SETUP = argv.includes('--setup');
 const KEY = opt('--key');
+const THINK_MS = Number(opt('--think-ms') ?? 40);
+const THINK = argv.includes('--think-art')
+	? '**Analyze the Request:**\nOkay, so the user wants a story. Let me sketch the characters first.\n```rust\nfn main() { println!("♥"); }\n```\n████████████████████████████████████████████████████████████████████████████████\n▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░\nNow let me check the ending of the second paragraph carefully.\n思考は日本語で続きます、とても長い文です。\nWait, I should double-check the rules before writing.\n'
+	: 'Let me think about this.\nThe user asked something.\nI will answer with a table, code and math.\nCheck the sources.\n';
 const DIST = opt('--dist') ?? join(import.meta.dir, '..', 'dist');
 
 type Msg = Record<string, unknown> & { role: string; content: string };
@@ -22,7 +27,15 @@ const files = new Map<string, { name: string; type: string; data: Uint8Array }>(
 const approvals = new Map<string, (d: string) => void>();
 const stopped = new Set<string>();
 const always = new Set<string>();
-let settings = { instructions: '', thinking: 'high', tools: { enabled: true, mode: 'auto' }, theme: 'system' };
+let settings = {
+	instructions: '',
+	thinking: 'auto',
+	tools: { enabled: true, mode: 'auto' },
+	theme: 'system',
+	prompt: { enabled: true, text: '', personality: 'friendly', custom: '', verbosity: 'balanced', api: false }
+};
+// zn's built-in text (src/server/sys_prompt.zig)
+const PROMPT = "You are a helpful AI assistant running in Zinc.\n\nBe accurate, direct and honest. Correctness comes before agreement: if the user is wrong, say so and explain why. No flattery or empty praise. Say when you are unsure. Never invent facts, sources, quotes, numbers, results or abilities.\n\nSkip filler, repeated disclaimers and needless caveats. Ask a clarifying question only when you cannot reasonably go on without one. Reply in the user's language.\n\nWork through problems that need reasoning step by step, and check the result before you answer. When you write code, follow the existing architecture, style and dependencies, and add no abstraction it does not need. Never claim to have run, tested or measured anything you have not.\n\nUse Markdown when it helps. You know only what is in this conversation and what tools return: you have no memory of other conversations and no internet access unless a tool gives it.";
 let admin = { context: 262144, ram: 0, vram: 0, experts: '', mtp: 'auto', host: '127.0.0.1', tailscale: false };
 let mcp = { servers: [{ name: 'git', command: 'uvx', args: ['mcp-server-git'], env: {}, enabled: true }] };
 let seq = 0;
@@ -103,11 +116,11 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 				};
 				if (conv) send({ type: 'start', conversation: cid, user: conv.messages.at(-1)?.id, assistant: msg.id }, 'zinc');
 				try {
-					for (const w of 'Let me think about this.\nThe user asked something.\nI will answer with a table, code and math.\nCheck the sources.\n'.split(/(?<= )/)) {
+					for (const w of THINK.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
 						msg.reasoning += w;
 						delta({ reasoning_content: w });
-						await sleep(40);
+						await sleep(THINK_MS);
 					}
 					if (conv && tools.enabled && /search|zig/i.test(user))
 						await tool('web_search', { query: user }, `Searching “${user.slice(0, 30)}”`, { summary: `Searched “${user.slice(0, 30)}” · read 4 pages`, ms: 812, preview: 'Zig 0.16 release notes…', sources: SOURCES });
@@ -167,6 +180,7 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 		if (m === 'PUT') settings = await req.json();
 		return J(settings);
 	}
+	if (p === '/zinc/system-prompt') return J({ default: PROMPT, system: settings.prompt.text || PROMPT, runtime: 'Runtime facts for this conversation:\nModel: Qwen4-35B-A3B' });
 	if (p === '/zinc/admin') {
 		if (m === 'PUT') admin = await req.json();
 		return J({ ...admin, tailscale_address: '100.101.102.103', status: 'experts: compiled 2026-12-07 (13.1 GB)' });
@@ -219,6 +233,7 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 		convs.set(c.id, c);
 		return J({ id: c.id });
 	}
+	if (p.match(/^\/zinc\/conversations\/[^/]+\/draft$/) && m === 'POST') return J({ status: 'skipped', reason: 'mock' }); // read ahead
 	const cm = p.match(/^\/zinc\/conversations\/([^/]+)(?:\/(\w+))?$/);
 	const conv = cm && convs.get(cm[1]);
 	if (!cm) return null;
