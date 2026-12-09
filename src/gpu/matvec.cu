@@ -1022,6 +1022,13 @@ extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, uns
     ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
 }
 
+// k_route for n tokens into runOn's tables (block t: table + t ts, w + t ws): a round's rows
+extern "C" __global__ void k_route_t(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w, unsigned ts, unsigned ws) {
+    size_t t = blockIdx.x;
+    if (threadIdx.x == 0) table[t * ts] = k;
+    ad_route(l + t * E, E, k, norm, table + t * ts + 1, w + t * ws);
+}
+
 // Decode routing for a cached layer (k <= 8), one block: ad_route on warp 0, then the
 // choice against the layer's cache map (expert -> slot, ~0u: none). The hits go to table/w
 // in route order (runOn's input, zero-padded to 8); st[0] = misses. To mapped host memory:
