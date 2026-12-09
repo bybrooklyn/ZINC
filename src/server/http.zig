@@ -2232,11 +2232,10 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
 }
 
 fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []const u8, fd: std.c.fd_t) void {
-    // settings prompt.api: Zinc's system prompt before a /v1/chat/completions client's own
-    var pa = std.heap.ArenaAllocator.init(alloc);
-    defer pa.deinit();
-    const req = (prompt_srv.forApi(pa.allocator(), cfg, req_in) catch null) orelse req_in;
-    const api = chatApi(req);
+    // API turn (/v1/*): classify once (turn_mode.zig); harness features gate on it below.
+    // The plain /v1 path renders the client's body as sent: no Zinc prompt, no runtime block.
+    const api = chatApi(req_in);
+    const req = req_in;
     if (api == .openai) if (badParams(alloc, req)) |e| return reportChatFailure(fd, .openai, e, false);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wants(alloc, cfg, req, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
@@ -3328,6 +3327,8 @@ test {
     _ = @import("prefix_http_test.zig");
     _ = @import("sys_prompt.zig");
     _ = @import("prompt_srv.zig");
+    _ = @import("turn_mode.zig");
+    _ = @import("turn_mode_test.zig");
     _ = @import("runtime_info.zig");
     _ = @import("warm_prompt.zig");
     _ = @import("stats.zig");

@@ -17,6 +17,7 @@ const shutdown = @import("../sys/shutdown.zig");
 const conv_ids = @import("conv_ids.zig");
 const chat = @import("../tok/chat.zig");
 const agent_api = @import("agent_api.zig");
+const turn_mode = @import("turn_mode.zig");
 const think_req = @import("think_req.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
@@ -38,22 +39,28 @@ pub const Request = struct {
     msgs: []const Value = &.{},
     /// Put tools.guard first; false: the body's system prompt has it (ZInC's chats).
     guard: bool = true,
+    /// Turn kind (turn_mode.zig): harness turns prefetch pasted URLs; API turns never do.
+    mode: turn_mode.Mode = .api,
+    /// API opt-in to built-ins: none (client tools only, no guard), search_only, all.
+    /// A harness turn ignores this (the conversation's tools switch decides).
+    tools_opt: turn_mode.ApiTools = .none,
 };
 
-/// Whether this /v1/chat/completions request runs zn's tools: only when it opts in, with
-/// "zinc_tools": true (every built-in) or a standard server-tool entry in `tools`
-/// ({"type":"web_search"}: web_search and fetch_url only). Off by default: a harness or a
-/// plain chat client never gets tools it did not ask for. ZInC's own clients go through
-/// /zinc/conversations, which follow /zinc/settings.
+/// Whether this /v1/chat/completions request runs zn's tools: only on an explicit opt-in
+/// (turn_mode.classify: "zinc_tools": true, X-Zinc-Tools, or a web_search server-tool entry).
 pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) bool {
     if (cfg.tools == null) return false;
-    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else return false;
-    var p = std.json.parseFromSlice(Value, alloc, body, .{}) catch return false;
-    defer p.deinit();
-    if (p.value != .object) return false;
-    if (webSearchOnly(p.value.object)) return true;
-    const v = p.value.object.get("zinc_tools") orelse return false;
-    return v == .bool and v.bool;
+    // an arena: classify parses leaky; alloc is the request arena and dies with it
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    return turn_mode.classify(arena.allocator(), req).tools != .none;
+}
+
+/// This API request's opt-in (above), for chatTurn's gating.
+pub fn optIn(alloc: std.mem.Allocator, req: []const u8) turn_mode.ApiTools {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    return turn_mode.classify(arena.allocator(), req).tools;
 }
 
 /// A server-tool entry: OpenAI's {"type":"web_search"} / "web_search_preview", Anthropic's
@@ -64,13 +71,19 @@ fn isWebSearchEntry(t: Value) bool {
     return ty == .string and std.mem.startsWith(u8, ty.string, "web_search");
 }
 
-/// The request opts in to web search only (a server-tool entry, no "zinc_tools": true).
+/// The body opts in to web search only (a server-tool entry, no "zinc_tools": true).
 fn webSearchOnly(root: std.json.ObjectMap) bool {
     if (root.get("zinc_tools")) |v| if (v == .bool and v.bool) return false;
     const list = root.get("tools") orelse return false;
     if (list != .array) return false;
     for (list.array.items) |t| if (isWebSearchEntry(t)) return true;
     return false;
+}
+
+/// withTools' opt-in from the body alone (zn's own tools / tests, no HTTP head).
+fn bodyOptIn(root: std.json.ObjectMap) turn_mode.ApiTools {
+    if (root.get("zinc_tools")) |v| if (v == .bool and v.bool) return .all;
+    return if (webSearchOnly(root)) .search_only else .none;
 }
 
 /// One turn with zn's tools: pasted URLs and attachments into the last user message, the
@@ -90,10 +103,16 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps };
     var list: []Value = undefined;
     if (req.api == .openai) {
-        try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
+        // harness only: an API turn renders exactly what the client sent (no prefetch)
+        if (req.mode == .harness) try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
         const sub = try a.create(tools.tool.Registry);
         sub.* = .{ .gpa = a };
-        list = try withTools(a, rt, &root, sub, req.guard);
+        const opt: turn_mode.ApiTools = if (req.mode == .harness) .all else blk: {
+            if (req.tools_opt != .none) break :blk req.tools_opt;
+            break :blk bodyOptIn(root);
+        };
+        const add_guard = req.guard and (req.mode == .harness or opt != .none);
+        list = try withToolsOpt(a, rt, &root, sub, add_guard, opt);
         env.reg = sub; // a client tool named like a built-in goes back to the client
     } else { // the app's server-tool entry is its consent: no approvals
         const p = try agent_api.prepare(a, req.api, rt, &root);
@@ -128,17 +147,22 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
 /// of the same name wins); a server-tool entry ({"type":"web_search"}) brings web_search and
 /// fetch_url only. Returns the merged list, also put in `root`; `added` gets the built-ins in it.
 fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap, added: ?*tools.tool.Registry, guard: bool) ![]Value {
-    if (guard) try tools.guard.inject(a, root);
+    return withToolsOpt(a, rt, root, added, guard, bodyOptIn(root.*));
+}
+
+fn withToolsOpt(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap, added: ?*tools.tool.Registry, guard: bool, opt: turn_mode.ApiTools) ![]Value {
+    const do_guard = guard and opt != .none;
+    if (do_guard) try tools.guard.inject(a, root);
     const web_only = webSearchOnly(root.*);
     var list: std.ArrayList(Value) = .empty;
     if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (!isWebSearchEntry(x)) try list.append(a, x);
-    for (try rt.reg.values(a), rt.reg.list.items) |b, t| {
+    if (opt != .none) for (try rt.reg.values(a), rt.reg.list.items) |b, t| {
         const name = t.name;
-        if (web_only and !std.mem.eql(u8, name, "web_search") and !std.mem.eql(u8, name, "fetch_url")) continue;
+        if (web_only and opt == .search_only and !std.mem.eql(u8, name, "web_search") and !std.mem.eql(u8, name, "fetch_url")) continue;
         if (hasTool(list.items, name)) continue;
         try list.append(a, b);
         if (added) |r| try r.add(t);
-    }
+    };
     try root.put(a, "tools", .{ .array = std.json.Array.fromOwnedSlice(a, list.items) });
     return list.items;
 }
@@ -150,7 +174,7 @@ pub fn toolBody(a: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8) 
     const v = try std.json.parseFromSliceLeaky(Value, a, body, .{});
     if (v != .object) return error.InvalidRequest;
     var root = v.object;
-    _ = try withTools(a, rt, &root, null, false);
+    _ = try withToolsOpt(a, rt, &root, null, false, .all);
     return std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 }
 
@@ -284,7 +308,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     const zinc_events = parsed.value == .object and if (parsed.value.object.get("zinc_tools")) |z| z == .bool and z.bool else false;
     var out: Out = .{ .zinc_events = zinc_events, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
     // headers go out with the first event: a request refused before that gets its 4xx
-    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
+    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = optIn(alloc, req) }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
     defer o.deinit();
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
 }

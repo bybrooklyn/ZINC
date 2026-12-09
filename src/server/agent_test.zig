@@ -36,7 +36,7 @@ pub const body = "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\"
 fn turn(cfg: http.ServerConfig, tok: anytype) !void {
     var log: Log = .{};
     defer log.log.deinit(testing.allocator);
-    var o = try agent.chatTurn(testing.allocator, cfg, .{ .body = body, .conversation = "t-1" }, log.sink());
+    var o = try agent.chatTurn(testing.allocator, cfg, .{ .body = body, .conversation = "t-1", .mode = .harness }, log.sink());
     defer o.deinit();
     try testing.expect(o.gens.len >= 2);
     try testing.expectEqualStrings("read_file", o.steps[0].name);
@@ -94,7 +94,7 @@ const Gate = struct {
 fn turnInto(cfg: http.ServerConfig, b: []const u8, out: *?tools.loop.Outcome, err: *?anyerror) void {
     var log: Log = .{};
     defer log.log.deinit(testing.allocator);
-    out.* = agent.chatTurn(testing.allocator, cfg, .{ .body = b, .conversation = "t-2" }, log.sink()) catch |e| {
+    out.* = agent.chatTurn(testing.allocator, cfg, .{ .body = b, .conversation = "t-2", .mode = .harness }, log.sink()) catch |e| {
         err.* = e;
         return;
     };

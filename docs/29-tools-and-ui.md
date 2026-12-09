@@ -313,9 +313,27 @@ file attachment in the UI, so it is documents-first too.
   VRAM, CPU, RAM, OS; read once at serve start).
 - `prompt.enabled: false`: no prompt and no runtime block; the tools' rules still go with tools
   on (the injection guardrail), and the instructions.
-- /v1 clients get none of it unless `prompt.api`: then the stable text (without the tools'
-  rules: agent.zig adds the guard when zn's tools run) and a runtime block dated by day go
-  before the client's own messages, its system messages included.
+- /v1 clients get none of it (the split below): `prompt.api` no longer reaches /v1.
+
+## Harness vs API turns (src/server/turn_mode.zig)
+One decision (`turn_mode.classify` on the raw request): `/zinc/conversations*` is a harness
+turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Features gate on it:
+
+| Feature | API turn (no opt-in) | API turn (opted in) | Harness turn |
+|---|---|---|---|
+| Zinc system prompt + runtime block | never | never | always (settings) |
+| Built-in tools (web, fetch, run_code, files, MCP) | never | opt-in only (below) | settings `tools.enabled` |
+| Tools guard system message | never | with the built-ins | inside the system prompt |
+| Pasted-URL prefetch | never | never | yes |
+| Read-ahead drafts, auto compaction | never | never | yes (compaction only when built) |
+| Thinking budget | client's, else Zinc Auto | same | settings `thinking` |
+| Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
+
+Opting in to Zinc's tools, per request (any /v1 format): `"zinc_tools": true` in the body or
+`X-Zinc-Tools: true` (all built-ins); or a standard server-tool entry — `web_search` /
+`web_fetch` (Anthropic `web_search_YYYYMMDD`, Responses `web_search`) for search+fetch only,
+bound by that entry's `max_uses`/domains. `zn chat` (remote) and the web UI are harness clients;
+nothing in settings turns these features on for an API client.
 - Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
   when it has nothing else to run, the tokens every new chat starts with (the template's first
   turn with the tool schemas, then the stable turn) and keeps the state as the shared prefix

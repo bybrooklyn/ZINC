@@ -9,16 +9,19 @@ const tools = @import("../tools/tools.zig");
 const srv_tools = @import("srv_tools.zig");
 const srv_anthropic = @import("srv_anthropic.zig");
 const srv_responses = @import("srv_responses.zig");
+const turn_mode = @import("turn_mode.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const Value = std.json.Value;
 const Obj = std.json.ObjectMap;
 
-/// Whether this request has a server-tool entry zn answers (serve has tools).
+/// Whether this request runs zn's tools: a server-tool entry zn answers, or an
+/// explicit opt-in (turn_mode: "zinc_tools": true / X-Zinc-Tools) for all built-ins.
 pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, api: chat.Api) bool {
     if (cfg.tools == null or api == .openai) return false;
-    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
+    if (turn_mode.classify(arena.allocator(), req).tools == .all) return true;
+    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else return false;
     const v = std.json.parseFromSliceLeaky(Value, arena.allocator(), body, .{}) catch return false;
     if (v != .object) return false;
     const opt = srv_tools.parse(arena.allocator(), api, v.object) catch return true; // its 400
@@ -35,6 +38,10 @@ pub fn prepare(a: std.mem.Allocator, api: chat.Api, rt: *const tools.Runtime, ro
     if (opt.refused) return error.UnsupportedServerTool;
     const reg = try a.create(tools.tool.Registry);
     reg.* = try srv_tools.registry(a, &rt.reg, opt);
+    // "zinc_tools": true: every built-in beside the client's tools (entries still bound)
+    if (root.get("zinc_tools")) |z| if (z == .bool and z.bool) for (rt.reg.list.items) |t| {
+        if (reg.find(t.name) == null) try reg.add(t);
+    };
     try guard(a, api, root);
     var kept: std.ArrayList(Value) = .empty;
     if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (srv_tools.kindOf(api, x) == null) try kept.append(a, x);

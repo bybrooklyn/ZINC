@@ -73,7 +73,7 @@ pub const Remote = struct {
         // max_tokens counts the thinking too: the answer's budget plus the thinking's
         const last = convo.last();
         const think = think_level.budget(convo.think, if (last) |m| m.content else "") orelse 0;
-        try w.print("{{\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.answer() + think });
+        try w.print("{{\"stream\":true,\"zinc_tools\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.answer() + think });
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
         try w.writeAll(std.mem.trimStart(u8, c[1..], " \n"));
         return out.toOwnedSlice();

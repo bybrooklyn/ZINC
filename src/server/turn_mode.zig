@@ -1,0 +1,153 @@
+//! Harness turn or API turn (docs/29): the one place that decides. /v1/* is an API turn:
+//! render exactly what the client sent; Zinc's prompt, runtime block, built-in tools and
+//! prefetch reach it only on an explicit opt-in. /zinc/conversations* (web UI, zn chat via
+//! the conversations API) is a harness turn: everything Zinc adds is on.
+const std = @import("std");
+const chat = @import("../tok/chat.zig");
+const Value = std.json.Value;
+
+pub const Mode = enum { harness, api };
+
+/// An API turn's opt-in to Zinc's built-in tools.
+pub const ApiTools = enum { none, search_only, all };
+
+pub const Turn = struct {
+    mode: Mode = .api,
+    tools: ApiTools = .none,
+    api: ?chat.Api = null,
+};
+
+/// What a turn may add to the client's own messages (the split, as a table).
+pub const Features = struct {
+    zinc_prompt: bool,
+    runtime_block: bool,
+    builtin_tools: bool,
+    tool_guard: bool,
+    prefetch_urls: bool,
+    read_ahead_drafts: bool,
+    auto_compaction: bool,
+};
+
+pub fn features(t: Turn) Features {
+    return switch (t.mode) {
+        .harness => .{ .zinc_prompt = true, .runtime_block = true, .builtin_tools = true, .tool_guard = true, .prefetch_urls = true, .read_ahead_drafts = true, .auto_compaction = true },
+        .api => .{
+            .zinc_prompt = false,
+            .runtime_block = false,
+            .builtin_tools = t.tools != .none,
+            .tool_guard = t.tools != .none,
+            .prefetch_urls = false,
+            .read_ahead_drafts = false,
+            .auto_compaction = false,
+        },
+    };
+}
+
+fn route(req: []const u8) struct { method: []const u8, path: []const u8 } {
+    const line = std.mem.sliceTo(req, '\r');
+    var it = std.mem.splitScalar(u8, line, ' ');
+    const method = it.next() orelse "";
+    const target = std.mem.sliceTo(it.next() orelse "", '?');
+    return .{ .method = method, .path = target };
+}
+
+/// The request line and opt-in of a raw HTTP request (body and headers included).
+pub fn classify(a: std.mem.Allocator, req: []const u8) Turn {
+    const r = route(req);
+    if (std.mem.startsWith(u8, r.path, "/zinc/conversations")) return .{ .mode = .harness };
+    const api: ?chat.Api = blk: {
+        if (!std.mem.eql(u8, r.method, "POST")) break :blk null;
+        if (std.mem.eql(u8, r.path, "/v1/chat/completions")) break :blk .openai;
+        if (std.mem.eql(u8, r.path, "/v1/messages")) break :blk .anthropic;
+        if (std.mem.eql(u8, r.path, "/v1/responses")) break :blk .responses;
+        break :blk null;
+    };
+    if (api == null) return .{};
+    return .{ .mode = .api, .tools = apiTools(a, req), .api = api };
+}
+
+/// Body JSON, or null (bad/absent). Parsed in `a` (an arena at the call sites).
+pub fn bodyJson(a: std.mem.Allocator, req: []const u8) ?Value {
+    const off = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return null;
+    const v = std.json.parseFromSliceLeaky(Value, a, req[off + 4 ..], .{}) catch return null;
+    return if (v == .object) v else null;
+}
+
+/// `"zinc_tools": true` in the body, or an `X-Zinc-Tools: true` header: all built-ins.
+pub fn wantsAll(a: std.mem.Allocator, req: []const u8) bool {
+    if (headerOptIn(req)) return true;
+    const root = bodyJson(a, req) orelse return false;
+    const v = root.object.get("zinc_tools") orelse return false;
+    return v == .bool and v.bool;
+}
+
+fn headerOptIn(req: []const u8) bool {
+    const head = std.mem.sliceTo(req, '\r');
+    var it = std.mem.splitSequence(u8, req[0 .. std.mem.indexOf(u8, req, "\r\n\r\n") orelse head.len], "\r\n");
+    _ = it.next();
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "x-zinc-tools")) continue;
+        const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        return std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1");
+    }
+    return false;
+}
+
+/// A standard server-tool entry (web search/fetch) in `tools`: search and fetch only.
+/// A client function tool of the same name is not an entry.
+fn hasServerEntry(root: Value) bool {
+    const list = root.object.get("tools") orelse return false;
+    if (list != .array) return false;
+    for (list.array.items) |t| {
+        if (t != .object) continue;
+        const ty = t.object.get("type") orelse continue;
+        if (ty != .string) continue;
+        if (std.mem.startsWith(u8, ty.string, "web_search") or std.mem.startsWith(u8, ty.string, "web_fetch")) return true;
+    }
+    return false;
+}
+
+pub fn apiTools(a: std.mem.Allocator, req: []const u8) ApiTools {
+    if (wantsAll(a, req)) return .all;
+    const root = bodyJson(a, req) orelse return .none;
+    return if (hasServerEntry(root)) .search_only else .none;
+}
+
+test "classify: conversations are harness, /v1 is API, opt-in is explicit only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = struct { req: []const u8, mode: Mode, tools: ApiTools };
+    const cases = [_]T{
+        .{ .req = "POST /zinc/conversations/x/messages HTTP/1.1\r\n\r\n{}", .mode = .harness, .tools = .none },
+        .{ .req = "POST /zinc/conversations/x/draft HTTP/1.1\r\n\r\n{}", .mode = .harness, .tools = .none },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"messages\":[]}", .mode = .api, .tools = .none },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"zinc_tools\":true,\"messages\":[]}", .mode = .api, .tools = .all },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"zinc_tools\":false,\"messages\":[]}", .mode = .api, .tools = .none },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Tools: true\r\n\r\n{\"messages\":[]}", .mode = .api, .tools = .all },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nx-zinc-tools: 1\r\n\r\n{}", .mode = .api, .tools = .all },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Tools: false\r\n\r\n{}", .mode = .api, .tools = .none },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_search\"}]}", .mode = .api, .tools = .search_only },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"web_search\"}}]}", .mode = .api, .tools = .none },
+        .{ .req = "POST /v1/messages?beta=true HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}", .mode = .api, .tools = .search_only },
+        .{ .req = "POST /v1/messages HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_fetch_20260318\",\"name\":\"web_fetch\"}]}", .mode = .api, .tools = .search_only },
+        .{ .req = "POST /v1/messages HTTP/1.1\r\n\r\n{\"system\":\"mine\",\"messages\":[]}", .mode = .api, .tools = .none },
+        .{ .req = "POST /v1/responses HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_search\"}]}", .mode = .api, .tools = .search_only },
+        .{ .req = "POST /v1/responses HTTP/1.1\r\n\r\n{\"zinc_tools\":true,\"input\":\"hi\"}", .mode = .api, .tools = .all },
+        .{ .req = "GET /v1/models HTTP/1.1\r\n\r\n", .mode = .api, .tools = .none },
+    };
+    for (cases) |c| {
+        const t = classify(a, c.req);
+        try std.testing.expectEqual(c.mode, t.mode);
+        try std.testing.expectEqual(c.tools, t.tools);
+    }
+    // a plain API turn adds nothing; an opt-in adds only the tools (and their guard);
+    // a harness turn gets everything
+    const plain = features(.{ .mode = .api });
+    try std.testing.expectEqual(Features{ .zinc_prompt = false, .runtime_block = false, .builtin_tools = false, .tool_guard = false, .prefetch_urls = false, .read_ahead_drafts = false, .auto_compaction = false }, plain);
+    const opt = features(.{ .mode = .api, .tools = .all });
+    try std.testing.expect(opt.builtin_tools and opt.tool_guard and !opt.zinc_prompt and !opt.runtime_block and !opt.prefetch_urls);
+    const har = features(.{ .mode = .harness });
+    try std.testing.expect(har.zinc_prompt and har.runtime_block and har.builtin_tools and har.prefetch_urls and har.read_ahead_drafts and har.auto_compaction);
+}
