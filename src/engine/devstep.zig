@@ -236,7 +236,10 @@ pub const Dev = struct {
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = std.c.getenv("ZINC_NO_FUSE") != null;
-        gpu.spec.model = @import("descr.zig").match(c); // its shape-specialized kernels
+        // its shape-specialized kernels; a second device step on this GPU (the MTP head: one
+        // layer, no descriptor's pattern) keeps the main model's, or its rounds and steps
+        // would fall back to the generic matvecs
+        if (@import("descr.zig").match(c)) |dm| gpu.spec.model = dm;
         if (!@import("builtin").is_test) std.debug.print("kernels: {s}\n", .{if (gpu.spec.model) |m| m.name else "generic"});
         if (std.c.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
         if (std.c.getenv("ZINC_XROUTE")) |v| {
