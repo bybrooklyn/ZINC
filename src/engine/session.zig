@@ -1574,7 +1574,7 @@ test "MTP over a draft vocabulary without the likely tokens: greedy output uncha
     try testing.expectEqualSlices(u32, expected, got);
     try testing.expectEqual(@as(u64, 0), s.spec_stats.accepted);
     try testing.expect(s.spec_depth.p[0] < 0.1);
-    // after the first ones, rounds draft only as Depth's probes (1 in 8)
+    // after the first ones, rounds draft only as Depth's probes (1 in 4 to 64)
     try testing.expect(s.spec_stats.drafted < 40);
 }
 

@@ -354,7 +354,7 @@ pub const Mtp = struct {
         const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         // the depth adapts (spec.Depth) up to --spec N, else 4 (ZINC_SPEC_FIXED=1: N, else 2)
         const adapt = engine.spec.adaptDefault();
-        const prior = if (std.c.getenv("ZINC_SPEC_PRIOR")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        const prior = engine.spec.priorDefault();
         return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else if (adapt) 4 else 2, .min_accept = min, .adapt = adapt, .prior = if (prior) &engine.spec.mtp_prior else null };
     }
 
