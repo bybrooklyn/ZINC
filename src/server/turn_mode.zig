@@ -95,16 +95,18 @@ fn headerOptIn(req: []const u8) bool {
 }
 
 /// A standard server-tool entry (web search/fetch) in `tools`: search and fetch only.
-/// A client function tool of the same name is not an entry.
+/// A client function tool of the same name is not an entry. The one predicate for this
+/// (turn_mode classification and agent.zig's tool merge both use it).
+pub fn isServerToolEntry(t: Value) bool {
+    if (t != .object) return false;
+    const ty = t.object.get("type") orelse return false;
+    return ty == .string and (std.mem.startsWith(u8, ty.string, "web_search") or std.mem.startsWith(u8, ty.string, "web_fetch"));
+}
+
 fn hasServerEntry(root: Value) bool {
     const list = root.object.get("tools") orelse return false;
     if (list != .array) return false;
-    for (list.array.items) |t| {
-        if (t != .object) continue;
-        const ty = t.object.get("type") orelse continue;
-        if (ty != .string) continue;
-        if (std.mem.startsWith(u8, ty.string, "web_search") or std.mem.startsWith(u8, ty.string, "web_fetch")) return true;
-    }
+    for (list.array.items) |t| if (isServerToolEntry(t)) return true;
     return false;
 }
 
@@ -128,7 +130,8 @@ test "classify: conversations are harness, /v1 is API, opt-in is explicit only" 
         .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Tools: true\r\n\r\n{\"messages\":[]}", .mode = .api, .tools = .all },
         .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nx-zinc-tools: 1\r\n\r\n{}", .mode = .api, .tools = .all },
         .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Tools: false\r\n\r\n{}", .mode = .api, .tools = .none },
-        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_search\"}]}", .mode = .api, .tools = .search_only },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_fetch\"}]}", .mode = .api, .tools = .search_only },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_search_preview\"}]}", .mode = .api, .tools = .search_only },
         .{ .req = "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"web_search\"}}]}", .mode = .api, .tools = .none },
         .{ .req = "POST /v1/messages?beta=true HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}", .mode = .api, .tools = .search_only },
         .{ .req = "POST /v1/messages HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_fetch_20260318\",\"name\":\"web_fetch\"}]}", .mode = .api, .tools = .search_only },

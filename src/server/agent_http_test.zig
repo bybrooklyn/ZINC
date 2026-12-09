@@ -113,6 +113,17 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     defer alloc.free(refused);
     try testing.expect(std.mem.indexOf(u8, refused, "\"summary\":\"Needs approval") != null);
     try testing.expect(std.mem.indexOf(u8, refused, "\"tool_calls\"") == null);
+    // header-only opt-in in manual streamed mode (issue 3): zinc events and
+    // tool_approval ride the X-Zinc-Tools opt-in, so the approver can answer.
+    const head_body = "{\"stream\":true," ++ agent_test.body[1..];
+    const req_head = try request(alloc, "/v1/chat/completions", "X-Zinc-Tools: true\r\n", head_body);
+    defer alloc.free(req_head);
+    var ap2: Approver = .{ .cfg = cfg };
+    const sse_head = try exchange(cfg, req_head, &ap2, Approver.f);
+    defer alloc.free(sse_head);
+    try testing.expect(std.mem.indexOf(u8, sse_head, "event: zinc\ndata:") != null);
+    try testing.expect(ap2.approved >= 1 and !ap2.refused);
+    try testing.expect(std.mem.indexOf(u8, sse_head, "\"type\":\"tool_end\",\"id\":\"t") != null);
     tools.settings.source = tools.settings.defaults;
 
     // not streamed: one JSON reply with the steps; "zinc_tools": false turns them off

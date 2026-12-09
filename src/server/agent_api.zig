@@ -14,8 +14,10 @@ const chat_resp = @import("../tok/chat_resp.zig");
 const Value = std.json.Value;
 const Obj = std.json.ObjectMap;
 
-/// Whether this request runs zn's tools: a server-tool entry zn answers, or an
-/// explicit opt-in (turn_mode: "zinc_tools": true / X-Zinc-Tools) for all built-ins.
+/// Whether this request runs zn's tools: a server-tool entry zn answers. An all-built-ins
+/// zinc_tools opt-in is refused here (prepare/serve: no result shape for non-free tools
+/// on these APIs, and it must not bypass the owner's approval mode) — `wants` must still
+/// route it so serve can answer 400 instead of silently rendering it plain.
 pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, api: chat.Api) bool {
     if (cfg.tools == null or api == .openai) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -31,17 +33,17 @@ pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
 pub const Prepared = struct { reg: *const tools.tool.Registry, list: []Value };
 
 /// The guard, the request's tools without the server-tool entries, and the opted-in
-/// built-ins in the API's shape; `list` is what the grammar and the loop see.
-pub fn prepare(a: std.mem.Allocator, api: chat.Api, rt: *const tools.Runtime, root: *Obj) !Prepared {
-    const opt = try a.create(srv_tools.Opt);
-    opt.* = try srv_tools.parse(a, api, root.*);
-    if (opt.refused) return error.UnsupportedServerTool;
+/// built-ins in the API's shape; `list` is what the grammar and the loop see. `opt` is the
+/// turn's opt-in from the whole request (body + X-Zinc-Tools header); .all is refused:
+/// srv_*.result shapes only web search/fetch results, and non-free built-ins must not
+/// bypass settings mode (chatTurn keeps it) — /v1/chat/completions runs them instead.
+pub fn prepare(a: std.mem.Allocator, api: chat.Api, rt: *const tools.Runtime, root: *Obj, opt: turn_mode.ApiTools) !Prepared {
+    if (opt == .all) return error.ZincToolsUnsupportedHere;
+    const opt_sr = try a.create(srv_tools.Opt);
+    opt_sr.* = try srv_tools.parse(a, api, root.*);
+    if (opt_sr.refused) return error.UnsupportedServerTool;
     const reg = try a.create(tools.tool.Registry);
-    reg.* = try srv_tools.registry(a, &rt.reg, opt);
-    // "zinc_tools": true: every built-in beside the client's tools (entries still bound)
-    if (root.get("zinc_tools")) |z| if (z == .bool and z.bool) for (rt.reg.list.items) |t| {
-        if (reg.find(t.name) == null) try reg.add(t);
-    };
+    reg.* = try srv_tools.registry(a, &rt.reg, opt_sr);
     try guard(a, api, root);
     var kept: std.ArrayList(Value) = .empty;
     if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (srv_tools.kindOf(api, x) == null) try kept.append(a, x);
@@ -74,7 +76,9 @@ fn guard(a: std.mem.Allocator, api: chat.Api, root: *Obj) !void {
 pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, api: chat.Api) void {
     const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const stream = http.wantsStream(alloc, req);
-    const r: agent.Request = .{ .body = body, .fd = fd, .api = api };
+    const opt = agent.optIn(alloc, req);
+    if (opt == .all) return http.reportChatFailure(fd, api, error.ZincToolsUnsupportedHere, false);
+    const r: agent.Request = .{ .body = body, .fd = fd, .api = api, .tools_opt = opt };
     if (api == .anthropic) {
         var out = srv_anthropic.Out.init(alloc, fd, stream);
         defer out.deinit();

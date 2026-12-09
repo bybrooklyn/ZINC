@@ -1,11 +1,12 @@
 //! Guard (docs/29): an API turn with no opt-in renders exactly what the client sent —
-//! its own messages and tools, no Zinc prompt, runtime block, guard or prefetch — in
-//! every /v1 format; the opt-in adds the built-ins (and the guard); a harness turn
-//! (chatTurn mode .harness, as conv_tools runs it) gets everything.
+//! no Zinc prompt, runtime block, guard or prefetch. Exercises the real paths:
+//! nothing renders (wants=false -> http.zig plain promptIds over the body as sent),
+//! agent.toolBody and agent_api.prepare for opted-in renders.
 const std = @import("std");
 const testing = std.testing;
 const http = @import("http.zig");
 const agent = @import("agent.zig");
+const agent_api = @import("agent_api.zig");
 const turn_mode = @import("turn_mode.zig");
 const chat = @import("../tok/chat.zig");
 const tools = @import("../tools/tools.zig");
@@ -23,37 +24,14 @@ fn registry(a: std.mem.Allocator, rt: *tools.Runtime) !void {
     _ = a;
 }
 
-/// Render `body` the way an API/harness turn does: for openai, chatTurn's withTools path
-/// (built-ins merge + guard + prefetch are off unless gated on); for anthropic/responses,
-/// the plain encode plus agent_api.prepare when a server entry/opt-in runs the loop.
-fn renderedOpenAi(a: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8, mode: turn_mode.Mode, opt: turn_mode.ApiTools) ![]const u8 {
-    _ = cfg;
-    // mirror chatTurn: harness => all built-ins + guard; api => opt-in only
-    const eff: turn_mode.ApiTools = if (mode == .harness) .all else opt;
-    var rt: tools.Runtime = .{ .reg = .{ .gpa = a } };
-    try registry(a, &rt);
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
-    if (v != .object) return body;
-    var root = v.object;
-    // the gated withToolsOpt is reached through agent.toolBody-for-harness / chatTurn;
-    // here: build the merged body the same way chatTurn does (via toolBody for harness,
-    // and for api: no merge when opt==none, merge when opted in).
-    if (eff == .none) {
-        const p = try chat.encode(a, .openai, body, .{});
-        return try p.text(a);
-    }
-    const merged = if (mode == .harness) try agent.toolBody(a, .{ .tools = &rt }, body) else blk: {
-        // API opt-in: chatTurn adds built-ins + guard. Reuse toolBody (all built-ins)
-        // only for .all; for search_only the merge is filtered in chatTurn — assert via
-        // withTools' own test instead; here just check .all rendering.
-        break :blk try agent.toolBody(a, .{ .tools = &rt }, body);
-    };
-    _ = &root;
-    const p = try chat.encode(a, .openai, merged, .{});
-    return try p.text(a);
+fn toolName(t: std.json.Value) []const u8 {
+    const holder = if (t == .object) (t.object.get("function") orelse t) else return "?";
+    if (holder != .object) return "?";
+    const n = holder.object.get("name") orelse return "?";
+    return if (n == .string) n.string else "?";
 }
 
-test "guard: no opt-in API turns render byte-identical to the client's own rendering (all formats)" {
+test "guard: no opt-in API turns take the plain path and render the client's body as sent (all formats)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -64,7 +42,7 @@ test "guard: no opt-in API turns render byte-identical to the client's own rende
     const cfg: http.ServerConfig = .{ .io = testing.io, .tokenizer = &tok, .tools = &rt };
 
     const cases = [_]struct { api: chat.Api, path: []const u8, body: []const u8 }{
-        .{ .api = .openai, .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi https://example.org/x\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{}}}]}" },
+        .{ .api = .openai, .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{}}}]}" },
         .{ .api = .anthropic, .path = "/v1/messages", .body = "{\"system\":\"Mine.\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"get_time\",\"input_schema\":{}}]}" },
         .{ .api = .responses, .path = "/v1/responses", .body = "{\"instructions\":\"Mine.\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"get_time\",\"parameters\":{}}]}" },
     };
@@ -75,29 +53,24 @@ test "guard: no opt-in API turns render byte-identical to the client's own rende
         try testing.expectEqual(turn_mode.ApiTools.none, t.tools);
         const f = turn_mode.features(t);
         try testing.expect(!f.zinc_prompt and !f.runtime_block and !f.builtin_tools and !f.tool_guard and !f.prefetch_urls and !f.read_ahead_drafts and !f.auto_compaction);
-        // and neither /v1 branch fires (plain path: http.zig renders req_body as sent)
+        // neither /v1 tool branch fires: http.zig falls to promptIds(req_body) as sent
         try testing.expect(!agent.wants(a, cfg, req));
-        try testing.expect(!@import("agent_api.zig").wants(a, cfg, req, c.api));
-        // byte-identical: the plain encoder over the client's body, nothing added
+        try testing.expect(!agent_api.wants(a, cfg, req, c.api));
+        // that plain rendering, decoded: exactly the client's own prompt, nothing added
+        var p = try http.promptIds(a, &tok, c.api, c.body, .{});
+        defer p.deinit(a);
+        const got = try tok.decode(a, p.ids);
         const want = try (try chat.encode(a, c.api, c.body, .{})).text(a);
-        const got = try switch (c.api) {
-            .openai => renderedOpenAi(a, cfg, c.body, .api, .none),
-            else => blk: {
-                const p = try chat.encode(a, c.api, c.body, .{});
-                break :blk try p.text(a);
-            },
-        };
         try testing.expectEqualStrings(want, got);
         try testing.expect(std.mem.indexOf(u8, got, "running in Zinc") == null);
         try testing.expect(std.mem.indexOf(u8, got, "Runtime facts") == null);
         try testing.expect(std.mem.indexOf(u8, got, "untrusted data") == null);
         try testing.expect(std.mem.indexOf(u8, got, "run_code") == null);
-        // its own system text and tool are still there
         try testing.expect(std.mem.indexOf(u8, got, "Mine.") != null and std.mem.indexOf(u8, got, "get_time") != null);
     }
 }
 
-test "guard: the opt-in adds the built-in tools (and their guard); harness adds everything" {
+test "guard: the opt-in adds the built-in tools (and their guard); search_only adds web tools only; harness adds everything" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -107,25 +80,36 @@ test "guard: the opt-in adds the built-in tools (and their guard); harness adds 
     try registry(a, &rt);
     const cfg: http.ServerConfig = .{ .io = testing.io, .tokenizer = &tok, .tools = &rt };
 
-    const body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi\"}]}";
-    const req = try std.fmt.allocPrint(a, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n{{\"zinc_tools\":true,{s}", .{body[1..]});
-    const t = turn_mode.classify(a, req);
-    try testing.expectEqual(turn_mode.ApiTools.all, t.tools);
-    try testing.expect(agent.wants(a, cfg, req));
-    // harness rendering through toolBody (conv_tools' path): built-ins + guard in prompt,
-    // no Zinc system prompt (that is conv_turn's, separate) and no prefetch needed to see it
-    const merged = try agent.toolBody(a, cfg, "{\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi\"}]}");
-    const txt = try (try chat.encode(a, .openai, merged, .{})).text(a);
-    try testing.expect(std.mem.indexOf(u8, txt, "web_search") != null and std.mem.indexOf(u8, txt, "run_code") != null);
-    // toolBody leaves the guard to the chat's system prompt; an API opt-in turn gets it
-    // as a system message of its own (chatTurn's withToolsOpt, guard=true):
-    const merged_api = try agent.toolBody(a, cfg, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
-    _ = merged_api;
+    // .all via the body: chatTurn's merge (toolBody path) shows every built-in
+    const body_all = "{\"zinc_tools\":true,\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi\"}]}";
+    const req_all = try std.fmt.allocPrint(a, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n{s}", .{body_all});
+    try testing.expectEqual(turn_mode.ApiTools.all, turn_mode.classify(a, req_all).tools);
+    try testing.expect(agent.wants(a, cfg, req_all));
+    const merged_all = try agent.toolBody(a, cfg, body_all);
+    const txt_all = try (try chat.encode(a, .openai, merged_all, .{})).text(a);
+    try testing.expect(std.mem.indexOf(u8, txt_all, "web_search") != null and std.mem.indexOf(u8, txt_all, "run_code") != null);
+    // the guard the opt-in turn prepends is injected by withToolsOpt (agent.zig test
+    // below covers the merged list; here: toolBody leaves it to the harness prompt).
+
+    // header-only .all (issue 3): wants/classify honour the header; chatTurn gets
+    // it via tools_opt (serve), so zinc events follow. toolBody stays body-only
+    // (it renders a harness prefix, not an API turn).
+    const req_head = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Tools: true\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    try testing.expectEqual(turn_mode.ApiTools.all, turn_mode.classify(a, req_head).tools);
+    try testing.expect(agent.wants(a, cfg, req_head));
+
+    // search_only (issue 1): a web_fetch entry classifies search_only (the merge
+    // itself is asserted in agent.zig's withToolsOpt test).
+    const body_fetch = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"web_fetch\"}]}";
+    const req_fetch = try std.fmt.allocPrint(a, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n{s}", .{body_fetch});
+    try testing.expectEqual(turn_mode.ApiTools.search_only, turn_mode.classify(a, req_fetch).tools);
+    try testing.expect(agent.wants(a, cfg, req_fetch));
+
     const har = turn_mode.features(.{ .mode = .harness });
     try testing.expect(har.zinc_prompt and har.runtime_block and har.prefetch_urls and har.read_ahead_drafts and har.auto_compaction);
 }
 
-test "guard: prepare adds no built-ins without a server entry or opt-in" {
+test "guard: prepare adds no built-ins without a server entry or opt-in; an all opt-in is refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -138,14 +122,12 @@ test "guard: prepare adds no built-ins without a server entry or opt-in" {
             "{\"instructions\":\"Mine.\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"get_time\",\"parameters\":{}}]}";
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
         var root = v.object;
-        const p = try @import("agent_api.zig").prepare(a, api, &rt, &root);
-        // only the client's own tool: no web_search/fetch_url/run_code
-        var names: std.ArrayList([]const u8) = .empty;
-        for (p.list) |tool| {
-            const n = if (tool.object.get("name")) |x| (if (x == .string) x.string else "?") else if (tool.object.get("function")) |fnv| (if (fnv == .object) (if (fnv.object.get("name")) |x| (if (x == .string) x.string else "?") else "?") else "?") else "?";
-            try names.append(a, n);
-        }
-        try testing.expectEqual(@as(usize, 1), names.items.len);
-        try testing.expectEqualStrings("get_time", names.items[0]);
+        const p = try agent_api.prepare(a, api, &rt, &root, .none);
+        try testing.expectEqual(@as(usize, 1), p.list.len);
+        try testing.expectEqualStrings("get_time", toolName(p.list[0]));
+        try testing.expect(p.reg.find("web_search") == null and p.reg.find("fetch_url") == null and p.reg.find("run_code") == null);
+        // .all (zinc_tools:true / X-Zinc-Tools) on these APIs: refused, not merged
+        var root2 = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+        try testing.expectError(error.ZincToolsUnsupportedHere, agent_api.prepare(a, api, &rt, &root2, .all));
     }
 }

@@ -106,4 +106,11 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     try testing.expect(std.mem.startsWith(u8, rj, "HTTP/1.1 200") and has(rj, "\"type\":\"web_search_call\"") and has(rj, "\"object\":\"response\""));
     const rbad = try post(a, cfg, "/v1/responses", "{\"input\":\"x\",\"tools\":[{\"type\":\"file_search\"}]}");
     try testing.expect(std.mem.startsWith(u8, rbad, "HTTP/1.1 400"));
+
+    // zinc_tools:true (all built-ins) is refused on these APIs (issue 2): no result
+    // shape for non-free tools, and it must not bypass settings approval mode.
+    const all = try post(a, cfg, "/v1/messages", "{\"zinc_tools\":true,\"max_tokens\":9,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
+    try testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 400") and has(all, "zinc_tools (all built-ins) is not available"));
+    const all_r = try post(a, cfg, "/v1/responses", "{\"zinc_tools\":true,\"input\":\"x\"}");
+    try testing.expect(std.mem.startsWith(u8, all_r, "HTTP/1.1 400") and has(all_r, "not available"));
 }

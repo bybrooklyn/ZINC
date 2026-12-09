@@ -63,12 +63,9 @@ pub fn optIn(alloc: std.mem.Allocator, req: []const u8) turn_mode.ApiTools {
     return turn_mode.classify(arena.allocator(), req).tools;
 }
 
-/// A server-tool entry: OpenAI's {"type":"web_search"} / "web_search_preview", Anthropic's
-/// {"type":"web_search_YYYYMMDD"}.
-fn isWebSearchEntry(t: Value) bool {
-    if (t != .object) return false;
-    const ty = t.object.get("type") orelse return false;
-    return ty == .string and std.mem.startsWith(u8, ty.string, "web_search");
+/// Built-ins a `search_only` opt-in may add: web search and fetch only.
+fn webOnlyTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "fetch_url");
 }
 
 /// The body opts in to web search only (a server-tool entry, no "zinc_tools": true).
@@ -76,7 +73,7 @@ fn webSearchOnly(root: std.json.ObjectMap) bool {
     if (root.get("zinc_tools")) |v| if (v == .bool and v.bool) return false;
     const list = root.get("tools") orelse return false;
     if (list != .array) return false;
-    for (list.array.items) |t| if (isWebSearchEntry(t)) return true;
+    for (list.array.items) |t| if (turn_mode.isServerToolEntry(t)) return true;
     return false;
 }
 
@@ -114,10 +111,10 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
         const add_guard = req.guard and (req.mode == .harness or opt != .none);
         list = try withToolsOpt(a, rt, &root, sub, add_guard, opt);
         env.reg = sub; // a client tool named like a built-in goes back to the client
-    } else { // the app's server-tool entry is its consent: no approvals
-        const p = try agent_api.prepare(a, req.api, rt, &root);
+    } else { // the entry binds only the free web tools (prepare refuses .all): consent
+        // rides the entry and free tools skip approval anyway; settings mode stays.
+        const p = try agent_api.prepare(a, req.api, rt, &root, if (req.tools_opt != .none) req.tools_opt else bodyOptIn(root));
         env.reg = p.reg;
-        env.mode = .auto;
         list = p.list;
     }
     const merged: Value = .{ .array = std.json.Array.fromOwnedSlice(a, list) };
@@ -153,12 +150,11 @@ fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.Obj
 fn withToolsOpt(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap, added: ?*tools.tool.Registry, guard: bool, opt: turn_mode.ApiTools) ![]Value {
     const do_guard = guard and opt != .none;
     if (do_guard) try tools.guard.inject(a, root);
-    const web_only = webSearchOnly(root.*);
     var list: std.ArrayList(Value) = .empty;
-    if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (!isWebSearchEntry(x)) try list.append(a, x);
+    if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (!turn_mode.isServerToolEntry(x)) try list.append(a, x);
     if (opt != .none) for (try rt.reg.values(a), rt.reg.list.items) |b, t| {
         const name = t.name;
-        if (web_only and opt == .search_only and !std.mem.eql(u8, name, "web_search") and !std.mem.eql(u8, name, "fetch_url")) continue;
+        if (opt == .search_only and !webOnlyTool(name)) continue;
         if (hasTool(list.items, name)) continue;
         try list.append(a, b);
         if (added) |r| try r.add(t);
@@ -305,10 +301,13 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     };
     const gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
     http.startChunks();
-    const zinc_events = parsed.value == .object and if (parsed.value.object.get("zinc_tools")) |z| z == .bool and z.bool else false;
-    var out: Out = .{ .zinc_events = zinc_events, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
+    // zinc events follow the opt-in (body or X-Zinc-Tools header alike, via `opt`): a
+    // streamed turn must show tool_approval events, else a manual-mode call can never
+    // be approved (Out.sink can_ask checks the same flag).
+    const opt = optIn(alloc, req);
+    var out: Out = .{ .zinc_events = opt == .all, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
     // headers go out with the first event: a request refused before that gets its 4xx
-    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = optIn(alloc, req) }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
+    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = opt }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
     defer o.deinit();
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
 }
@@ -376,7 +375,8 @@ const Out = struct {
     }
 
     fn sink(o: *Out) loop.Sink {
-        return .{ .ctx = o, .f = f, .tick = tick, .can_ask = o.stream };
+        // approval asks ride the zinc events: a streamed opt-in turn can ask.
+        return .{ .ctx = o, .f = f, .tick = tick, .can_ask = o.stream and o.zinc_events };
     }
 
     fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
@@ -396,7 +396,7 @@ const Out = struct {
                 try o.closeThink();
                 return o.text("content", s);
             },
-            // zinc's extension: only for a client that sent "zinc_tools": true
+            // zinc's extension: only for a client that opted in to every built-in
             .zinc => |z| if (o.zinc_events) try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}) else return,
             .step, .answer_now => return,
             .client_call => |c| {
@@ -501,4 +501,33 @@ test "a client tool named like a built-in is not run as the built-in" {
     _ = try withTools(a, &rt, &root, &sub, true);
     try std.testing.expect(sub.find("web_search") != null and sub.find("fetch_url") != null);
     try std.testing.expect(sub.find("run_code") == null and sub.find("read_file") == null);
+}
+
+test "search_only opt-in (web_fetch entry) adds web_search + fetch_url only; raw entry dropped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = struct {
+        fn call(_: *const tools.tool.Tool, _: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+            unreachable;
+        }
+    };
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = a } };
+    for ([_][]const u8{ "web_search", "fetch_url", "run_code", "read_file" }) |n| try rt.reg.add(.{ .name = n, .description = "", .schema = "{}", .call = T.call });
+    for ([_][]const u8{ "{\"type\":\"web_fetch\"}", "{\"type\":\"web_search\"}", "{\"type\":\"web_fetch_20260318\",\"name\":\"web_fetch\"}" }) |entry| {
+        const body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"tools\":[{s}]}}", .{entry});
+        var root = (try std.json.parseFromSliceLeaky(Value, a, body, .{})).object;
+        var sub: tools.tool.Registry = .{ .gpa = a };
+        const list = try withToolsOpt(a, &rt, &root, &sub, true, .search_only);
+        const ser = try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
+        try std.testing.expect(std.mem.indexOf(u8, ser, "\"web_fetch\":\"") == null and std.mem.indexOf(u8, ser, "\"type\":\"web_fetch\"") == null);
+        try std.testing.expect(sub.find("web_search") != null and sub.find("fetch_url") != null);
+        try std.testing.expect(sub.find("run_code") == null and sub.find("read_file") == null);
+        var seen_search = false;
+        for (list) |t| if (t == .object) if (t.object.get("function")) |f| if (f == .object) if (f.object.get("name")) |n| if (n == .string and std.mem.eql(u8, n.string, "web_search")) {
+            seen_search = true;
+        };
+        try std.testing.expect(seen_search);
+    }
+    // .all still adds everything (bodyOptIn path, existing test above covers web_search entry)
 }

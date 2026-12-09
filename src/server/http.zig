@@ -1161,6 +1161,7 @@ const ChatFailure = struct {
             error.ContextTooLargeForMemory => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "context too large for available memory (free RAM, or --kv-nvfp4-after to allow 4-bit KV sooner)"),
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
             error.UnsupportedServerTool => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc runs only the web_search and web_fetch server tools"),
+            error.ZincToolsUnsupportedHere => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc_tools (all built-ins) is not available on /v1/messages or /v1/responses: use /v1/chat/completions, or a web_search/web_fetch server-tool entry"),
             error.BadDomains => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "allowed_domains or blocked_domains (not both): bare domains, * only in a path"),
             error.UnsupportedN => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "n above 1 is not supported: one choice per request"),
             error.InvalidMaxTokens => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_tokens must be a positive integer"),

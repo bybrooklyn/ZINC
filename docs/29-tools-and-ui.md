@@ -95,7 +95,9 @@ store follow `/zinc/settings` tools.enabled, default true); mode `auto` (run eve
 On the /v1 APIs built-in tools are OFF unless the request opts in (owner decision 2026-12-07:
 a harness or a plain chat client never gets tools it did not sanction): no built-in schemas, no
 guard prompt, no URL fetching. Opt-ins:
-- `"zinc_tools": true`: every built-in (`false` is accepted and means off).
+- `"zinc_tools": true`: every built-in on `/v1/chat/completions` (`false` is accepted and means off);
+  on `/v1/messages` / `/v1/responses` it is a 400 (no result shape for non-free tools there, and
+  it must not bypass the owner's approval mode).
 - A standard server-tool entry in `tools`: OpenAI `{"type":"web_search"}` /
   `"web_search_preview"`, Anthropic `{"type":"web_search_YYYYMMDD",...}`: web_search and
   fetch_url only, for that request; the entry itself is not sent to the template.
@@ -329,8 +331,8 @@ turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Fea
 | Thinking budget | client's, else Zinc Auto | same | settings `thinking` |
 | Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
 
-Opting in to Zinc's tools, per request (any /v1 format): `"zinc_tools": true` in the body or
-`X-Zinc-Tools: true` (all built-ins); or a standard server-tool entry — `web_search` /
+Opting in to Zinc's tools, per request: `"zinc_tools": true` in the body or
+`X-Zinc-Tools: true` (all built-ins, `/v1/chat/completions` only; a 400 on messages/responses); or a standard server-tool entry — `web_search` /
 `web_fetch` (Anthropic `web_search_YYYYMMDD`, Responses `web_search`) for search+fetch only,
 bound by that entry's `max_uses`/domains. `zn chat` (remote) and the web UI are harness clients;
 nothing in settings turns these features on for an API client.
