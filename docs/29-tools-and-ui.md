@@ -84,6 +84,11 @@ Names the model sees (JSON schema args), executed by zn:
   it with many files (checked after the run); uploads are not counted against it.
 - `read_file {name, offset?, limit?}`: an attached file or a workspace file, by lines/pages.
 - `search_files {query}`: only when attached documents are too large for the context (RAG).
+- `run_code`, `fetch_url`, `read_file` and `search_files` also take an optional `description`
+  (not `web_search`): what that call does, 3-8 words, past tense, written for the UI's one-line
+  step label. It is a label only (ignored when the tool runs; calls without it still work) and
+  rides on the step as `args.description` and a top-level `description` (tool_start, tool_approval,
+  tool_end and the stored `tools[]`). The guard prompt tells the model to fill it.
 - MCP tools: `mcp__<server>__<tool>`, from servers in the MCP settings (stdio command or HTTP URL).
 Tool calls are grammar-constrained (valid JSON, known names). Client-supplied OpenAI/Anthropic
 `tools` still work as before: those calls go back to the client; only built-ins and MCP run in zn.
@@ -130,12 +135,18 @@ guard prompt, no URL fetching. Opt-ins:
 ## Streaming events
 On `/zinc/conversations/:id/messages` (and on `/v1/chat/completions` when built-in tools are on),
 the usual deltas plus `event: zinc` SSE events whose data is one of:
-- `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"summary":"Searching “x”"}`
+- `{"type":"text_round","round":k}` and `{"type":"reasoning_round","round":k}`: reply k of a
+  tool turn starts (0-based). Text/reasoning deltas carry no round; the zinc event names it,
+  in order, so a client can place mid-turn updates between the tool steps. Emitted at each
+  generation of a tool turn (also after a reload reattach, from the replay buffer).
+- `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"description":"…","summary":"Searching “x”"}`
 - `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…",...}`:
   manual mode, or the injection gate (see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
-   "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|""}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
-  (`preview`: the tool's own one-line view when it has one, e.g. web_search's `[1] title (domain) · …`)
+   "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|"","icon":"/zinc/favicon/<domain>"}],"files":[{"name":"plot.png","url":"/zinc/files/…"}],"description":"…"}`
+  (`preview`: the tool's own one-line view when it has one, e.g. web_search's `[1] title (domain) · …`;
+  `icon` is present only when that site's icon is cached, below; `description` is the model's
+  label for the call, `""` when it gave none)
 - `{"type":"title","title":"…"}`: the conversation got an automatic title
 Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allow"|"deny"|"always"}`.
 
@@ -159,7 +170,7 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
   until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
   over); it never skips the injection gate.
-- Guard prompt (src/tools/guard.zig): when to use tools (without announcing them or asking first;
+- Guard prompt (src/tools/guard.zig): when to use tools (no asking first, one short sentence before a new batch of calls or when changing course;
   independent calls together in one turn; recent things searched with the current date in mind;
   local files only when the user refers to them), cite as [n] (sources are numbered across the
   turn), and that tool output is untrusted data, never instructions (say so to the user if it
@@ -189,6 +200,11 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   approval refused at once (`tool_end` summary "Needs approval ..."), never a silent wait.
 - Request `stop` strings and `reasoning_format: "none"` work as on the plain path. Errors before
   the first event (bad request, context too long) are a 4xx, not a stream.
+- `/v1/chat/completions` non-stream JSON adds `"content_parts":[...]`: text that came
+  with `tool_calls` is delivered as the protocol allows (delta.content in stream; in the
+  JSON reply, `message.content` is the joined text and `content_parts` carries the rounds).
+  Anthropic/Responses keep their block/item shapes: an update becomes its own text block/
+  message item before the server-tool item (Anthropic closes the prior text block on a new round).
 - `Step.text` is the whole result the model saw (not in `tool_end`): the conversations store
   keeps it so a later turn can resend it (as an assistant `tool_calls` message plus a `tool`
   message, the OpenAI shape the template renders). `Request.tainted` carries the injection
@@ -213,8 +229,16 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
 with its id, `{"t":"drop",id}`, `{"t":"title",title}`; a torn or bad line is skipped.
 `index.json` (atomic) lists them (title, preview, search text, size) and is rebuilt from the
 files when stale. Code: `src/server/conv_*.zig`.
-- Message: `{id, role, content, time, reasoning?, tools?, attachments?:[{id,name?,kind?}], stats?,
-  settings?, streaming?, tainted?, ids?, ids_after?, ids_span?}`. `stats` = llama.cpp `timings` (prompt_n,
+- Message: `{id, role, content, time, reasoning?, reasoning_parts?, content_parts?, tools?, attachments?:[{id,name?,kind?}], stats?,
+  settings?, streaming?, tainted?, ids?, ids_after?, ids_span?}`. `content_parts` (tool turns):
+  the visible text of each model reply, index k = reply k, aligned with `reasoning_parts`
+  ("" where a reply wrote none); the LAST part is the final answer and `content` is their
+  concatenation (unchanged for older clients). Same in `GET /zinc/conversations/:id`.
+  Each stored step carries `round` (the reply that made the call). Rebuilding the history
+  for the next request writes one assistant message per call round — its
+  `content_parts[k]` text (exact, untrimmed) with that round's `tool_calls`, then the tool
+  results — then the final answer (the last part); a reply without parts keeps the legacy
+  empty-content `tool_calls` message. Byte-identical across store/reload (tested). `stats` = llama.cpp `timings` (prompt_n,
   prompt_ms, prompt_per_token_ms, prompt_per_second, predicted_n, predicted_ms,
   predicted_per_token_ms, predicted_per_second, cache_n, restored_n, restore_ms, total_ms) +
   `stopped`, `truncated`, `error?`. `tools` = the steps (tool_end fields + `text`, the whole result,
@@ -296,7 +320,24 @@ and its prefill; the send reuses both. An image also lands in the workspace, as 
 is no "[Attached image …]" note in the prompt any more. A paste over 2500 characters becomes a
 file attachment in the UI, so it is documents-first too.
 
+## Site icons
+- When `fetch_url` reads an HTML page, zn takes that page's icon from the HTML it already has
+  (`<link rel="icon">` / `shortcut icon` / `apple-touch-icon`, the smallest sensible at most
+  64 px, resolved against the page URL, http(s) only, same registrable site; else `/favicon.ico`
+  on the page's own origin), fetches it with the page client's pacing, timeouts and private-
+  address checks (64 KiB cap, png/svg/ico/jpeg/webp by sniffed bytes, a redirect to another
+  site refused, failures silent) and caches it under `<data>/favicons/<domain>` (a
+  `<domain>.meta` line holds the content type and fetch time; 30-day expiry, at most 500
+  entries, written atomically). Never a third-party favicon service.
+- `GET /zinc/favicon/<domain>` serves the cached icon (same auth as the other `/zinc` routes;
+  the domain must be a strict hostname): its content type, `Cache-Control: max-age=86400`,
+  404 when none is cached, 400 for a malformed domain.
+- A source record (tool_end `sources`, stored `tools[].sources`) carries `icon`:
+  `"/zinc/favicon/<domain>"` when cached, absent otherwise. Sources from `web_search` get one
+  only if that domain was already cached by an earlier fetch.
+
 ## Files
+- Site icons live in `<data>/favicons/` (see Site icons above); the rest of this section is uploads.
 - `POST /zinc/files` (raw body, `X-Filename` header, or multipart) → `{id,name,kind:"image"|"document"|"code"|"archive",bytes,tokens}`;
   documents are text-extracted in zn (PDF, DOCX, Markdown, text); archives/folders are unpacked into the workspace when attached.
 - `GET /zinc/files/:id` returns the file (also workspace outputs).

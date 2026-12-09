@@ -12,6 +12,7 @@ const rank = @import("rank.zig");
 const reader = @import("reader.zig");
 const passages = @import("passages.zig");
 const dates = @import("dates.zig");
+const favicons = @import("favicons.zig");
 const Obj = std.json.ObjectMap;
 
 /// Page text a fetch sends, in bytes (~1.5K tokens); a section is split past section_max.
@@ -24,7 +25,7 @@ pub const search_schema =
 ;
 pub const fetch_description = "Read a web page or PDF. Returns its title, site and date and the parts most relevant to query (default: your last search) in about 1.5K tokens, then the other sections by number: call again with section=N to read one. Open articles, papers and docs, not listing or search pages. Cite it as [n] right after what it supports.";
 pub const fetch_schema =
-    \\{"type":"object","properties":{"url":{"type":"string"},"query":{"type":"string","description":"what you want from the page"},"section":{"type":"integer","minimum":1}},"required":["url"]}
+    \\{"type":"object","properties":{"url":{"type":"string"},"query":{"type":"string","description":"what you want from the page"},"section":{"type":"integer","minimum":1},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["url"]}
 ;
 
 fn need(args: Obj, key: []const u8) ![]const u8 {
@@ -81,6 +82,8 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     const src = try a.alloc(tool.Source, r.hits.len);
     for (r.hits, src) |h, *s| {
         s.* = try t.add(a, .{ .title = h.title, .url = h.url, .date = h.date });
+        // a search hit that was never fetched: an icon only if its domain is already cached
+        if (c.env.favicons) |fc| s.icon = fc.cachedUrl(a, s.domain, favicons.nowSeconds());
         try out.print(a, "\n[{d}] {s}\n{s} \u{b7} {s}", .{ s.n, h.title, s.url, s.domain });
         if (h.date.len > 0) try out.print(a, " \u{b7} {s}", .{h.date});
         const snip = try reader.collapse(a, h.snippet);
@@ -149,10 +152,12 @@ pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Resu
     const ct = page.content_type;
     var title: []const u8 = "";
     var date: []const u8 = "";
+    var html: ?[]const u8 = null; // kept for the page's icon (favicons.zig)
     var listing = rank.junk(page.url, "");
     const blocks = if (std.mem.indexOf(u8, ct, "pdf") != null or std.mem.startsWith(u8, page.body, "%PDF"))
         try reader.fromText(a, try pdf.text(a, page.body))
     else if (std.mem.indexOf(u8, ct, "html") != null or std.mem.indexOf(u8, ct, "xml") != null) blk: {
+        html = page.body;
         const p = try reader.read(a, page.body);
         title = p.title;
         date = p.date;
@@ -162,8 +167,14 @@ pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Resu
         try reader.fromText(a, try extract.utf8(a, page.body))
     else
         return .{ .ok = false, .text = try std.fmt.allocPrint(a, "unsupported content type {s}", .{ct}), .summary = "Unsupported type" };
+    // the page's site icon, from the HTML already in hand (silent on any failure)
+    var icon: ?[]const u8 = null;
+    if (html) |h| if (c.env.favicons) |fc| {
+        icon = favicons.fetchAndCache(fc, a, io, page.url, h, c.env.web, c.domains);
+    };
     const t = c.table();
-    const src = try t.add(a, .{ .title = if (title.len > 0) title else url, .url = url, .date = date });
+    var src = try t.add(a, .{ .title = if (title.len > 0) title else url, .url = url, .date = date, .icon = icon });
+    if (src.icon == null) src.icon = icon;
     const focus = if (tool.str(args, "query")) |x| std.mem.trim(u8, x, " ") else if (c.turn) |turn| turn.lastQuery() else "";
     const from: ?usize = if (tool.int(args, "section")) |s| @intCast(@max(s, 1)) else null;
     const secs = try passages.sections(a, blocks, section_max);

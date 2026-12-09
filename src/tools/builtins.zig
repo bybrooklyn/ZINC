@@ -16,13 +16,13 @@ pub fn addAll(reg: *tool.Registry) !void {
     try reg.add(.{ .name = "web_search", .description = webtools.search_description, .schema = webtools.search_schema, .verb = "Searching", .subject = "query", .untrusted = true, .free = true, .call = webtools.webSearch });
     try reg.add(.{ .name = "fetch_url", .description = webtools.fetch_description, .schema = webtools.fetch_schema, .verb = "Reading", .subject = "url", .untrusted = true, .free = true, .call = webtools.fetchUrl });
     try reg.add(.{ .name = "read_file", .description = "Read an attached or workspace file by name, by lines.", .schema =
-        \\{"type":"object","properties":{"name":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["name"]}
+        \\{"type":"object","properties":{"name":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["name"]}
     , .verb = "Reading", .subject = "name", .untrusted = true, .call = readFile });
     try reg.add(.{ .name = "search_files", .description = "Search the attached documents that were too large to show whole.", .schema =
-        \\{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+        \\{"type":"object","properties":{"query":{"type":"string"},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["query"]}
     , .verb = "Searching files for", .subject = "query", .untrusted = true, .call = searchFiles });
     try reg.add(.{ .name = "run_code", .description = "Run Python or bash in a sandbox: no network, the conversation's workspace as the current directory. Returns stdout, stderr, the exit code and new files.", .schema =
-        \\{"type":"object","properties":{"language":{"type":"string","enum":["python","bash"]},"code":{"type":"string"}},"required":["language","code"]}
+        \\{"type":"object","properties":{"language":{"type":"string","enum":["python","bash"]},"code":{"type":"string"},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["language","code"]}
     , .verb = "Running code", .call = runCode });
 }
 

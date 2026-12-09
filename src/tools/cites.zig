@@ -7,6 +7,27 @@ pub const Source = struct {
     url: []const u8, // exactly as shown to the model (fetch_url's allow list matches it)
     domain: []const u8 = "",
     date: []const u8 = "", // published, YYYY-MM-DD when known
+    /// "/zinc/favicon/<domain>" when that site's icon is cached, else null (absent in JSON).
+    icon: ?[]const u8 = null,
+
+    pub fn jsonStringify(s: Source, j: anytype) !void {
+        try j.beginObject();
+        try j.objectField("n");
+        try j.write(s.n);
+        try j.objectField("title");
+        try j.write(s.title);
+        try j.objectField("url");
+        try j.write(s.url);
+        try j.objectField("domain");
+        try j.write(s.domain);
+        try j.objectField("date");
+        try j.write(s.date);
+        if (s.icon) |ic| if (ic.len > 0) {
+            try j.objectField("icon");
+            try j.write(ic);
+        };
+        try j.endObject();
+    }
 };
 
 pub const Cites = struct {
@@ -24,6 +45,7 @@ pub const Cites = struct {
         for (c.keys.items, c.list.items) |x, *e| if (std.mem.eql(u8, x, k)) {
             if (e.title.len == 0 or std.mem.eql(u8, e.title, e.url)) e.title = s.title;
             if (e.date.len == 0) e.date = s.date;
+            if (e.icon == null and s.icon != null) e.icon = s.icon;
             return e.*;
         };
         var n = s;
@@ -50,6 +72,7 @@ pub const Cites = struct {
             o.n = g.n;
             if (o.domain.len == 0) o.domain = g.domain;
             if (o.date.len == 0) o.date = g.date;
+            if (o.icon == null) o.icon = g.icon;
         }
         if (search.len > 0) {
             const ns = try a.alloc(usize, out.len);
@@ -238,4 +261,19 @@ test "merge: a call's own numbers become the turn's; only its markers follow" {
     try std.testing.expectEqualStrings("https://www.a.org", m.sources[1].url); // as shown
     try std.testing.expectEqual(@as(usize, 3), c.next());
     try std.testing.expectEqualStrings("q one", c.lastQuery());
+}
+
+test "icon: kept across calls, absent from JSON when none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cites = .{};
+    const m = try c.merge(a, "[1] A\n", "[1] A", &.{.{ .n = 1, .title = "A", .url = "https://a.org/", .icon = "/zinc/favicon/a.org" }}, "");
+    try std.testing.expectEqualStrings("/zinc/favicon/a.org", m.sources[0].icon.?);
+    const m2 = try c.merge(a, "[1] A\n", "[1] A", &.{.{ .n = 1, .title = "A", .url = "https://www.a.org/" }}, "");
+    try std.testing.expectEqualStrings("/zinc/favicon/a.org", m2.sources[0].icon.?); // the turn's entry fills it in
+    const js = try std.json.Stringify.valueAlloc(a, &.{.{ .n = 1, .title = "A", .url = "https://a.org/", .domain = "a.org" }}, .{});
+    try std.testing.expect(std.mem.indexOf(u8, js, "icon") == null);
+    const js2 = try std.json.Stringify.valueAlloc(a, m.sources, .{});
+    try std.testing.expect(std.mem.indexOf(u8, js2, "\"icon\":\"/zinc/favicon/a.org\"") != null);
 }

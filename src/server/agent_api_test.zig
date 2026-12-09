@@ -99,7 +99,8 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     try testing.expect(std.mem.startsWith(u8, both, "HTTP/1.1 400"));
 
     // Responses: a web_search_call item (searching, then completed) with the query and sources
-    const r = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"stream\":true,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search\"}]}");
+    // (seed 2: the guard prompt (description and update sentences) changed the tiny model's path)
+    const r = try post(a, cfg, "/v1/responses", "{\"seed\":2,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"stream\":true,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search\"}]}");
     try testing.expect(has(r, "event: response.web_search_call.searching") and has(r, "event: response.completed"));
     try testing.expect(has(r, "\"type\":\"web_search_call\",\"id\":\"ws_") and has(r, "\"action\":{\"type\":\"search\",\"query\":\"zig\",\"sources\":[{\"type\":\"url\",\"url\":\"https://ziglang.org/\"}]}"));
     const rj = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search_preview\"}]}");

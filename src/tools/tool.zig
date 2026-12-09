@@ -31,6 +31,8 @@ pub const Env = struct {
     search: @import("engines.zig").Config = .{},
     /// A tool result's cap, in bytes (about 4 per token).
     max_result: usize = 32 * 1024,
+    /// Site icons cached from fetched pages (docs/29); null: sources get no icon.
+    favicons: ?*@import("favicons.zig").Cache = null,
 };
 
 pub const Ctx = struct {

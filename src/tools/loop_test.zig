@@ -87,11 +87,62 @@ test "built-in calls run and the prompt grows by appending only" {
     for (o.gens[1..], o.gens[0 .. o.gens.len - 1]) |g, prev| try testing.expectEqual(prev.prompt + prev.produced, g.reused);
     const p1 = try tok.decode(a, script.prompts.items[1]);
     try testing.expect(std.mem.endsWith(u8, p1, "</tool_call><|im_end|>\n<|im_start|>tool\npage for a\n<|im_end|>\n<|im_start|>assistant\n<think></think>"));
+    // content_parts: one per reply, joined = content; last part is the final answer
+    try testing.expectEqual(@as(usize, 3), o.content_parts.len);
+    try testing.expectEqualStrings("", o.content_parts[0]);
+    try testing.expectEqualStrings("ok", o.content_parts[1]);
+    try testing.expectEqualStrings("done", o.content_parts[2]);
+    try testing.expectEqual(@as(usize, 3), o.reasoning_parts.len);
+    try testing.expectEqualStrings("okdone", o.content);
     try testing.expectEqual(loop.Choice.request, script.choices.items[0]);
     try testing.expectEqual(loop.Choice.auto, script.choices.items[1]);
     try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"type\":\"tool_start\",\"id\":\"t") != null);
     try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"summary\":\"Reading \u{201c}a\u{201d}\"") != null);
     try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"sources\":[{\"n\":1,\"title\":\"T\",\"url\":\"http://x\",") != null);
+}
+
+test "updates: content with tool_calls in one round, two rounds, second-only, none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    // text before the call in the same reply lands in that round's part
+    {
+        var script: Script = .{ .tok = &tok, .replies = &.{ "checking" ++ call_rf, "final" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqualStrings("checking", o.content_parts[0]);
+        try testing.expectEqualStrings("final", o.content_parts[1]);
+        try testing.expectEqualStrings("checkingfinal", o.content);
+        try testing.expectEqual(@as(usize, 0), o.steps[0].round);
+    }
+    // text only in the second reply: first part empty
+    {
+        var script: Script = .{ .tok = &tok, .replies = &.{ call_rf, "only second" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqualStrings("", o.content_parts[0]);
+        try testing.expectEqualStrings("only second", o.content_parts[1]);
+        try testing.expectEqualStrings("only second", o.content);
+    }
+    // no text at all: parts are empty strings, content is empty
+    {
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf} };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 1 }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), o.content_parts.len);
+        try testing.expectEqualStrings("", o.content_parts[0]);
+        try testing.expectEqualStrings("", o.content);
+    }
 }
 
 test "a client tool ends the turn; the step limit ends it without tools" {
@@ -330,4 +381,27 @@ test "run_code through the loop: real code in the sandbox, its files, no host fi
     try testing.expect(std.mem.indexOf(u8, o.steps[1].text, "stdout:\n285") != null);
     try testing.expect(std.mem.indexOf(u8, o.steps[1].text, "root:") == null);
     try testing.expectEqualStrings("done", o.content);
+}
+
+test "description arg: ignored by the tool, carried on the step and the events" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const with_desc = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n<parameter=description>\nRead the notes file\n</parameter>\n</function>\n</tool_call>";
+    var script: Script = .{ .tok = &tok, .replies = &.{ with_desc, call_rf, "done" } };
+    var ev: Events = .{ .a = a };
+    const tenv: tool.Env = .{};
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 2), o.steps.len);
+    try testing.expectEqualStrings("Read the notes file", o.steps[0].description);
+    try testing.expectEqualStrings("", o.steps[1].description); // without it still runs
+    try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"description\":\"Read the notes file\"") != null);
+    const stored = try std.json.Stringify.valueAlloc(a, o.steps, .{});
+    try testing.expect(std.mem.indexOf(u8, stored, "\"description\":\"Read the notes file\"") != null);
 }

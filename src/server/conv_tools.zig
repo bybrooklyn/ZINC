@@ -17,7 +17,18 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     defer o.deinit();
     const a = t.a;
     t.content.clearRetainingCapacity();
-    try t.content.appendSlice(a, o.content);
+    t.content_parts.clearRetainingCapacity();
+    t.reasoning_parts.clearRetainingCapacity();
+    // content_parts come from the loop (per reply); t.content stays their join
+    var joined: std.ArrayList(u8) = .empty;
+    for (o.content_parts) |p| {
+        try joined.appendSlice(a, p);
+        try t.content_parts.append(a, try a.dupe(u8, p));
+    }
+    try t.content.appendSlice(a, joined.items);
+    for (o.reasoning_parts) |p| try t.reasoning_parts.append(a, try a.dupe(u8, p));
+    if (t.content_parts.items.len == 0) try t.content_parts.append(a, try a.dupe(u8, o.content));
+    if (t.reasoning_parts.items.len == 0) try t.reasoning_parts.append(a, try a.dupe(u8, o.reasoning));
     t.reasoning.clearRetainingCapacity();
     try t.reasoning.appendSlice(a, o.reasoning);
     for (o.steps) |s| try t.tools.append(a, try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, s, .{}), .{}));
@@ -47,19 +58,46 @@ const Tap = struct {
     t: *ct.Turn,
     stopped: bool = false,
     saved_ms: i64 = 0,
+    round: usize = 0,
 
     fn sink(p: *Tap) tools.loop.Sink {
         return .{ .ctx = p, .f = f, .tick = tick, .answer_now = p.t.answer_now };
     }
+    fn ensureRound(t: *ct.Turn, k: usize) !void {
+        while (t.content_parts.items.len <= k) {
+            try t.content_parts.append(t.a, try t.a.dupe(u8, ""));
+            try t.reasoning_parts.append(t.a, try t.a.dupe(u8, ""));
+        }
+    }
+
+    fn extend(dst: *[]const u8, a: std.mem.Allocator, s: []const u8) !void {
+        const joined = try std.mem.concat(a, u8, &.{ dst.*, s });
+        dst.* = joined;
+    }
+
     fn f(ctx: *anyopaque, ev: tools.loop.Event) anyerror!void {
         const p: *Tap = @ptrCast(@alignCast(ctx));
         const t = p.t;
         switch (ev) {
+            .round_start => |k| {
+                p.round = k;
+                try ensureRound(t, k);
+                t.sink.zinc(t.a, .{ .type = "text_round", .round = k });
+                t.sink.zinc(t.a, .{ .type = "reasoning_round", .round = k });
+            },
+            .round_end => |k| {
+                p.round = k;
+                try ensureRound(t, k);
+            },
             .reasoning => |x| {
+                try ensureRound(t, p.round);
+                try extend(&t.reasoning_parts.items[p.round], t.a, x);
                 try t.reasoning.appendSlice(t.a, x);
                 t.sink.delta(t.a, "reasoning_content", x);
             },
             .content => |x| {
+                try ensureRound(t, p.round);
+                try extend(&t.content_parts.items[p.round], t.a, x);
                 try t.content.appendSlice(t.a, x);
                 t.sink.delta(t.a, "content", x);
             },
@@ -128,4 +166,67 @@ pub fn writeSteps(j: *std.json.Stringify, a: std.mem.Allocator, steps: []const V
     for (steps) |s| if (s == .object) {
         try j.write(.{ .role = "tool", .tool_call_id = cs.str(s.object, "id") orelse "", .content = cs.str(s.object, "text") orelse cs.str(s.object, "preview") orelse "" });
     };
+}
+
+/// Write one reply's tool call(s) (steps of round k) as assistant+tool messages, the
+/// reply's own visible text and reasoning kept exactly (byte-stable prefix across reloads).
+fn writeRound(j: *std.json.Stringify, a: std.mem.Allocator, content: []const u8, reasoning: []const u8, steps: []const Value) !void {
+    try j.beginObject();
+    try j.objectField("role");
+    try j.write("assistant");
+    try j.objectField("content");
+    try j.write(content);
+    try j.objectField("reasoning_content");
+    try j.write(if (reasoning.len > 0) reasoning else @as(?[]const u8, null));
+    try j.objectField("tool_calls");
+    try j.beginArray();
+    for (steps) |s| {
+        const args = try std.json.Stringify.valueAlloc(a, s.object.get("args") orelse Value{ .object = .empty }, .{});
+        try j.write(.{ .id = cs.str(s.object, "id") orelse "", .type = "function", .function = .{ .name = cs.str(s.object, "name") orelse "", .arguments = args } });
+    }
+    try j.endArray();
+    try j.endObject();
+    for (steps) |s| {
+        try j.write(.{ .role = "tool", .tool_call_id = cs.str(s.object, "id") orelse "", .content = cs.str(s.object, "text") orelse cs.str(s.object, "preview") orelse "" });
+    }
+}
+
+/// The stored reply as the messages before the next prompt: one assistant reply per
+/// round that made calls (its `content_parts[k]` text, that round's calls, then the
+/// tool results), then the final answer (the last part). Without `content_parts`
+/// (legacy), the old shape: one empty-content tool_calls message, then the answer;
+/// the caller writes the final message itself.
+pub fn writeReply(j: *std.json.Stringify, a: std.mem.Allocator, m: Value) !void {
+    const o = m.object;
+    var steps: std.ArrayList(Value) = .empty;
+    if (o.get("tools")) |st| if (st == .array) for (st.array.items) |s| if (s == .object) try steps.append(a, s);
+    if (steps.items.len == 0) return;
+    const parts = try partsOf(a, o, "content_parts");
+    if (parts.len == 0) {
+        try writeSteps(j, a, steps.items);
+        return;
+    }
+    const rparts = try partsOf(a, o, "reasoning_parts");
+    const last = parts.len - 1;
+    // a call round k (< last) becomes assistant(content_parts[k]) + tool_calls + tools;
+    // steps on the last round (the loop ended there) ride with the final message's round
+    var k: usize = 0;
+    while (k < last) : (k += 1) {
+        var mine: std.ArrayList(Value) = .empty;
+        for (steps.items) |s| {
+            const rv = s.object.get("round") orelse Value{ .integer = 0 };
+            const kr: usize = if (rv == .integer and rv.integer >= 0) @intCast(rv.integer) else 0;
+            if (kr == k) try mine.append(a, s);
+        }
+        if (mine.items.len == 0) continue;
+        try writeRound(j, a, parts[k], if (k < rparts.len) rparts[k] else "", mine.items);
+    }
+}
+
+fn partsOf(a: std.mem.Allocator, o: std.json.ObjectMap, key: []const u8) ![]const []const u8 {
+    const v = o.get(key) orelse return &.{};
+    if (v != .array) return &.{};
+    const res = try a.alloc([]const u8, v.array.items.len);
+    for (v.array.items, res) |x, *r| r.* = if (x == .string) x.string else "";
+    return res;
 }

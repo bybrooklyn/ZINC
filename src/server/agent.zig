@@ -409,6 +409,7 @@ const Out = struct {
                 try o.closeThink();
                 return o.text("content", s);
             },
+            .round_start, .round_end => {},
             // zinc's extension: only for a client that opted in to every built-in
             .zinc => |z| if (o.zinc_events) try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}) else return,
             .step, .answer_now => return,
@@ -487,6 +488,7 @@ const Out = struct {
             .choices = .{.{ .index = 0, .message = msg, .finish_reason = r.finish() }},
             .usage = .{ .prompt_tokens = prompt, .completion_tokens = r.ids.len -| prompt, .total_tokens = r.ids.len },
             .timings = timingsOf(r),
+            .content_parts = r.content_parts,
             .zinc_tools = r.steps,
         }, .{ .emit_null_optional_fields = false });
         defer a.free(doc);

@@ -62,7 +62,7 @@ test "web_search, fetch_url, read_file, search_files" {
     try testing.expect(std.mem.startsWith(u8, p.text, "[3] A & B\n"));
     try testing.expect(std.mem.indexOf(u8, p.text, "\nBody text\n") != null);
     try testing.expectEqualStrings("Read 127.0.0.1", p.summary);
-    const d = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/doc.pdf")}));
+    const d = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\",\"description\":\"Read the sample paper\"}}", .{s.url(&b, "/doc.pdf")}));
     try testing.expect(std.mem.indexOf(u8, d.text, "Hello PDF world") != null);
     const x = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/bin")}));
     try testing.expect(!x.ok);
@@ -75,11 +75,25 @@ test "web_search, fetch_url, read_file, search_files" {
     for (0..300) |_| try doc.appendSlice(a, "more filler\n");
     const big = try store.save(a, "big.md", doc.items);
     _ = try store.attachBlock(a, null, "b1", big.id);
-    const f = try call(&reg, &env, a, "search_files", "{\"query\":\"secret number\"}");
+    const f = try call(&reg, &env, a, "search_files", "{\"query\":\"secret number\",\"description\":\"Searched the big document\"}");
     try testing.expect(std.mem.indexOf(u8, f.text, "the secret number is 42") != null);
-    const rf = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\",\"offset\":2,\"limit\":2}");
+    const rf = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\",\"offset\":2,\"limit\":2,\"description\":\"Read lines from the document\"}");
     try testing.expect(std.mem.startsWith(u8, rf.text, "big.md lines 2-3 of 603:\nfiller words here\nfiller words here\n"));
     try testing.expectError(error.BadPath, call(&reg, &env, a, "read_file", "{\"name\":\"../../x\"}"));
+}
+
+test "description schema: the four tools have it, web_search does not" {
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    const prop = "\"description\":{\"type\":\"string\",\"description\":\"what this call does, 3-8 words, past tense\"}";
+    for ([_][]const u8{ "run_code", "fetch_url", "read_file", "search_files" }) |n| {
+        const t = reg.find(n).?;
+        try testing.expect(std.mem.indexOf(u8, t.schema, prop) != null);
+        // and it is not required
+        try testing.expect(std.mem.indexOf(u8, t.schema, "\"description\",") == null);
+    }
+    try testing.expect(std.mem.indexOf(u8, reg.find("web_search").?.schema, prop) == null);
 }
 
 test "run_code: real code in the sandbox, files back as workspace links" {
@@ -94,7 +108,7 @@ test "run_code: real code in the sandbox, files back as workspace links" {
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try builtins.addAll(&reg);
-    const r = try call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"open('out.txt','w').write('hi')\\nprint(6*7)\"}");
+    const r = try call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"open('out.txt','w').write('hi')\\nprint(6*7)\",\"description\":\"Ran a small python script\"}");
     try testing.expect(r.ok);
     try testing.expect(std.mem.startsWith(u8, r.text, "exit code 0\nstdout:\n42\n"));
     try testing.expectEqual(@as(usize, 1), r.files.len);

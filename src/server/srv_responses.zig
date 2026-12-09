@@ -52,6 +52,7 @@ pub const Out = struct {
         switch (ev) {
             .reasoning => |s| try o.em.onEvent(.{ .kind = .thinking, .data = s }),
             .content => |s| try o.em.onEvent(.{ .kind = .text, .data = s }),
+            .round_start, .round_end => {},
             .client_call => |c| try o.em.callParsed(c.name, c.arguments),
             .zinc => |z| if (std.mem.indexOf(u8, z, "\"type\":\"tool_start\"") != null and !o.started) {
                 try o.em.webStart();

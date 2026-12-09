@@ -151,6 +151,9 @@ pub const Out = struct {
         switch (ev) {
             .reasoning => |s| try o.delta(.thinking, s),
             .content => |s| try o.delta(.text, s),
+            // a new reply: close the prior text/thinking block so updates stay separate
+            .round_start => try o.close(),
+            .round_end => {},
             .zinc => |z| {
                 const v = std.json.parseFromSliceLeaky(Value, o.a(), z, .{}) catch return;
                 if (v != .object or !std.mem.eql(u8, str(v.object, "type"), "tool_start")) return;

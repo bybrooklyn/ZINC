@@ -63,6 +63,16 @@ test "conversation turns with tools: the step is stored and sent again next turn
     try testing.expect(std.mem.indexOf(u8, cs.str(step, "text").?, "zebras have stripes") != null);
     try testing.expect(reply.get("tainted").?.bool);
     try testing.expectEqualStrings("steps", cs.str(reply, "ids_span").?); // replies + tool turns
+    // content_parts are stored, aligned, and join to today's content
+    if (reply.get("content_parts")) |cp| {
+        try testing.expect(cp == .array and cp.array.items.len >= 2);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(gpa);
+        for (cp.array.items) |p| try joined.appendSlice(gpa, p.string);
+        try testing.expectEqualStrings(cs.str(reply, "content").?, joined.items);
+    } else return error.MissingContentParts;
+    try testing.expect(std.mem.indexOf(u8, first, "\"type\":\"text_round\"") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "\"type\":\"reasoning_round\"") != null);
 
     // the next turn with tools reuses the last prompt + reply, tool turns included
     const s1 = reply.get("stats").?.object;

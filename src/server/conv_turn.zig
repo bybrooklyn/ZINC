@@ -61,6 +61,11 @@ pub const Sink = struct {
     }
     /// An OpenAI chunk delta; `field` is "content" or "reasoning_content".
     pub fn delta(s: *Sink, a: std.mem.Allocator, field: []const u8, text: []const u8) void {
+        s.deltaRound(a, field, text, 0);
+    }
+    /// A delta plus its reply round (the chunk carries no round; the zinc text_round does).
+    pub fn deltaRound(s: *Sink, a: std.mem.Allocator, field: []const u8, text: []const u8, round: usize) void {
+        _ = round;
         const line = std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = Delta{ .field = field, .text = text }, .finish_reason = null }} }, .{})}) catch return;
         defer a.free(line);
         s.write(line);
@@ -129,7 +134,10 @@ pub const Turn = struct {
     /// "Answer now" (conv_live.zig); null outside conversation turns.
     answer_now: ?*const std.atomic.Value(bool) = null,
     content: std.ArrayList(u8) = .empty,
+    /// Visible text per reply round (aligned with reasoning_parts); content is their join.
+    content_parts: std.ArrayList([]const u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+    reasoning_parts: std.ArrayList([]const u8) = .empty,
     /// Tool steps (the tool_end records), stored on the message as `tools`.
     tools: std.ArrayList(Value) = .empty,
     stats: Stats = .{},
@@ -239,10 +247,12 @@ const Gen = struct {
         switch (ev.kind) {
             .thinking => {
                 try g.t.reasoning.appendSlice(g.t.a, ev.data);
+                try extendPart(g.t.a, &g.t.reasoning_parts, 0, ev.data);
                 g.t.sink.delta(g.t.a, "reasoning_content", ev.data);
             },
             .text, .tool_call => {
                 try g.t.content.appendSlice(g.t.a, ev.data);
+                try extendPart(g.t.a, &g.t.content_parts, 0, ev.data);
                 g.t.sink.delta(g.t.a, "content", ev.data);
             },
             .stop => {},
@@ -254,6 +264,12 @@ const Gen = struct {
         };
     }
 };
+
+/// Append `s` to part `k` of a parts list (creating "" parts up to k).
+fn extendPart(a: std.mem.Allocator, parts: *std.ArrayList([]const u8), k: usize, s: []const u8) !void {
+    while (parts.items.len <= k) try parts.append(a, try a.dupe(u8, ""));
+    parts.items[k] = try std.mem.concat(a, u8, &.{ parts.items[k], s });
+}
 
 /// Turn settings: the saved /zinc/settings under the request's `settings`.
 pub const TurnSettings = struct {
@@ -313,10 +329,24 @@ pub fn requestBodyFiles(a: std.mem.Allocator, msgs: []const Value, s: TurnSettin
     for (msgs) |m| {
         const role = cs.str(m.object, "role") orelse continue;
         if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) continue;
-        // a reply's tool steps go first: its calls, then their results
-        if (m.object.get("tools")) |st| if (st == .array and std.mem.eql(u8, role, "assistant")) try conv_tools.writeSteps(&j, a, st.array.items);
+        // a reply's tool steps first: per-round assistant messages, then the final answer
+        const has_parts = std.mem.eql(u8, role, "assistant") and m.object.get("content_parts") != null;
+        if (m.object.get("tools")) |st| if (st == .array and std.mem.eql(u8, role, "assistant")) try conv_tools.writeReply(&j, a, m);
         if (std.mem.eql(u8, role, "user")) {
             try writeUser(&j, a, m, store, conv);
+        } else if (has_parts) {
+            // final answer is the last part; earlier parts rode with their tool rounds
+            const parts = m.object.get("content_parts").?.array.items;
+            const last_text = parts[parts.len - 1];
+            const rparts_v = m.object.get("reasoning_parts");
+            const last_r: []const u8 = blk: {
+                if (rparts_v) |rp| if (rp == .array and rp.array.items.len > 0) {
+                    const x = rp.array.items[rp.array.items.len - 1];
+                    break :blk if (x == .string) x.string else "";
+                };
+                break :blk cs.str(m.object, "reasoning") orelse "";
+            };
+            try j.write(.{ .role = role, .content = if (last_text == .string) last_text.string else "", .reasoning_content = if (last_r.len > 0) last_r else null });
         } else {
             try j.write(.{ .role = role, .content = cs.str(m.object, "content") orelse "", .reasoning_content = if (std.mem.eql(u8, role, "assistant")) cs.str(m.object, "reasoning") else null });
         }
@@ -525,6 +555,16 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     // stored whatever happened: a stopped or broken reply keeps what was written
     var m = try cs.message(a, reply_id, "assistant", t.content.items);
     if (t.reasoning.items.len > 0) try m.object.put(a, "reasoning", .{ .string = t.reasoning.items });
+    if (t.content_parts.items.len > 0) {
+        var cp: std.json.Array = .init(a);
+        for (t.content_parts.items) |p| try cp.append(.{ .string = p });
+        try m.object.put(a, "content_parts", .{ .array = cp });
+    }
+    if (t.reasoning_parts.items.len > 0) {
+        var rp: std.json.Array = .init(a);
+        for (t.reasoning_parts.items) |p| try rp.append(.{ .string = p });
+        try m.object.put(a, "reasoning_parts", .{ .array = rp });
+    }
     if (t.ids.items.len > 0) {
         try m.object.put(a, "ids", .{ .string = try conv_ids.encode(a, t.ids.items) });
         if (t.after_end_think) try m.object.put(a, "ids_after", .{ .string = "end_think" });
@@ -569,9 +609,25 @@ const Progress = struct {
         try m.object.put(a, "streaming", .{ .bool = true });
         try p.store.putMsg(a, p.conv, m);
     }
+    fn saveParts(p: *Progress, a: std.mem.Allocator, t: *Turn) !void {
+        var m = try cs.message(a, p.reply_id, "assistant", t.content.items);
+        if (t.reasoning.items.len > 0) try m.object.put(a, "reasoning", .{ .string = t.reasoning.items });
+        if (t.content_parts.items.len > 0) {
+            var cp: std.json.Array = .init(a);
+            for (t.content_parts.items) |x| try cp.append(.{ .string = x });
+            try m.object.put(a, "content_parts", .{ .array = cp });
+        }
+        if (t.reasoning_parts.items.len > 0) {
+            var rp: std.json.Array = .init(a);
+            for (t.reasoning_parts.items) |x| try rp.append(.{ .string = x });
+            try m.object.put(a, "reasoning_parts", .{ .array = rp });
+        }
+        try m.object.put(a, "streaming", .{ .bool = true });
+        try p.store.putMsg(a, p.conv, m);
+    }
     fn f(t: *Turn) void {
         const p: *Progress = @ptrCast(@alignCast(t.progress_ctx.?));
-        p.save(t.a, t.content.items, t.reasoning.items) catch {};
+        p.saveParts(t.a, t) catch {};
     }
 };
 
@@ -702,6 +758,53 @@ test "titles: cleaned, else the first words" {
     defer arena.deinit();
     const msgs = [_]Value{try cs.message(arena.allocator(), "m", "user", "why do cats purr when they are happy?")};
     try std.testing.expectEqualStrings("why do cats purr when they", fallbackTitle(&msgs));
+}
+
+test "updates: requestBody rebuilds per-round replies byte-identically (text kept with its calls)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // user, assistant with two rounds (text+call, final), next user
+    var step: std.json.ObjectMap = .empty;
+    try step.put(a, "id", .{ .string = "t1" });
+    try step.put(a, "name", .{ .string = "web_search" });
+    try step.put(a, "args", .{ .object = .empty });
+    try step.put(a, "text", .{ .string = "result text" });
+    try step.put(a, "round", .{ .integer = 0 });
+    var steps = std.json.Array.init(a);
+    try steps.append(.{ .object = step });
+    var reply = try cs.message(a, "r1", "assistant", "updatefinal");
+    try reply.object.put(a, "tools", .{ .array = steps });
+    var cp: std.json.Array = .init(a);
+    try cp.append(.{ .string = "update" });
+    try cp.append(.{ .string = "final" });
+    try reply.object.put(a, "content_parts", .{ .array = cp });
+    var rp: std.json.Array = .init(a);
+    try rp.append(.{ .string = "think0" });
+    try rp.append(.{ .string = "think1" });
+    try reply.object.put(a, "reasoning_parts", .{ .array = rp });
+    const msgs = [_]Value{ try cs.message(a, "u1", "user", "hi"), reply, try cs.message(a, "u2", "user", "again") };
+    const s: TurnSettings = .{ .thinking = "off" };
+    const b1 = try requestBody(a, &msgs, s, null);
+    const b2 = try requestBody(a, &msgs, s, null);
+    try std.testing.expectEqualStrings(b1, b2); // deterministic: the prefix is stable
+    const v = try std.json.parseFromSliceLeaky(Value, a, b1, .{});
+    const mm = v.object.get("messages").?.array.items;
+    // user, assistant(update+call), tool, assistant(final), user
+    try std.testing.expectEqual(@as(usize, 5), mm.len);
+    try std.testing.expectEqualStrings("update", mm[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("think0", mm[1].object.get("reasoning_content").?.string);
+    try std.testing.expect(mm[1].object.get("tool_calls") != null);
+    try std.testing.expectEqualStrings("tool", mm[2].object.get("role").?.string);
+    try std.testing.expectEqualStrings("final", mm[3].object.get("content").?.string);
+    try std.testing.expectEqualStrings("think1", mm[3].object.get("reasoning_content").?.string);
+    // legacy shape (no parts): empty-content tool_calls message, whole content answer
+    var legacy = try cs.message(a, "r2", "assistant", "whole");
+    try legacy.object.put(a, "tools", .{ .array = try steps.clone() });
+    const lmsgs = [_]Value{ try cs.message(a, "u1", "user", "hi"), legacy };
+    const lb = try requestBody(a, &lmsgs, s, null);
+    try std.testing.expect(std.mem.indexOf(u8, lb, "\"content\":\"\",\"tool_calls\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lb, "\"content\":\"whole\"") != null);
 }
 
 test "rich answers: a system section only when the turn asks" {

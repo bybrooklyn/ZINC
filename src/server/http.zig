@@ -997,7 +997,7 @@ fn cutAtStop(text: []const u8, stop_list: []const []const u8) []const u8 {
     return text[0..end];
 }
 
-pub const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
+pub const Response = struct { status: []const u8, content_type: []const u8, body: []u8, extra: []const u8 = "" }; // extra: header lines, each ending in \r\n
 
 fn requestTarget(req: []const u8) []const u8 {
     const line = std.mem.sliceTo(req, '\r');
@@ -2399,7 +2399,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         return;
     };
     defer alloc.free(resp.body);
-    sendHttp(fd, resp.status, resp.content_type, resp.body);
+    if (resp.extra.len > 0) sendHttpWith(fd, resp.status, resp.content_type, resp.extra, resp.body) else sendHttp(fd, resp.status, resp.content_type, resp.body);
 }
 
 pub fn isServerAlive(port: u16) bool {

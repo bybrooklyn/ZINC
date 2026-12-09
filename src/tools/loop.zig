@@ -14,6 +14,10 @@ const Value = std.json.Value;
 pub const Event = union(enum) {
     reasoning: []const u8,
     content: []const u8,
+    /// A model reply of the turn starts (round k): its reasoning/content deltas follow.
+    round_start: usize,
+    /// Reply k ended (a tool batch may follow); the next round_start is k+1.
+    round_end: usize,
     zinc: []const u8, // one `event: zinc` payload (JSON)
     client_call: struct { name: []const u8, arguments: []const u8 },
     step: Step, // a built-in call ran (after its tool_end): for API-shaped results
@@ -92,6 +96,11 @@ pub const Step = struct {
     text: []const u8 = "",
     sources: []const tool.Source = &.{},
     files: []const tool.FileOut = &.{},
+    /// The model-written `description` arg (a label for the UI; "" when none was given).
+    /// Also inside `args`; repeated here so tool_end and stored steps carry it directly.
+    description: []const u8 = "",
+    /// The reply round that made the call (0 = first generation).
+    round: usize = 0,
 };
 
 /// A generation's figures: the reuse test checks `reused` covers all of the last history.
@@ -103,6 +112,11 @@ pub const Outcome = struct {
     arena: std.heap.ArenaAllocator,
     content: []const u8 = "",
     reasoning: []const u8 = "",
+    /// Visible text per reply (index k = reply k, "" where none); the last is the final
+    /// answer. `content` is their concatenation, as before.
+    content_parts: []const []const u8 = &.{},
+    /// Reasoning per reply, aligned with content_parts.
+    reasoning_parts: []const []const u8 = &.{},
     steps: []const Step = &.{},
     gens: []const Gen = &.{},
     client_calls: []const Call = &.{},
@@ -149,12 +163,44 @@ const Tee = struct {
     out: Sink,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+    content_parts: std.ArrayList(std.ArrayList(u8)) = .empty,
+    reasoning_parts: std.ArrayList(std.ArrayList(u8)) = .empty,
+    round: usize = 0,
+
+    fn ensure(t: *Tee) !void {
+        while (t.content_parts.items.len <= t.round) {
+            try t.content_parts.append(t.a, .empty);
+            try t.reasoning_parts.append(t.a, .empty);
+        }
+    }
+
+    fn parts(t: *Tee, lists: std.ArrayList(std.ArrayList(u8))) ![]const []const u8 {
+        const out = try t.a.alloc([]const u8, lists.items.len);
+        for (lists.items, out) |l, *o| o.* = l.items;
+        return out;
+    }
 
     fn f(ctx: *anyopaque, ev: Event) anyerror!void {
         const t: *Tee = @ptrCast(@alignCast(ctx));
         switch (ev) {
-            .content => |s| try t.content.appendSlice(t.a, s),
-            .reasoning => |s| try t.reasoning.appendSlice(t.a, s),
+            .content => |s| {
+                try t.ensure();
+                try t.content.appendSlice(t.a, s);
+                try t.content_parts.items[t.round].appendSlice(t.a, s);
+            },
+            .reasoning => |s| {
+                try t.ensure();
+                try t.reasoning.appendSlice(t.a, s);
+                try t.reasoning_parts.items[t.round].appendSlice(t.a, s);
+            },
+            .round_start => |k| {
+                t.round = k;
+                try t.ensure();
+            },
+            .round_end => |k| {
+                t.round = k;
+                try t.ensure();
+            },
             else => {},
         }
         try t.out.send(ev);
@@ -190,13 +236,18 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     var n: usize = 0;
     var finishing = false; // answer now: one last `none` step, then the turn ends
     while (true) : (n += 1) {
+        try sink.send(.{ .round_start = n });
         const last = finishing or n + 1 >= env.max_steps;
         const choice: Choice = if (last) .none else if (n == 0) .request else .auto;
         const r = env.gen.step(env.gen.ctx, a, ids, choice, sink) catch |e| {
             // a later step past the context ends the turn with what it has
-            if (n > 0 and (e == error.ContextTooLong or e == error.ContextTooLargeForMemory)) break;
+            if (n > 0 and (e == error.ContextTooLong or e == error.ContextTooLargeForMemory)) {
+                try sink.send(.{ .round_end = n });
+                break;
+            }
             return e;
         };
+        try sink.send(.{ .round_end = n });
         try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
         const history = try std.mem.concat(a, u32, &.{ ids, r.ids });
         o.ids = history;
@@ -236,8 +287,10 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         try segs.append(a, .{ .text = "<|im_end|>\n", .special = true });
         for (builtin.items) |p| {
             const s = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing);
-            try steps.append(a, s.step);
-            try sink.send(.{ .step = s.step });
+            var step = s.step;
+            step.round = n;
+            try steps.append(a, step);
+            try sink.send(.{ .step = step });
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
             try segs.append(a, .{ .text = s.text, .special = false });
             try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
@@ -248,6 +301,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     }
     o.content = tee.content.items;
     o.reasoning = tee.reasoning.items;
+    o.content_parts = try tee.parts(tee.content_parts);
+    o.reasoning_parts = try tee.parts(tee.reasoning_parts);
     o.steps = steps.items;
     o.gens = gens.items;
 }
@@ -304,7 +359,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const id = try a.dupe(u8, approvals.nextId(&idb));
     const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
-    var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "" };
+    var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "", .description = tool.str(obj, "description") orelse "" };
 
     const manual = env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
     if (ask and manual) {
@@ -314,7 +369,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
             step.text = "This call needs the user's approval, which this client cannot give.";
             return .{ .step = step, .text = step.text };
         }
-        const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
+        const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .description = step.description, .conversation = conversation }, .{});
         try sink.send(.{ .zinc = ev });
         const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
         if (d == .deny) {
@@ -327,7 +382,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     }
     const subject = tool.str(obj, t.subject) orelse "";
     const start = if (subject.len > 0) try std.fmt.allocPrint(a, "{s} \u{201c}{s}\u{201d}", .{ t.verb, subject }) else t.verb;
-    try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .summary = start }, .{}) });
+    try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .description = step.description, .summary = start }, .{}) });
     std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
     const t0 = nowMs();
     var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg };
@@ -349,7 +404,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
 }
 
 fn sendEnd(a: std.mem.Allocator, sink: Sink, s: Step) !void {
-    try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_end", .id = s.id, .ok = s.ok, .summary = s.summary, .ms = s.ms, .preview = s.preview, .sources = s.sources, .files = s.files }, .{}) });
+    try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_end", .id = s.id, .ok = s.ok, .summary = s.summary, .ms = s.ms, .preview = s.preview, .sources = s.sources, .files = s.files, .description = s.description }, .{}) });
 }
 
 test {
