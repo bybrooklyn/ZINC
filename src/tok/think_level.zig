@@ -48,20 +48,31 @@ pub fn budget(l: Level, msg: []const u8) ?usize {
     };
 }
 
-/// Short, plain requests think less; long ones, code and proofs more.
+/// Auto: greetings and chat think little, creative writing a little more, plain questions
+/// some, code, math and proofs the most. Cheap word matching on the message, no model call.
 pub fn adaptive(msg: []const u8) usize {
     const t = std.mem.trim(u8, msg, " \t\r\n");
     if (t.len == 0) return medium; // a tool result, an image alone: no words to judge
     var words: usize = 0;
     var it = std.mem.tokenizeAny(u8, t, " \t\r\n");
     while (it.next()) |_| words += 1;
-    const hard = [_][]const u8{ "```", "prove", "proof", "debug", "step by step", "algorithm", "optimi", "derive", "complexity", "why does", "bug" };
-    var lower: [512]u8 = undefined;
+    var lower: [768]u8 = undefined;
     const head = std.ascii.lowerString(&lower, t[0..@min(t.len, lower.len)]);
+    const fence = std.mem.indexOf(u8, head, "```") != null;
+    const creative = [_][]const u8{ "story", "poem", "haiku", "joke", "lyrics", "song ", "limerick", "fairy tale", "roleplay", "role-play" };
+    if (!fence) for (creative) |c| if (std.mem.indexOf(u8, head, c) != null) return low * 2;
+    const hard = [_][]const u8{
+        "prove",     "proof",       "debug",      "step by step", "algorithm", "optimi",    "derive", "complexity", "why does", "bug",
+        "rust",      "python",      "javascript", "typescript",   "c++",       "golang",    "java ",  "zig ",       "code",     "function",
+        "program",   "script",      "implement",  "compile",      "regex",     "sql",       "game",   "equation",   "integral", "solve",
+        "calculate", "probability", "theorem",    "matrix",       "refactor",  "unit test",
+    };
+    if (fence) return if (words > 60) high else high / 2;
     for (hard) |h| if (std.mem.indexOf(u8, head, h) != null) return if (words > 60) high else high / 2;
+    if (words <= 6) return low;
     if (words <= 12) return low * 2;
     if (words <= 60) return medium;
-    return high / 2;
+    return medium * 2;
 }
 
 /// What a chat request asks for: an explicit count (thinking_budget, Anthropic
@@ -130,12 +141,22 @@ test "levels parse and name" {
     try std.testing.expectEqual(@as(?usize, null), budget(.off, "x"));
 }
 
-test "adaptive: short requests think less" {
-    try std.testing.expectEqual(@as(usize, 1024), adaptive("write a long story please"));
-    try std.testing.expectEqual(@as(usize, 1024), adaptive("hi"));
-    try std.testing.expect(adaptive("please debug this:\n```zig\nconst x = 1;\n```") >= 4096);
+test "auto: chat and stories think little, code and math more, an explicit level wins" {
+    try std.testing.expectEqual(@as(usize, low), adaptive("hi"));
+    try std.testing.expectEqual(@as(usize, low), adaptive("Hello there, thanks!"));
+    try std.testing.expectEqual(@as(usize, 1024), adaptive("Tell me a story about a fox who learns to swim"));
+    try std.testing.expectEqual(@as(usize, 1024), adaptive("write a poem"));
+    try std.testing.expect(adaptive("write a game in rust, one file, STD only, that draws hearts") == high / 2); // minutes, not many
+    try std.testing.expect(adaptive("Solve the equation x^2 - 5x + 6 = 0") == high / 2);
+    try std.testing.expect(adaptive("please debug this:\n```zig\nconst x = 1;\n```") == high / 2);
+    try std.testing.expect(adaptive("what is the capital of France") < high);
     const long = "one two three four five six seven eight nine ten " ++ "one two three four five six seven eight nine ten " ++ "one two three four five six seven eight nine ten ";
-    try std.testing.expectEqual(@as(usize, medium), adaptive(long));
+    try std.testing.expectEqual(@as(usize, medium), adaptive(long[0 .. long.len - 50]));
+    // auto follows the message; a level or a count does not
+    try std.testing.expectEqual(@as(?usize, low), budget(.{ .tokens = low }, "write a game in rust"));
+    try std.testing.expectEqual(@as(?usize, 5), budget(.{ .tokens = 5 }, "hi"));
+    try std.testing.expectEqual(@as(?usize, null), budget(.off, "write a game in rust"));
+    try std.testing.expectEqual(@as(?usize, low), budget(.auto, "hi"));
 }
 
 test "API fields map to levels" {

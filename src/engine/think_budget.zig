@@ -7,7 +7,7 @@ const Session = @import("session.zig").Session;
 const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 
 /// Said before </think> at the cap, so the answer does not start mid-thought.
-pub const bridge_text = "\n\nI have thought about this enough; time to write the answer.\n";
+pub const bridge_text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
 
 pub const Budget = struct {
     /// thinking tokens before the bridge goes in
@@ -31,6 +31,14 @@ pub fn init(a: std.mem.Allocator, tok: *const Tokenizer, limit: usize, answer: u
     return .{ .limit = limit, .answer = answer, .end = end, .bridge = try tok.encode(a, bridge_text) };
 }
 
+/// Thinking never eats the answer: under one shared cap (a server's max_tokens, no separate
+/// answer budget) a quarter of it, 256 at least, stays for the bridge and the answer.
+pub fn thinkLimit(b: *const Budget, max_tokens: usize) usize {
+    if (b.answer != std.math.maxInt(usize)) return b.limit;
+    const keep = @min(max_tokens / 2, @max(256, max_tokens / 4)) + b.bridge.len + 2;
+    return @min(b.limit, max_tokens -| keep);
+}
+
 /// Session.generateStream with `b` in force; the prompt ends inside an open <think>.
 pub fn run(
     s: *Session,
@@ -47,6 +55,7 @@ pub fn run(
         b: *Budget,
         ctx: @TypeOf(ctx),
         think: bool = true,
+        limit: usize,
         why: enum { none, think, answer, client } = .none,
         ids: std.ArrayList(u32) = .empty,
         alloc: std.mem.Allocator,
@@ -55,7 +64,7 @@ pub fn run(
             if (w.think) {
                 if (id == w.b.end) {
                     w.think = false;
-                } else if (w.b.thought >= w.b.limit) {
+                } else if (w.b.thought >= w.limit) {
                     w.why = .think;
                     return error.StopSequence;
                 } else w.b.thought += 1;
@@ -87,7 +96,7 @@ pub fn run(
     b.thought = 0;
     b.cut = false;
     b.answered = 0;
-    var w: W = .{ .b = b, .ctx = ctx, .alloc = alloc };
+    var w: W = .{ .b = b, .ctx = ctx, .alloc = alloc, .limit = thinkLimit(b, max_tokens) };
     defer w.ids.deinit(alloc);
     const images = s.images;
     _ = try s.streamPlain(alloc, prompt, max_tokens, stop_id, params, &w, W.on);
@@ -146,6 +155,16 @@ fn extra(history: []const u32, base: []const u32, end: u32, stop_id: ?u32, eos: 
     const more = history[base.len..];
     for (more) |id| if (id == end or id == eos or id == stop_id) return null;
     return more;
+}
+
+test "a shared cap keeps room for the answer" {
+    var b: Budget = .{ .limit = 8192, .end = 1, .bridge = &.{ 1, 2, 3 } };
+    try std.testing.expectEqual(@as(usize, 8192), thinkLimit(&b, 131072));
+    try std.testing.expectEqual(@as(usize, 1000 - 256 - 5), thinkLimit(&b, 1000));
+    try std.testing.expectEqual(@as(usize, 100 - 50 - 5), thinkLimit(&b, 100)); // half stays for the answer at most
+    try std.testing.expectEqual(@as(usize, 0), thinkLimit(&b, 10));
+    b.answer = 500; // its own answer budget: the limit stands
+    try std.testing.expectEqual(@as(usize, 8192), thinkLimit(&b, 1000));
 }
 
 test "extra takes only thinking past the base" {

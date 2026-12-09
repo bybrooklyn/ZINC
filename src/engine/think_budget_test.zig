@@ -48,6 +48,7 @@ test "at the cap the bridge and </think> go in; only they are prefilled" {
     try testing.expectEqualSlices(u32, free[0..3], r.ids.items[0..3]);
     try testing.expectEqualSlices(u32, &.{ 5, 6, end }, r.ids.items[3..6]);
     try testing.expect(r.ids.items.len <= 6 + 4);
+    try testing.expect(r.ids.items.len > 6); // never ends on the bridge: an answer follows
     if (b.answered == 4) try testing.expect(s.truncated);
     // the continuation reused the whole first part
     try testing.expectEqual(prompt.len + 3, s.reused_tokens);
@@ -66,4 +67,31 @@ test "at the cap the bridge and </think> go in; only they are prefilled" {
     _ = try s2.generateStream(gpa, &prompt, 12, null, .{}, &r2, Rec.on);
     try testing.expect(!b2.cut);
     try testing.expectEqualSlices(u32, free, r2.ids.items);
+}
+
+test "under one shared cap the thinking leaves room: an answer always follows" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 66, 77 };
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    const bridge = [_]u32{ 5, 6 };
+    // a thinking cap far over the whole request cap (no separate answer budget)
+    const free = try s.generate(gpa, &prompt, 12, null, .{});
+    defer gpa.free(free);
+    var end: u32 = 3; // an end token the model does not pick by itself
+    while (std.mem.indexOfScalar(u32, free, end) != null) end += 1;
+    var b: Budget = .{ .limit = 5000, .end = end, .bridge = &bridge };
+    s.think = &b;
+    var r: Rec = .{};
+    defer r.ids.deinit(gpa);
+    _ = try s.generateStream(gpa, &prompt, 20, null, .{}, &r, Rec.on);
+    try testing.expect(b.cut);
+    try testing.expect(b.thought < 20 - 3);
+    // thinking, bridge, </think>, then answer tokens
+    try testing.expect(r.ids.items.len > b.thought + bridge.len + 1);
 }
