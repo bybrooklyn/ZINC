@@ -96,7 +96,13 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     cnt.gpu = n * k;
     if (p == .routed) { // nothing comes back
         try quant(d, rx, bp, H, n);
-        for (0..n) |r| {
+        if (xcache.rowsBatched()) {
+            try x.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
+            for (0..n) |r| {
+                const q = try rowX(d, x, rx, bp, H, r);
+                try x.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
+            }
+        } else for (0..n) |r| {
             const q = try rowX(d, x, rx, bp, H, r);
             try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
             try x.runRouted(li, q[0], q[1], off(bf.y, r * H));

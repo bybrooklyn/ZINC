@@ -58,6 +58,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     }
     const ss = slots[0..items.len];
     try b.ensure(m, n);
+    if (d.xc) |x| try x.reserveRows(n);
     if (d.dfr) |f| try f.beginRows(d, m, items[0].st, n);
     errdefer if (d.dfr) |f| f.abort();
     // the mirrors before any launch (building syncs); a stream with drafts takes its
@@ -348,7 +349,13 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     const ys = ch.ys[p.r0 * H ..][0 .. n * H];
     if (l.groute) { // nothing comes back
         if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n);
-        for (0..n) |r| {
+        if (xcache.rowsBatched()) {
+            try xc.?.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
+            for (0..n) |r| {
+                const q = try rowX(b, xc.?, mo, H, p.r0 + r);
+                try xc.?.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
+            }
+        } else for (0..n) |r| {
             const q = try rowX(b, xc.?, mo, H, p.r0 + r);
             try xc.?.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
             try xc.?.runRouted(li, q[0], q[1], off(bf.y, r * H));

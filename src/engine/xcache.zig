@@ -23,6 +23,13 @@ pub var slot_stride: ?usize = null;
 pub var fail_copy: ?usize = null;
 /// Make a cache with no slots rather than none (serve, when xadapt may grow it).
 pub var keep_empty = false;
+/// ZINC_ROUTE_ROWS=0: a round routes a row a launch, as before (A/B); tests set it.
+pub var route_rows_on: ?bool = null;
+
+pub fn rowsBatched() bool {
+    if (route_rows_on == null) route_rows_on = if (std.c.getenv("ZINC_ROUTE_ROWS")) |v| v[0] != '0' else true;
+    return route_rows_on.?;
+}
 
 /// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens),
 /// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses), ZINC_XCACHE_STRATA=N (Strata's
@@ -61,8 +68,9 @@ pub const XCache = struct {
     s: xslots.Slots, // what the slots hold; fills land after the step (flushFills)
     lbp: []bpx.Layer, // [L] each layer's experts, for its fills
     // per-layer work buffers in VRAM
-    table: Ptr, // [count | slots..] u32
-    wts: Ptr, // [max_hits] f32
+    table: Ptr, // [count | slots..] u32; routeRows: [rows][1 + k]
+    wts: Ptr, // [max_hits] f32; routeRows: [rows][k]
+    route_rows: usize = 1, // rows table/wts hold for routeRows (reserveRows grows them)
     gu: Ptr, // [max_hits][2I] f32
     aq: Ptr, // [max_hits][I] i8
     as: Ptr, // [max_hits][I/64] f32
@@ -76,7 +84,7 @@ pub const XCache = struct {
     pin: hal.HostRing = .{},
     n_staged: usize = 0, // pending fills copied into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
-    k: [6]hal.Func,
+    k: [7]hal.Func,
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
@@ -175,7 +183,7 @@ pub const XCache = struct {
             x.pin = r;
             break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0..nb];
         } else |_| try gpa.alloc(u8, nb);
-        x.k = .{ try gpu.func("k_xe_mv"), try gpu.func("k_xe_act"), try gpu.func("k_xe_sum"), try gpu.func("k_route"), try gpu.func("k_xe_quant"), try gpu.func("k_xe_sum_rows") };
+        x.k = .{ try gpu.func("k_xe_mv"), try gpu.func("k_xe_act"), try gpu.func("k_xe_sum"), try gpu.func("k_route"), try gpu.func("k_xe_quant"), try gpu.func("k_xe_sum_rows"), if (hal.metal or hal.vulkan() or hal.hip) null else try gpu.func("k_route_rows") };
         return x;
     }
 
@@ -477,8 +485,37 @@ pub const XCache = struct {
         return x.runOn(x.res[li], x.slot_bytes, xq, xs, y);
     }
 
+    /// runRouted for row r of a routeRows launch.
+    pub fn runRoutedRow(x: *XCache, li: usize, r: usize, k: usize, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        return x.runRowStride(x.res[li], x.slot_bytes, x.table + r * (1 + k) * 4, x.wts + r * k * 4, xq, xs, y);
+    }
+
     /// moe.route on the GPU: the choice into table, the weights into wts.
     pub fn route(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool) !void {
+        return x.routeAt(logits, experts, k, norm, x.table, x.wts);
+    }
+
+    fn routeAt(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool, table: Ptr, wts: Ptr) !void {
+        var lp = logits;
+        var e: u32 = @intCast(experts);
+        var kk: u32 = @intCast(k);
+        var nm: u32 = @intFromBool(norm);
+        var tb = table;
+        var wp = wts;
+        var p = [_]?*anyopaque{ &lp, &e, &kk, &nm, &tb, &wp };
+        try x.gpu.launch(x.k[3], .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+    }
+
+    /// n rows of moe.route in one launch: row r's choice into table [r (1 + k)], its
+    /// weights at wts + r k. Without k_route_rows (Vulkan, HIP, Metal) or for one row, n
+    /// k_route launches, each at its row's place: the same bytes.
+    pub fn routeRows(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool, n: usize) !void {
+        if (n == 0) return;
+        std.debug.assert(k <= max_hits);
+        if (n == 1 or x.k[6] == null or n > x.route_rows) {
+            for (0..n) |r| try x.routeAt(logits + r * experts * 4, experts, k, norm, x.table + r * (1 + k) * 4, x.wts + r * k * 4);
+            return;
+        }
         var lp = logits;
         var e: u32 = @intCast(experts);
         var kk: u32 = @intCast(k);
@@ -486,7 +523,24 @@ pub const XCache = struct {
         var tb = x.table;
         var wp = x.wts;
         var p = [_]?*anyopaque{ &lp, &e, &kk, &nm, &tb, &wp };
-        try x.gpu.launch(x.k[3], .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try x.gpu.launch(x.k[6], .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+    }
+
+    /// Before a round of n rows: table/wts hold n rows (a few KB), grown between rounds,
+    /// never inside one (a graph capture cannot allocate).
+    pub fn reserveRows(x: *XCache, n: usize) !void {
+        if (n <= x.route_rows) return;
+        try x.gpu.segEnd(); // nothing buffered may still read the old table
+        const want = @max(n, 2 * x.route_rows);
+        const table = try x.gpu.allocF32(want * (1 + max_hits));
+        errdefer x.gpu.freeDev(table);
+        const wts = try x.gpu.allocF32(want * max_hits);
+        errdefer x.gpu.freeDev(wts);
+        x.gpu.freeDev(x.table);
+        x.gpu.freeDev(x.wts);
+        x.table = table;
+        x.wts = wts;
+        x.route_rows = want;
     }
 
     fn putHits(x: *XCache, slots: []const u32, weights: []const f32) !void {
