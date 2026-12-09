@@ -108,6 +108,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             grammar = false;
             continue;
         }
+        if (std.mem.eql(u8, a, "--tool-grammar")) { // constrain tool calls under tool_choice auto too
+            @import("../tok/grammar_req.zig").auto_tools = true;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--no-tools")) {
             tools_on = false;
             continue;
