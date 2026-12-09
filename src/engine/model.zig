@@ -49,6 +49,7 @@ pub const Session = @import("session.zig").Session;
 pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
 pub const gpu_prec = @import("gpu_prec.zig");
+pub const descr = @import("descr.zig");
 pub const placement = @import("placement.zig");
 pub const ram_budget = @import("ram_budget.zig");
 pub const placement_mac = @import("placement_mac.zig");
@@ -545,6 +546,8 @@ test {
     _ = @import("qch_dev.zig");
     _ = @import("qch_dev_test.zig");
     _ = @import("fused_q_test.zig");
+    _ = @import("q6_kernel_test.zig");
+    _ = @import("q6_dispatch_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
