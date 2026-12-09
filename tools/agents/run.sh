@@ -88,7 +88,7 @@ run() {
 }
 if [ "$fg" = 1 ]; then
     run 2>&1 | tee "$traces/run.log"
-else
-    run >"$traces/run.log" 2>&1 &
+else                                            # detached, so it outlives the shell that started it
+    setsid nohup "$0" "$lane" --fg "$job" "$brief" >/dev/null 2>&1 </dev/null &
     echo "$traces/run.log"
 fi
