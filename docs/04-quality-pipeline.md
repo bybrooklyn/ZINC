@@ -52,6 +52,27 @@ zn eval --dry --local M --only tasks      # tiny model plumbing check (3 items)
 
 The items are hand-written and few on purpose: they catch a pack that lost a capability outright, which KL averaged over positions can hide. They are not a benchmark score.
 
+### Paired decisions (`zn kld` paired mode)
+
+The quick gate above stays the default: 512 tokens a set, hard thresholds, fast enough for CI. It cannot resolve small differences, and its first real run was corrupted by a state bug (tools KL 1.10) that a mean alone could not call out. Decisions between two candidates use paired mode on the cached top-k references (docs/34):
+
+```
+zn kld --model RAW --refs-topk --experts-a old.q4zb --experts-b new.q4zb --ref-topk KLREF [--rows N] [--json OUT] --gpu off
+zn kld --model RAW --experts PKG --env-a ZINC_KV=bf16 --env-b ZINC_KV=nvfp4 --ref-topk KLREF --gpu off
+```
+
+Both candidates score the **same rows**; the report gives, per domain and pooled, each candidate's mean KL and the per-row delta B−A with a paired bootstrap 95% interval (rows resampled, fixed seed 42, 2,000 resamples by default), a window-block interval alongside it, and the top-1-agreement delta. An interval clear of zero is a decision; one covering zero is not, however the means look. `--rows N` caps the rows a domain (`0` = all); the reference logits are the cached `.topk` files, so reruns cost only the two candidate passes.
+
+**Sizing.** For a paired delta with per-row sd σ, the 95% interval half-width is ≈ 1.96σ/√n. Basalt's published paired intervals imply σ ≈ 0.25 (e.g. −0.0225 ± 0.0013 over ~2×10⁵ rows gives σ ≈ 0.0013·√200000/1.96 ≈ 0.30; their ±0.001-scale intervals at ~10⁵ rows give σ ≈ 0.16–0.30). Taking σ = 0.25, resolving a 0.005 delta (interval narrower than the delta, so the true value lands clear of zero) needs half-width ≤ 0.0025, i.e. n ≥ (1.96·0.25/0.0025)² = 38,416 rows. The default `--rows 65536` a domain gives half-width ≈ 0.0019 at that σ, with margin for σ up to ~0.33. The report also prints each run's own `required_rows` for a 0.005 delta at its measured σ, so an under-powered run says so. If your domains are smaller, `--rows 0` scores every cached row and the interval is what it is.
+
+Paired mode refuses the GPU (VRAM expert state would go stale when candidates swap; the candidates must also be alike in kind: two files, or one file under two env switches). Tonight's expert-file comparison, once both files exist and the top-k reference is dumped:
+
+```
+zn kld --model RAW --experts-a tonight-old.q4zb --experts-b tonight-new.q4zb --ref-topk ~/data/zinc-scratch/kl-ref --json paired.json --gpu off
+```
+
+needs the real-model check before any shipping decision (see the run report).
+
 The goal is not "a 3.55-bit model". The goal is **a model that behaves like 4.5-bit while weighing 16 GB**, and a number that proves it before it is allowed to run.
 
 ## Run order: translation first, training only if it fails
