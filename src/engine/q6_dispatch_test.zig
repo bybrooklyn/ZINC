@@ -143,6 +143,7 @@ test "q6 weights: row chunks give the unchunked GEMM's outputs, ragged last chun
     defer gz.q6_chunk_cap = cap;
     gz.q6_chunk_cap = 1024 * q8RowBytes(2048); // 1024 rows a chunk: 3000 rows are 1024 + 1024 + 952
     try checkMat(gpu, arena.allocator(), rnd, 3000, 2048, &.{ 64, 37 });
+    try testing.expect(!gpu.bq_keep); // (not left set for the next multiply)
     try testing.expect(gpu.q6y_cap > 0 and gpu.q6w_cap == 1024 * q8RowBytes(2048));
     gz.tc_off = true;
     defer gz.tc_off = false;

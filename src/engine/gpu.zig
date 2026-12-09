@@ -995,7 +995,7 @@ pub const Gpu = struct {
             var nn: u32 = @intCast(n);
             var psc = [_]?*anyopaque{ &pt, &py, &rows, &tr, &tr0, &nn };
             try self.launch(self.k_q6.?[1], .{ @intCast((n * cr + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &psc);
-            self.bq_keep = true; // (x as int8 is in bq now: the next chunk reuses it; the last one's mmI8 clears it)
+            if (r0 + cr < rows_n) self.bq_keep = true; // (x as int8 is in bq now: the next chunk reuses it)
         }
     }
 
@@ -1735,7 +1735,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core", "k_q6_unpack", "k_rows_scatter" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {
