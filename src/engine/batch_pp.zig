@@ -89,7 +89,7 @@ fn trunk(b: *BatchDev, m: *const Model, parts: [2]Part, h: usize, li: usize, swa
             try post(d, host.x, v.x, 2 + 2 * h);
         },
     }
-    try br.shared(d, &v, c, &m.layers[li].moe, p.n);
+    try br.shared(d, &v, c, &m.layers[li].moe, p.n, true);
     try d.gpu.segEnd();
 }
 
