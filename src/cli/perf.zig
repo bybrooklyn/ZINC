@@ -127,6 +127,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var model = load.model(io, gpa, a, model_dir, &ckpt, &log.writer) catch return failLoad(out, &log);
     defer ckpt.deinit();
     defer model.deinit();
+    defer @import("../engine/xtier.zig").stop(); // --ram's tier driver ends before the model and the unmap
     // useExperts returns the experts' bytes, not their path: never print it.
     const xb = (load.useExperts(io, a, &ckpt, &model, o.experts, &log.writer) catch return failLoad(out, &log)) orelse "";
     r.experts_path = if (xb.len == 0) "" else load.expertsPath(io, a, o.experts) orelse "experts";

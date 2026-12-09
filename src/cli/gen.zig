@@ -91,6 +91,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     defer ckpt.deinit();
     defer model.deinit();
+    defer @import("../engine/xtier.zig").stop(); // --ram's tier driver ends before the model and the unmap
     engine.startup.mark("model");
     _ = load.useExperts(io, arena, &ckpt, &model, experts, out) catch return 4;
     engine.startup.mark("experts");
