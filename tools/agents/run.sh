@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Runs one coding job headless with `pi`, in its own worktree on branch agent/<job>.
+#
+#   tools/agents/run.sh <lane> [--fg] <job> <brief.md>
+#     zinc   Zinc itself: a local `zn serve` (memory-capped, holding the GPU lock for the whole job)
+#     ember  Meta Muse Ember 1.1 (free) on OpenRouter, with the key from the owner's pi setup
+#
+# pi gets a config dir of its own per lane, so ~/.pi is never changed. The agent writes its commit message to
+# <logs>/<job>.commit; this script commits the worktree as the owner, signed off, once pi exits, so no model is
+# named. Every session, brief and log is kept in $ZINC_TRACES/<lane>/<job>. A hold file stops new jobs.
+set -euo pipefail
+root=$(git -C "$(dirname "$0")/../.." rev-parse --show-toplevel)
+scratch=${ZINC_SCRATCH:-$HOME/data/zinc-scratch}
+port=${ZINC_AGENT_PORT:-8090}
+zn=${ZN:-$scratch/agent-zn/bin/zn}
+pi=$(command -v pi || echo "$HOME/.local/bin/pi")
+
+lane=${1:?lane: zinc or ember}; shift
+fg=0
+if [ "${1:-}" = "--fg" ]; then fg=1; shift; fi
+job=${1:?job name}
+brief=${2:?brief file}
+logs=$scratch/agent-lanes/$lane
+traces=${ZINC_TRACES:-$HOME/data/zinc-traces}/$lane/$job
+cfg=$scratch/agent-lanes/pi-$lane
+mkdir -p "$logs" "$traces" "$cfg"
+[ -r "$brief" ] || { echo "no brief at $brief" >&2; exit 1; }
+[ -x "$pi" ] || { echo "pi is not installed" >&2; exit 1; }
+[ -e "$scratch/agent-lanes/hold" ] && { echo "hold: $scratch/agent-lanes/hold is there" >&2; exit 1; }
+
+case $lane in
+zinc)
+    [ -x "$zn" ] || { echo "no zn at $zn (zig build --release=fast -Dcpu=native -p $scratch/agent-zn)" >&2; exit 1; }
+    model=zinc/qwen4-35b-a3b
+    cat >"$cfg/models.json" <<EOF
+{"providers":{"zinc":{"baseUrl":"http://127.0.0.1:$port/v1","api":"openai-completions","apiKey":"local",
+ "models":[{"id":"qwen4-35b-a3b","name":"Qwen4-35B-A3B (Zinc)","contextWindow":131072,"maxTokens":32768,"reasoning":true}]}}}
+EOF
+    ;;
+ember)
+    model=openrouter/meta/muse-ember-1.1:free
+    cat >"$cfg/models.json" <<'EOF'
+{"providers":{"openrouter":{"models":[{"id":"meta/muse-ember-1.1:free","name":"Muse Ember 1.1 (free)","contextWindow":1048576,
+ "maxTokens":65536,"reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},
+ "compat":{"thinkingFormat":"openrouter"}}]}}}
+EOF
+    ;;
+*) echo "unknown lane $lane (zinc or ember)" >&2; exit 1 ;;
+esac
+
+wt="$root/.claude/worktrees/$lane-$job"
+[ -d "$wt" ] || git -C "$root" worktree add -q -b "agent/$job" "$wt" origin/main
+{
+    printf 'HEADLESS RUN: you end the moment you end your turn. Never end your turn to wait for anything. Run every build and test in the foreground with a long timeout, and end only with your final report.\n\n'
+    printf 'RULES (no guard runs here, so you hold them yourself): read %s/AGENT_RULES.txt first. Never git push, never change git config, never add a Co-Authored-By or any trailer. Change files with your edit and write tools only, never sed -i, heredocs or scripts that rewrite files. Every build and test goes through %s/bin/zbuild, one at a time. Never start zn, a model or other agents. Never read or print anything under ~/.pi, ~/.ssh or any key file. Stay inside this worktree. Do not run git commit: when your work is done, write the commit message (one subject line, then an optional body) to %s; the wrapper commits every change in the worktree with it after you exit. Leave nothing in the worktree you do not want committed. Keep files and comments short.\n\n' "$scratch" "$scratch" "$logs/$job.commit"
+    cat "$brief"
+} >"$traces/brief.md"
+rm -f "$logs/$job.commit"
+
+health() { curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; }
+serve() {                                       # zinc lane: the GPU is ours until the job ends
+    exec 8>"$scratch/merge.lock"; flock 8
+    unit=zinc-model-agent-$job
+    systemd-run --user --scope -q --unit="$unit" -p MemoryMax=22G -p MemorySwapMax=0 \
+        choom -n 1000 -- "$zn" serve --port "$port" >"$traces/serve.log" 2>&1 &
+    for _ in $(seq 180); do health && return 0; sleep 2; done
+    echo "zn serve did not come up (see $traces/serve.log)"; systemctl --user stop "$unit" 2>/dev/null; return 1
+}
+run() {
+    unit=
+    if [ "$lane" = zinc ]; then serve || return 1; fi
+    key=
+    [ "$lane" = ember ] && key=$(jq -r '.openrouter.key' "$HOME/.pi/agent/auth.json")
+    start=$(date +%s)
+    (cd "$wt" && OPENROUTER_API_KEY=$key "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
+        --model "$model" "$(cat "$traces/brief.md")") || echo "pi exited with $?"
+    echo "job time: $(( $(date +%s) - start )) s"
+    [ -n "$unit" ] && systemctl --user stop "$unit" 2>/dev/null || true
+    if [ -s "$logs/$job.commit" ] && [ -n "$(git -C "$wt" status --porcelain)" ]; then
+        cp "$logs/$job.commit" "$traces/commit.txt"
+        git -C "$wt" add -A
+        git -C "$wt" -c user.name=bybrooklyn -c user.email="$(git -C "$root" config user.email)" \
+            commit -q -s -F "$logs/$job.commit" && echo "committed: $(git -C "$wt" log --oneline -1)"
+    else
+        echo "nothing committed (no message at $logs/$job.commit, or no change)"
+    fi
+    git -C "$wt" diff origin/main --stat >"$traces/diffstat.txt" 2>/dev/null || true
+}
+if [ "$fg" = 1 ]; then
+    run 2>&1 | tee "$traces/run.log"
+else
+    run >"$traces/run.log" 2>&1 &
+    echo "$traces/run.log"
+fi
