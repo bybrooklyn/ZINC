@@ -104,6 +104,38 @@ pub fn drop(b: []const u8) void {
 
 extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
 
+/// Hand interior pages of a file mapping back: madvise only, never a read.
+/// Linux: DONTNEED (unmaps; the file still holds the bytes). Darwin: FREE_REUSABLE
+/// (7) — pages become purgeable and are reclaimed under pressure first; FREE (5)
+/// would need care on a writable copy, so it is not used. Whole pages only:
+/// edge pages may share with other data.
+pub fn releasePages(ptr: [*]const u8, len: usize) void {
+    if (len == 0) return;
+    const page = std.heap.pageSize();
+    const lo = std.mem.alignForward(usize, @intFromPtr(ptr), page);
+    const hi = std.mem.alignBackward(usize, @intFromPtr(ptr) + len, page);
+    if (hi <= lo) return;
+    const os = @import("builtin").os.tag;
+    if (os == .linux) {
+        std.posix.madvise(@ptrFromInt(lo), hi - lo, std.posix.MADV.DONTNEED) catch {};
+    } else if (os.isDarwin()) {
+        std.posix.madvise(@ptrFromInt(lo), hi - lo, 7) catch {}; // MADV_FREE_REUSABLE: purgeable, not unmapped
+    }
+}
+
+/// One-pass sequential scan of a mapping: RANDOM so readahead does not pull the
+/// whole file in (Darwin/Linux), then release what was just read.
+pub fn scanOnce(ptr: [*]const u8, len: usize) void {
+    if (len == 0) return;
+    const os = @import("builtin").os.tag;
+    if (os == .linux or os.isDarwin()) {
+        const page = std.heap.pageSize();
+        const lo = @intFromPtr(ptr) & ~(page - 1);
+        std.posix.madvise(@ptrFromInt(lo), lo + len - @intFromPtr(ptr) + page, std.posix.MADV.RANDOM) catch {};
+    }
+    releasePages(ptr, len);
+}
+
 pub const At = struct { fd: c_int, off: usize };
 
 /// The registered file and offset behind address `p` (the fd lives with the mapping).

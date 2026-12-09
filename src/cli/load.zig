@@ -268,6 +268,14 @@ pub var background = false;
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
     try ramBudget(mapped.len, out, true);
+    // A package's windowed experts (mount.zig): the plan is now known, so hand
+    // back whatever page past the budget a stray touch faulted in. Nothing is
+    // read or copied here; uncapped (no --ram), the window stays demand-faulted.
+    if (ckpt.experts_window) |w| {
+        var cw = w;
+        if (engine.ram_budget.current) |b| cw.budget = @intCast(b.experts);
+        mount.capResident(cw);
+    }
     const partial = if (engine.ram_budget.current) |b| b.experts < mapped.len else false; // no lock or floor over the budget
     const bg = background and builtinLinux() and !envIs("ZINC_WARM", "0");
     const locked = !partial and try lockExperts(mapped, out);

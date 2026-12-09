@@ -47,6 +47,15 @@ pub const Checkpoint = struct {
     /// package has no BF16 routed experts.
     files: std.StringHashMapUnmanaged([]const u8) = .empty,
     experts: ?Experts = null,
+    /// The package experts' lazy window (src/zir/mount.zig), when multi-part: its
+    /// resident-page budget from --ram. Null: a single-part (whole-shard) experts.
+    experts_window: ?ExpertsWindow = null,
+
+    pub const ExpertsWindow = struct {
+        ptr: [*]const u8,
+        len: usize,
+        budget: usize,
+    };
 
     pub const Experts = struct { bytes: []const u8, fingerprint: u64 };
 
