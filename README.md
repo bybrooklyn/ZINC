@@ -1,6 +1,6 @@
 # Zinc (Zig INference Core)
 
-[![CI](https://github.com/bybrooklyn/ZInC/actions/workflows/ci.yml/badge.svg)](https://github.com/bybrooklyn/ZInC/actions/workflows/ci.yml)
+[![CI](https://github.com/bybrooklyn/Zinc/actions/workflows/ci.yml/badge.svg)](https://github.com/bybrooklyn/Zinc/actions/workflows/ci.yml)
 [![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue)](LICENSE-APACHE)
 [![Zig](https://img.shields.io/badge/Zig-F7A41D?logo=zig&logoColor=white)](https://ziglang.org)
 [![CUDA](https://img.shields.io/badge/CUDA-76B900?logo=nvidia&logoColor=white)](docs/)
@@ -50,7 +50,7 @@ A token is the GPU reading the trunk, the CPU reading 8 experts a layer from RAM
 ## Run it
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/bybrooklyn/ZInC/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bybrooklyn/Zinc/main/install.sh | bash
 ```
 
 That installs `zn`, checks your machine (`zn doctor`) and runs `zn setup`: download (~104 GB), quantize the experts (~15 min), done. Then:
