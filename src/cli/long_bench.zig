@@ -2,6 +2,9 @@
 //! on synthetic data at the real shapes, no model: a layer's index scan, top-k and attend,
 //! CPU and GPU, at 128K/512K/1M tokens (ZINC_BENCH_CTX=K,K,...), and a prefill chunk's
 //! selection. One layer at a time; the attend's KV is 64K tokens (its cost has no n term).
+//! Merge note: captain/vram changes attn.Paged(T) to Paged(T, codec); this file's three
+//! Paged(u16)/Paged(u8) calls (cpuAttend, chunkAttend) then need a codec argument
+//! (.bf16 for u16, .nvfp4 for u8) — a one-line change per call when stacked on vram.
 const std = @import("std");
 const Gpu = @import("../engine/gpu.zig").Gpu;
 const Pool = @import("../engine/pool.zig").Pool;

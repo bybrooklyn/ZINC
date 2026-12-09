@@ -83,15 +83,19 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
         .key_tok = groupBytes(model) / @max(1, model.cfg.idx_group),
         // the warm start's experts copy will still take its share, and past the working
         // context prefill's gathered K/V its pageable staging
-        .avail = if (avail()) |a| a -| @import("warm.zig").pendingBytes() -| gatherRam(model, total) else null,
+        .avail = if (avail()) |a| a -| @import("warm.zig").pendingBytes() -| gatherRam(model, st, total) else null,
         .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),
         .margin = margin,
     });
 }
 
 /// RAM prefill's gathered K/V may stage for a context of `total` tokens (pf_attn.zig).
-pub fn gatherRam(model: *const Model, total: usize) u64 {
+/// Only the GPU prefill path stages it; a CPU run stages nothing.
+pub fn gatherRam(model: *const Model, st: *const State, total: usize) u64 {
     if (total <= @import("placement.zig").working) return 0;
+    // the GPU path is a device trunk (st.trunk) doing a device prefill; st.gpu parents
+    // a per-matvec run whose prefill is on the CPU, so it stages nothing here
+    if (st.trunk == null) return 0;
     const pf = @import("pf_attn.zig").PfAttn;
     const c = &model.cfg;
     return @min(total, pf.max_gather) * 4 * c.num_kv_heads * c.head_dim;

@@ -48,8 +48,18 @@ and resident layers). When a conversation passes the 32K working context, the mi
 all 10 layers' f32 index keys at the cap (`keysGrant`: 1.34 GiB at 1M) through the
 adaptive VRAM planner (xpf.planner shrinks the cache / drops resident layers first), and
 gives it back when the next context is short or the conversation retires
-(`releaseLong`). Prefill's gathered K/V and pf_sel ask the planner the same way.
+(`releaseLong`). **Opt-in until measured: off by default; `ZINC_LONG_KEYS=1` turns it on.**
+Prefill's gathered K/V and pf_sel ask the planner the same way.
 `zn serve --long-reserve` (`ZINC_LONG_RESERVE=1`) reserves both at startup instead.
+
+Real-model A/B for the lazy grant (run both, same prompt, median of 3):
+
+    P=prompt-128k.txt   # a >32K-token prompt
+    zn gen --model M --prompt-file $P --max-tokens 256     # default: no lazy grant
+    ZINC_LONG_KEYS=1 zn gen --model M --prompt-file $P --max-tokens 256
+    # read decode tok/s past 32K and VRAM (expert cache shrink); keep the default off
+    # unless the grant is faster and the cache loss is worth it. `ZINC_IDX_KEYS=0`
+    # additionally drops keys-only layers (the old split) for the same command.
 
 ## Prefill, a layer and a 2048-token chunk, ms
 

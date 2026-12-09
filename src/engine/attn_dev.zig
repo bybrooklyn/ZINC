@@ -92,8 +92,11 @@ pub var long_keys: usize = 0;
 pub var vram_keep: usize = 256 << 20;
 /// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
 pub var idx_fp8 = false;
-/// Keys-only layers when whole ones do not fit (ZINC_IDX_KEYS=0: off, those on the CPU).
+/// Keys-only layers when whole ones do not fit (ZINC_IDX_KEYS=0 at use: off, those on the CPU).
 pub var keys_mode = true;
+/// The lazy long grant (needLong): ON when the plan sets it (ZINC_LONG_KEYS=1; a plan with
+/// --long-reserve already reserved the keys). Off by default until measured on the real model.
+pub var long_on = false;
 /// Selections made by pick (tests check the path ran).
 pub var picks: usize = 0;
 /// The mirror's VRAM budget in place of free - vram_keep (tests).
@@ -291,7 +294,7 @@ pub const AttnDev = struct {
 
     /// Whether n tokens want the long grant the mirror has not taken (and the plan lacks).
     pub fn needLong(a: *const AttnDev, n: usize) bool {
-        return n > long_from and a.keys_ok and long_keys > a.long_held and long_keys > plan_grant and a.limit >= long_keys;
+        return long_on and n > long_from and a.keys_ok and long_keys > a.long_held and long_keys > plan_grant and a.limit >= long_keys;
     }
 
     /// A long context's grant: the adaptive planner frees cache VRAM for long_keys first.

@@ -114,6 +114,7 @@ pub const Dev = struct {
     ad: ?*attn_dev.AttnDev = null, // made at the first step with gpu_attn
     ad_failed: bool = false,
     ad_cap: ?usize = null, // the mirror's AttnDev.own_cap
+    ad_no_keys: bool = false, // an MTP head's mirror: no keys-only layers, no long grant (mtp.zig)
     want_streams: bool = false, // step leaves the final streams in st.streams
     bank: usize = 0, // graph banks of its steps (Gpu.stepBeginAt): bank, bank + 1
     vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
@@ -168,6 +169,8 @@ pub const Dev = struct {
         d.scr_cap = 0;
         d.ad = null;
         d.ad_failed = false;
+        d.ad_cap = null;
+        d.ad_no_keys = false;
         d.want_streams = false;
         d.bank = 0;
         d.vf = null;
@@ -688,7 +691,10 @@ pub const Dev = struct {
                 d.ad_failed = true;
                 break :blk null;
             };
-            if (d.ad) |a| a.own_cap = d.ad_cap;
+            if (d.ad) |a| {
+                a.own_cap = d.ad_cap;
+                if (d.ad_no_keys) a.keys_ok = false;
+            }
         }
         const a = d.ad orelse return null;
         return if (a.readyFor(st, n)) a else null;

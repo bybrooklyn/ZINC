@@ -128,6 +128,7 @@ pub const Mtp = struct {
             d.ad_cap = p.mtp_cap;
         };
         d.want_streams = true; // chained drafts read them
+        d.ad_no_keys = true; // no keys-only layer, no lazy long grant (nothing releases its grant)
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
         if (self.bp == null) return;

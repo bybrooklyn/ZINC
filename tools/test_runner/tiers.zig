@@ -44,6 +44,9 @@ const gpu = [_][]const u8{
     "engine.round_x_test.",
     "engine.chain_test.",
     "engine.xroute_test.",
+    "engine.split_test.",
+    "engine.needle_test.",
+    "engine.pf_sel_test.",
     // and these tests in mixed files
     "ZINC_PTX=61 loads",
     "on the GPU",

@@ -284,15 +284,19 @@ test "long context's mirror grant: taken through the planner past long_from, bac
     defer t.deinit();
     defer model_zig.devstep.gpu_attn = false;
     const xpf = @import("xpf.zig");
-    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.max_cap, attn_dev.min_room, xpf.planner };
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.long_on, attn_dev.plan_grant, attn_dev.max_cap, attn_dev.min_room, xpf.planner };
     defer {
         attn_dev.long_from = saved[0];
         attn_dev.long_keys = saved[1];
-        attn_dev.max_cap = saved[2];
-        attn_dev.min_room = saved[3];
-        xpf.planner = saved[4];
+        attn_dev.long_on = saved[2];
+        attn_dev.plan_grant = saved[3];
+        attn_dev.max_cap = saved[4];
+        attn_dev.min_room = saved[5];
+        xpf.planner = saved[6];
     }
     attn_dev.long_from = 16;
+    attn_dev.long_on = true; // the opt-in the plan sets with ZINC_LONG_KEYS=1
+    attn_dev.plan_grant = 0; // the plan itself reserved none
     attn_dev.min_room = 8;
     attn_dev.max_cap = 24; // the short plan: room for 24 tokens
     const m = attn_dev.Dims.of(&t.model.cfg);
@@ -572,23 +576,63 @@ test "ZINC_ATTN_BENCH=1: GPU attention a layer at 100K tokens, BF16 vs NVFP4 KV,
 }
 
 test "the long grant is asked per mirror: not by one without keys-only layers, nor past its limit" {
-    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.plan_grant };
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.long_on, attn_dev.plan_grant };
     defer {
         attn_dev.long_from = saved[0];
         attn_dev.long_keys = saved[1];
-        attn_dev.plan_grant = saved[2];
+        attn_dev.long_on = saved[2];
+        attn_dev.plan_grant = saved[3];
     }
     attn_dev.long_from = 100;
     attn_dev.long_keys = 1000;
+    attn_dev.long_on = true;
     attn_dev.plan_grant = 0;
     var a: attn_dev.AttnDev = undefined;
     a.long_held = 0;
     a.keys_ok = true;
     a.limit = 5000;
     try testing.expect(a.needLong(200) and !a.needLong(50));
-    a.keys_ok = false; // batch_dev's mirrors
+    attn_dev.long_on = false; // the default (opt-in until measured)
+    try testing.expect(!a.needLong(200));
+    attn_dev.long_on = true;
+    a.keys_ok = false; // batch_dev's and an MTP head's mirrors
     try testing.expect(!a.needLong(200));
     a.keys_ok = true;
     a.limit = 999; // a limit under the grant
     try testing.expect(!a.needLong(200));
+}
+
+test "an MTP head's mirror takes no second long grant (keys_ok off, nothing releases it)" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.long_on, attn_dev.plan_grant, attn_dev.max_cap, attn_dev.min_room };
+    defer {
+        attn_dev.long_from = saved[0];
+        attn_dev.long_keys = saved[1];
+        attn_dev.long_on = saved[2];
+        attn_dev.plan_grant = saved[3];
+        attn_dev.max_cap = saved[4];
+        attn_dev.min_room = saved[5];
+    }
+    attn_dev.long_from = 16;
+    attn_dev.long_on = true;
+    attn_dev.plan_grant = 0;
+    attn_dev.min_room = 8;
+    attn_dev.max_cap = 4096; // the head's own plan (mtp_cap): a whole mirror, no room to grow
+    const m = attn_dev.Dims.of(&t.model.cfg);
+    attn_dev.long_keys = m.shape(false, false).bytes(2, 256);
+    t.dev.ad_no_keys = true; // as mtp.useGpu sets it
+    const V = t.model.cfg.vocab_size;
+    const got = try gpa.alloc(f32, 40 * V);
+    defer gpa.free(got);
+    const takes = attn_dev.AttnDev.long_takes;
+    var long = try t.run(.bf16, true, got); // 40 tokens: past long_from
+    defer long.deinit();
+    const a = t.dev.ad.?;
+    try testing.expect(!a.keys_ok and a.long_held == 0);
+    try testing.expect(attn_dev.AttnDev.long_takes == takes); // no second grant from the expert cache
+    try testing.expect(!t.gpu.failed);
 }

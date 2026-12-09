@@ -95,9 +95,10 @@ fn case(gpu: *Gpu, f: hal.Func, rows: usize, cols: usize, nexp: usize, raw: bool
 }
 
 test "k_tl_gu from page-locked host RAM is the BP3 oracle bit for bit" {
+    if (hal.vulkan() or hal.metal) return @import("../testkit.zig").skip("k_tl_gu is CUDA only (no Vulkan twin)", .{});
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
-    const f = try gpu.func("k_tl_gu");
+    const f = gpu.func("k_tl_gu") catch return error.SkipZigTest;
     try case(gpu, f, 1024, 2048, 3, false, 96, 1); // real gate_up shape
     try case(gpu, f, 40, 256, 2, false, 2, 2); // 5 row tiles: a half item, items > blocks
     try case(gpu, f, 24, 384, 4, true, 3, 3); // raw bits, extreme scales

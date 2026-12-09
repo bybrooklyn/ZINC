@@ -58,11 +58,18 @@ pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer)
     const p = placement.plan(sizesOf(model, placement.experts_file), free_vram, placement.ram_free, placement.want.fromEnv());
     placement.current = p;
     placement.mtp_pending = p.mtp_bytes + p.dflash_bytes;
-    attn_dev.max_cap = if (p.vram != null) p.attn_cap else std.math.maxInt(usize);
-    attn_dev.plan_grant = @intCast(p.attn_bytes);
-    attn_dev.long_keys = @intCast(placement.keysGrant(sizesOf(model, placement.experts_file), p.ctx));
-    // reserved up front (--long-reserve), else what is free at a long prefill (it asks the planner)
-    @import("../engine/pf_attn.zig").PfAttn.gather_vram = if (p.vram != null and p.gather_bytes > 0) p.gather_bytes else null;
+    // With no GPU these stay untouched: there is no mirror to size, and a later CPU run in
+    // the same process (tests) must not inherit a plan's caps.
+    if (p.vram != null) {
+        attn_dev.max_cap = p.attn_cap;
+        attn_dev.plan_grant = @intCast(p.attn_bytes);
+        // the lazy long grant only when asked for (ZINC_LONG_KEYS=1; off by default, unmeasured).
+        // --long-reserve needs none: its keys are in plan_grant, so needLong stays false.
+        const lk = std.c.getenv("ZINC_LONG_KEYS");
+        attn_dev.long_on = lk != null and !std.mem.eql(u8, std.mem.span(lk.?), "0");
+        attn_dev.long_keys = @intCast(placement.keysGrant(sizesOf(model, placement.experts_file), p.ctx));
+        @import("../engine/pf_attn.zig").PfAttn.gather_vram = if (p.gather_bytes > 0) p.gather_bytes else null;
+    }
     try placement.format(p, out);
     try out.flush();
     return p;
@@ -179,4 +186,30 @@ test "plan arguments" {
 test "the MTP head's draft vocabulary rows count in its VRAM (66 MiB for Qwen4's 32K)" {
     try std.testing.expectEqual(@as(u64, 32768 * 2112), draftRows(.{ .vocab_size = 248320, .hidden_size = 2048 }));
     try std.testing.expectEqual(@as(u64, 0), draftRows(.{ .vocab_size = 320, .hidden_size = 64 }));
+}
+
+test "startup with no GPU sets no mirror globals" {
+    const gpa = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const before = .{ attn_dev.max_cap, attn_dev.plan_grant, attn_dev.long_keys, attn_dev.long_on };
+    defer {
+        attn_dev.max_cap = before[0];
+        attn_dev.plan_grant = before[1];
+        attn_dev.long_keys = before[2];
+        attn_dev.long_on = before[3];
+    }
+    const before_g = @import("../engine/pf_attn.zig").PfAttn.gather_vram;
+    defer @import("../engine/pf_attn.zig").PfAttn.gather_vram = before_g;
+    _ = try startup(&model, null, &w); // no VRAM figure: the CPU plan
+    try std.testing.expectEqual(before[0], attn_dev.max_cap);
+    try std.testing.expectEqual(before[1], attn_dev.plan_grant);
+    try std.testing.expectEqual(before[2], attn_dev.long_keys);
+    try std.testing.expectEqual(before[3], attn_dev.long_on);
+    try std.testing.expectEqual(before_g, @import("../engine/pf_attn.zig").PfAttn.gather_vram);
 }
