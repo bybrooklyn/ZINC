@@ -57,6 +57,7 @@ const gpu = [_][]const u8{
     "PTX twin",
     "engine.fused_q_test.",
     "engine.q6_kernel_test.",
+    "engine.q6_dispatch_test.",
     "gpu.vulkan.",
 };
 
