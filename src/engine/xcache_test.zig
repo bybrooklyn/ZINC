@@ -636,3 +636,52 @@ test "route_c: routing, slot lookup and LFU eviction on the GPU match the CPU; f
         try testing.expectEqualSlices(u8, &want, pb[base .. base + rc_slot_bytes]);
     }
 }
+
+test "buildStore: each non-resident layer gets a pinned copy of its experts, the resident layer none" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5f1);
+    const rnd = prng.random();
+    const Mat = @import("mat.zig").Mat;
+    const L = 3;
+    var xg: [L][E]bpx.XMat = undefined;
+    var xd: [L][E]bpx.XMat = undefined;
+    for (0..L) |l| for (0..E) |e| {
+        const wg = try a.alloc(f32, 2 * I * H);
+        for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const wd = try a.alloc(f32, H * I);
+        for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alloc(u16, 2 * I * (H / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alloc(u16, H * (I / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+        xg[l][e] = .ofBp3(.{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null });
+        xd[l][e] = .ofQ4(.{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null });
+    };
+    const bps = [L]?bpx.Layer{ .{ .gu = &xg[0], .dn = &xd[0] }, .{ .gu = &xg[1], .dn = &xd[1] }, .{ .gu = &xg[2], .dn = &xd[2] } };
+    const slot_bytes = xcache.XCache.slotBytes(H, I);
+    const x = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 2 * E * slot_bytes, 8, .{ .res_layers = 1 })).?;
+    defer x.deinit();
+    try x.makeResident(0, bps[0].?);
+    try x.buildStore(gpa, &bps);
+    try testing.expectEqual(@as(?u64, null), x.storeDev(0));
+    const d1 = x.storeDev(1) orelse return error.TestUnexpectedNull;
+    const d2 = x.storeDev(2) orelse return error.TestUnexpectedNull;
+    try testing.expectEqual(@as(u64, E * slot_bytes), d2 - d1);
+    const host: [*]const u8 = @ptrCast(x.store.host_ptr.?);
+    const want = try a.alloc(u8, slot_bytes);
+    for ([_]usize{ 1, 2 }) |li| {
+        for (0..E) |e| {
+            x.convert(&xg[li][e], &xd[li][e], want);
+            const off = ((li - 1) * E + e) * slot_bytes;
+            try testing.expectEqualSlices(u8, want, host[off..][0..slot_bytes]);
+        }
+    }
+    try testing.expect(std.mem.indexOfNone(u8, want, &.{0}) != null);
+}

@@ -76,6 +76,10 @@ pub const XCache = struct {
     yg: Ptr, // [H] f32
     rowbuf: []u8, // [fills a token][slot_bytes], page-locked if it can be (async uploads)
     pin: hal.HostRing = .{},
+    /// Pinned host copies of the non-resident layers' experts (buildStore): store index s of
+    /// layer li holds its experts at (s * experts + e) * slot_bytes; store_layer[li] is s, or -1.
+    store: hal.HostRing = .{},
+    store_layer: []i32 = &.{},
     n_staged: usize = 0, // pending fills converted into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
     k: [5]hal.Func,
@@ -172,7 +176,47 @@ pub const XCache = struct {
             hal.Backend.syncStream(x.gpu.stream) catch {}; // (an upload may still read it)
             hal.Backend.freeHostRing(&x.pin);
         } else x.gpa.free(x.rowbuf);
+        if (x.store.host_ptr != null) {
+            hal.Backend.syncStream(x.gpu.stream) catch {};
+            hal.Backend.freeHostRing(&x.store);
+        }
+        x.gpa.free(x.store_layer);
         x.gpa.destroy(x);
+    }
+
+    /// Pinned host copies (GPU-readable) of every expert of each non-resident layer that has
+    /// weights in layers: one store index per such layer, in layer order.
+    pub fn buildStore(x: *XCache, gpa: std.mem.Allocator, layers: []const ?bpx.Layer) !void {
+        _ = gpa; // store_layer is freed with x.gpa in deinit
+        const sl = try x.gpa.alloc(i32, x.layers);
+        errdefer x.gpa.free(sl);
+        var n: i32 = 0;
+        for (sl, 0..) |*v, li| {
+            v.* = -1;
+            if (!x.resident(li) and li < layers.len and layers[li] != null) {
+                v.* = n;
+                n += 1;
+            }
+        }
+        if (n > 0) x.store = try hal.Backend.allocHostRing(@as(usize, @intCast(n)) * x.experts * x.slot_bytes);
+        x.store_layer = sl;
+        if (n == 0) return;
+        const host: [*]u8 = @ptrCast(x.store.host_ptr.?);
+        for (sl, 0..) |s, li| {
+            if (s < 0) continue;
+            const bp = layers[li].?;
+            for (0..x.experts) |e| {
+                const off = (@as(usize, @intCast(s)) * x.experts + e) * x.slot_bytes;
+                x.convert(&bp.gu[e], &bp.dn[e], host[off..][0..x.slot_bytes]);
+            }
+        }
+    }
+
+    /// Device address of layer li's first expert in the store; null if li has no store copy.
+    pub fn storeDev(x: *const XCache, li: usize) ?u64 {
+        if (li >= x.store_layer.len or x.store_layer[li] < 0) return null;
+        const s: usize = @intCast(x.store_layer[li]);
+        return x.store.dev_ptr + s * x.experts * x.slot_bytes;
     }
 
     /// Every expert of layer li in VRAM, indexed by expert: no lookups, fills or CPU work.
