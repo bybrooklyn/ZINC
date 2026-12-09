@@ -1305,7 +1305,7 @@ extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned ch
 #pragma unroll
     for (unsigned k = 0; k < 4; k++) {
         const unsigned char *row = w + (size_t)(k * H + base + rr) * RB;
-#if defined(__clang__) && !defined(ZINC_HIP) // the sm_61 build has no __ldcs(int4 *)
+#if defined(__clang__) || defined(ZINC_HIP) // no __ldcs(int4 *): clang's sm_61 libdevice, ROCm
         v[k] = ((const int4 *)row)[t];
 #else
         v[k] = __ldcs(((const int4 *)row) + t);
