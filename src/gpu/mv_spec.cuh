@@ -289,3 +289,24 @@ MVS_B(512, 4) MVS_B(512, 8) MVS_B(512, 16) MVS_B(512, 32) MVS_B(512, 64)
 MVS_B(2048, 16) MVS_B(2048, 32) MVS_B(2048, 64) MVS_B(2048, 128) MVS_B(2048, 256)
 MVS_B(4096, 32) MVS_B(4096, 64) MVS_B(4096, 128) MVS_B(4096, 256)
 MVS_B(8192, 64) MVS_B(8192, 128) MVS_B(8192, 256)
+
+// k_q6_unpack: q6g rows to the int8 rows uploadQ8 makes (the codes, the f16 scales, zero padding),
+// one block a row; the int8 GEMMs then read a q6 weight through a scratch copy
+extern "C" __global__ void __launch_bounds__(256) k_q6_unpack(const unsigned char *src, unsigned char *dst, unsigned rows, unsigned cols) {
+    const size_t rb6 = ((size_t)cols / 4 * 3 + cols / 32 + 15) & ~(size_t)15;
+    const size_t rb8 = ((size_t)cols + cols / 32 + 15) & ~(size_t)15;
+    if (blockIdx.x >= rows) return;
+    const unsigned char *s = src + blockIdx.x * rb6;
+    unsigned char *d = dst + blockIdx.x * rb8;
+    for (unsigned j = threadIdx.x; j < cols / 16; j += blockDim.x) ((int4 *)d)[j] = q6Unpack16((const unsigned *)(s + 12 * (size_t)j));
+    const unsigned ns = cols / 64;
+    for (unsigned j = threadIdx.x; j < ns; j += blockDim.x) ((unsigned short *)(d + cols))[j] = ((const unsigned short *)(s + cols / 4 * 3))[j];
+    for (size_t j = cols + 2 * (size_t)ns + threadIdx.x; j < rb8; j += blockDim.x) d[j] = 0;
+}
+
+// k_rows_scatter: a [n][crows] block of outputs into columns r0.. of a [n][rows] matrix
+extern "C" __global__ void __launch_bounds__(256) k_rows_scatter(const float *src, float *dst, unsigned crows, unsigned rows, unsigned r0, unsigned n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)n * crows) return;
+    dst[(i / crows) * rows + r0 + i % crows] = src[i];
+}
