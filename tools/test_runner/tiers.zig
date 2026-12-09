@@ -56,6 +56,7 @@ const gpu = [_][]const u8{
     "bitplane head experts",
     "PTX twin",
     "engine.fused_q_test.",
+    "engine.q6_kernel_test.",
     "gpu.vulkan.",
 };
 

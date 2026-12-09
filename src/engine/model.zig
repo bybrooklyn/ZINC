@@ -528,6 +528,7 @@ test {
     _ = @import("qch_dev.zig");
     _ = @import("qch_dev_test.zig");
     _ = @import("fused_q_test.zig");
+    _ = @import("q6_kernel_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
