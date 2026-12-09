@@ -47,7 +47,7 @@ pub const XRoute = struct {
     // loop: the whole layer on the GPU
     kl: hal.Func = null, // k_xloop_route
     htab: hal.DevPtr = 0, // [L][E][4] u64: an expert's gate_up tiles, scales, down tiles, scales (mapped)
-    mapped: []bool = &.{}, // [L] htab holds the layer
+    mapped: []usize = &.{}, // [L] the layer's first tiles' address when htab took it, 0: not yet
     regs: std.ArrayList([2]usize) = .empty, // page ranges page-locked here, by address
     ent: hal.DevPtr = 0, // [8][4] u64 the entries' addresses | cnt u32 (16 bytes) | w [8] f32
     q: []Pend = &.{}, // the layers queued this step, in order (finish counts their logs)
@@ -68,8 +68,8 @@ pub const XRoute = struct {
         x.rows = try B.allocHostRing(8 * hidden * 4);
         x.map = try gpu.allocF32(layers * experts);
         x.st = try gpu.allocF32(1);
-        x.mapped = try gpa.alloc(bool, layers);
-        @memset(x.mapped, false);
+        x.mapped = try gpa.alloc(usize, layers);
+        @memset(x.mapped, 0);
         x.q = try gpa.alloc(Pend, layers);
         return x;
     }
@@ -78,7 +78,7 @@ pub const XRoute = struct {
         x.release(gpu);
         for ([_]*hal.HostRing{ &x.ring, &x.mirror, &x.rows }) |r| if (r.host_ptr != null) B.freeHostRing(r);
         for ([_]hal.DevPtr{ x.map, x.st, x.htab, x.ent }) |p| if (p != 0) gpu.freeDev(p);
-        for (x.regs.items) |r| B.hostUnregister(@as([*]const u8, @ptrFromInt(r[0]))[0 .. r[1] - r[0]]);
+        x.unlock();
         x.regs.deinit(x.gpa);
         x.gpa.free(x.mapped);
         x.gpa.free(x.q);
@@ -128,17 +128,28 @@ pub const XRoute = struct {
     /// still moving into RAM (warm.zig, xtier). Outside any graph segment.
     pub fn mapLayers(x: *XRoute, gpu: *Gpu, xc: *const XCache, model: anytype) !bool {
         var todo = false;
-        for (model.layers, 0..) |*l, li| todo = todo or (!x.mapped[li] and cached(xc, li, l.moe.bp));
+        var moved = false; // experts attached again since: the old ranges go, every layer anew
+        for (model.layers, 0..) |*l, li| if (cached(xc, li, l.moe.bp)) {
+            const a = @intFromPtr(l.moe.bp.?.gu[0].data);
+            todo = todo or x.mapped[li] != a;
+            moved = moved or (x.mapped[li] != 0 and x.mapped[li] != a);
+        };
         if (!todo) return true;
         if (@import("warm.zig").pinUnsafe()) return false;
+        if (moved) {
+            try B.syncStream(gpu.stream);
+            x.unlock();
+            @memset(x.mapped, 0);
+        }
         if (x.kl == null) x.kl = try gpu.func("k_xloop_route");
         if (x.htab == 0) x.htab = try gpu.allocF32(x.layers * x.experts * 8);
         if (x.ent == 0) x.ent = try gpu.allocF32(64 + 4 + 8);
         const tab = try x.gpa.alloc(u64, x.experts * 4);
         defer x.gpa.free(tab);
         for (model.layers, 0..) |*l, li| {
-            if (x.mapped[li] or !cached(xc, li, l.moe.bp)) continue;
+            if (!cached(xc, li, l.moe.bp)) continue;
             const bp = l.moe.bp.?;
+            if (x.mapped[li] == @intFromPtr(bp.gu[0].data)) continue;
             if (bp.gu.len != x.experts or bp.dn.len != x.experts) return error.XLoopExperts;
             var lo: usize = std.math.maxInt(usize);
             var hi: usize = 0;
@@ -154,16 +165,22 @@ pub const XRoute = struct {
             };
             try x.lock(lo, hi);
             try B.upload(x.htab + li * x.experts * 32, std.mem.sliceAsBytes(tab), gpu.stream);
-            x.mapped[li] = true;
+            x.mapped[li] = @intFromPtr(bp.gu[0].data);
         }
         try B.syncStream(gpu.stream); // (tab is freed)
         return true;
     }
 
+    /// Every range lock page-locked, unlocked.
+    fn unlock(x: *XRoute) void {
+        for (x.regs.items) |r| B.hostUnregister(@as([*]const u8, @ptrFromInt(r[0]))[0 .. r[1] - r[0]]);
+        x.regs.clearRetainingCapacity();
+    }
+
     /// A layer whose experts the loop reads (a cache layer, not a resident one).
     fn cached(xc: *const XCache, li: usize, bp: anytype) bool {
         const b = bp orelse return false;
-        return !xc.resident(li) and @import("bpx.zig").cacheable(b);
+        return !xc.resident(li) and b.gu.len > 0 and @import("bpx.zig").cacheable(b);
     }
 
     /// Page-lock and map [lo, hi) where no range of ours has: the kernels read it at the
