@@ -29,6 +29,10 @@ pub const HostRing = extern struct {
     bytes: usize = 0,
 };
 
+/// Existing host memory a kernel can read (hostMap): its device address; owned when the
+/// mapping page-locked it (hostUnregister frees it), else it lay in a range locked already.
+pub const HostMap = struct { dev: DevPtr, owned: bool };
+
 extern "c" fn zinc_cuda_init(device_ordinal: c_int) bool;
 extern "c" fn zinc_cuda_device_count() c_int;
 extern "c" fn zinc_cuda_set_device(device_ordinal: c_int) bool;
@@ -63,6 +67,7 @@ extern "c" fn zinc_cuda_event_sync(e: Event) bool;
 extern "c" fn zinc_cuda_stream_wait_event(s: Stream, e: Event) bool;
 extern "c" fn zinc_cuda_host_register(p: *const anyopaque, bytes: usize) bool;
 extern "c" fn zinc_cuda_host_unregister(p: *const anyopaque) void;
+extern "c" fn zinc_cuda_host_map(p: *const anyopaque, bytes: usize, owned: *bool) u64;
 extern "c" fn zinc_cuda_host_ring_alloc(bytes: usize, out: *HostRing) bool;
 extern "c" fn zinc_cuda_host_ring_free(ring: *HostRing) void;
 extern "c" fn zinc_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
@@ -242,6 +247,13 @@ const Dispatch = struct {
     pub fn hostUnregister(p: []const u8) void {
         if (vulkan()) Vk.hostUnregister(p) else Cuda.hostUnregister(p);
     }
+    /// Page-lock p and map it so kernels read it at the returned device address (CUDA only;
+    /// owned: free with hostUnregister; else it lay in a range page-locked already). null:
+    /// not mapped, the caller keeps to VRAM.
+    pub fn hostMap(p: []const u8) ?HostMap {
+        if (vulkan() or hip or metal) return null;
+        return Cuda.hostMap(p);
+    }
     pub fn allocHostRing(bytes: usize) !HostRing {
         return if (vulkan()) Vk.allocHostRing(bytes) else Cuda.allocHostRing(bytes);
     }
@@ -405,6 +417,13 @@ const Cuda = struct {
     }
     pub fn hostUnregister(p: []const u8) void {
         c("host_unregister")(p.ptr);
+    }
+    /// Page-lock p and map it into the device address space: the address kernels read it
+    /// at, or null (CUDA's cuMemHostRegister with DEVICEMAP).
+    pub fn hostMap(p: []const u8) ?HostMap {
+        var owned = false;
+        const d = zinc_cuda_host_map(p.ptr, p.len, &owned);
+        return if (d != 0) .{ .dev = d, .owned = owned } else null;
     }
     pub fn allocHostRing(bytes: usize) !HostRing {
         var r = HostRing{};

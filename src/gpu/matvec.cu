@@ -1098,6 +1098,74 @@ extern "C" __global__ void k_xland(const unsigned *st, const volatile unsigned *
     y[i] = s;
 }
 
+// Decode routing for a cached layer run wholly on the GPU (ZINC_GPU_LOOP), one warp:
+// ad_route, then each of the k experts' matrices in route order: a hit's in its slot (pool +
+// slot * stride + the slot's offsets o0..o3), a miss's in scratch slot t (sbytes apart),
+// where k_xloop_copy brings it from the mapped experts file (src [8][4] its regions there,
+// from htab [E][4]: gate_up tiles, scales, down tiles, scales; 0 for a hit). ent [8][4],
+// cnt[0] = k, w [8] the weights; to mapped host memory the log [ids 8 | wts 8 | hit mask |
+// k] for the host's counts, then *flag = 1 (all hit) or 2. Nothing waits for the host.
+extern "C" __global__ void k_xloop_route(const float *l, unsigned E, unsigned k, unsigned norm, const unsigned *map,
+                                         const unsigned long long *htab, unsigned long long pool, unsigned long long stride,
+                                         unsigned long long o0, unsigned long long o1, unsigned long long o2,
+                                         unsigned long long o3, unsigned long long *ent, unsigned *cnt, float *w,
+                                         unsigned *log, volatile unsigned *flag, unsigned long long scratch,
+                                         unsigned long long sbytes, unsigned long long *src) {
+    __shared__ unsigned sel[8];
+    __shared__ float wv[8];
+    unsigned t = threadIdx.x;
+    ad_route(l, E, k, norm, sel, wv);
+    __syncwarp();
+    unsigned e = t < k ? sel[t] : 0, s = t < k ? map[e] : ~0u;
+    unsigned mask = __ballot_sync(0xffffffffu, s != ~0u);
+    if (t < k) {
+        unsigned long long *q = ent + 4 * t;
+        if (s != ~0u) {
+            unsigned long long b = pool + (unsigned long long)s * stride;
+            q[0] = b + o0, q[1] = b + o1, q[2] = b + o2, q[3] = b + o3;
+            src[4 * t] = 0;
+        } else {
+            const unsigned long long *h = htab + 4 * (size_t)e;
+            unsigned long long b = scratch + t * sbytes;
+            q[0] = b + o0, q[1] = b + o1, q[2] = b + o2, q[3] = b + o3;
+            src[4 * t] = h[0], src[4 * t + 1] = h[1], src[4 * t + 2] = h[2], src[4 * t + 3] = h[3];
+        }
+        w[t] = wv[t];
+        log[t] = e, log[8 + t] = __float_as_uint(wv[t]);
+    }
+    if (t == 0) cnt[0] = k, log[16] = mask, log[17] = k;
+    if (t >= k && t < 8) src[4 * t] = 0;
+    __threadfence_system();
+    __syncwarp();
+    if (t == 0) *flag = mask == (1u << k) - 1 ? 1 : 2;
+}
+
+// k_xloop_route's misses into their scratch slots (src [8][4]: an entry's four regions in
+// mapped host memory, 0 for a hit): n0..n3 bytes each to slot t + o0..o3, read once over
+// the bus in whole lines (grid.y: the entry).
+extern "C" __global__ void k_xloop_copy(const unsigned long long *src, unsigned char *scratch, unsigned long long sbytes,
+                                        unsigned long long o0, unsigned long long o1, unsigned long long o2,
+                                        unsigned long long o3, unsigned n0, unsigned n1, unsigned n2, unsigned n3) {
+    unsigned t = blockIdx.y;
+    if (src[4 * t] == 0) return;
+    unsigned long long off[4] = {o0, o1, o2, o3};
+    unsigned n[4] = {n0, n1, n2, n3};
+    size_t i0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x, step = (size_t)gridDim.x * blockDim.x;
+    for (int j = 0; j < 4; j++) {
+        const unsigned char *a = (const unsigned char *)src[4 * t + j];
+        unsigned char *b = scratch + t * sbytes + off[j];
+        if ((((size_t)a | n[j]) & 15) == 0) {
+            const uint4 *a4 = (const uint4 *)a;
+            uint4 *b4 = (uint4 *)b;
+            for (size_t i = i0; i < n[j] / 16; i += step) b4[i] = a4[i];
+        } else {
+            const unsigned short *a2 = (const unsigned short *)a; // (scales: 2-byte aligned)
+            unsigned short *b2 = (unsigned short *)b;
+            for (size_t i = i0; i < n[j] / 2; i += step) b2[i] = a2[i];
+        }
+    }
+}
+
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
