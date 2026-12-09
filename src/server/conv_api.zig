@@ -94,11 +94,8 @@ pub fn param(a: std.mem.Allocator, query: []const u8, name: []const u8) ![]const
         var out: std.ArrayList(u8) = .empty;
         var i: usize = 0;
         while (i < raw.len) : (i += 1) {
-            if (raw[i] == '+') try out.append(a, ' ') else if (raw[i] == '%' and i + 2 < raw.len) {
-                const b = std.fmt.parseInt(u8, raw[i + 1 .. i + 3], 16) catch {
-                    try out.append(a, '%');
-                    continue;
-                };
+            if (raw[i] == '+') try out.append(a, ' ') else if (raw[i] == '%' and i + 2 < raw.len and std.ascii.isHex(raw[i + 1]) and std.ascii.isHex(raw[i + 2])) {
+                const b = std.fmt.parseInt(u8, raw[i + 1 .. i + 3], 16) catch unreachable;
                 try out.append(a, b);
                 i += 2;
             } else try out.append(a, raw[i]);
@@ -117,4 +114,14 @@ test "query parameters decode" {
     try std.testing.expectEqualStrings("a%", try param(a, "q=a%", "q"));
     try std.testing.expectEqualStrings("abc", split("/zinc/conversations/abc/export").?.id);
     try std.testing.expect(split("/zinc/conversation") == null);
+}
+
+test "query parameters: a sign is not a hex digit in a percent escape" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("% 4", try param(a, "q=%+4", "q"));
+    try std.testing.expectEqualStrings("%-0", try param(a, "q=%-0", "q"));
+    try std.testing.expectEqualStrings("aA", try param(a, "q=a%41", "q"));
+    try std.testing.expectEqualStrings("+", try param(a, "q=%2B", "q"));
 }
