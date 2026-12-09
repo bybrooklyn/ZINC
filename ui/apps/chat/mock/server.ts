@@ -26,6 +26,7 @@ const convs = new Map<string, Conv>();
 const files = new Map<string, { name: string; type: string; data: Uint8Array }>();
 const approvals = new Map<string, (d: string) => void>();
 const stopped = new Set<string>();
+const answerNow = new Set<string>();
 const always = new Set<string>();
 let settings = {
 	instructions: '',
@@ -129,6 +130,7 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 				try {
 					for (const w of THINK.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
+						if (answerNow.has(cid)) break; // answer now: skip the rest of the thinking
 						msg.reasoning += w;
 						delta({ reasoning_content: w });
 						await sleep(THINK_MS);
@@ -142,6 +144,7 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 					const answer = (wantSettings as { rich?: unknown } | undefined)?.rich === true ? RICH : /show the images/i.test(user) ? IMAGES : ANSWER;
 					for (const w of answer.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
+						answerNow.delete(cid);
 						msg.content += w;
 						delta({ content: w });
 						await sleep(15);
@@ -273,6 +276,10 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 	if (sub === 'stop') {
 		stopped.add(conv.id);
 		return J({ ok: true });
+	}
+	if (sub === 'answer-now') {
+		answerNow.add(conv.id);
+		return J({ answer_now: true });
 	}
 	if (sub === 'export') {
 		if (url.searchParams.get('format') === 'md')

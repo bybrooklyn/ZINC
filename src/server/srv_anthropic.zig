@@ -162,6 +162,7 @@ pub const Out = struct {
                 if (!seen) try o.use(s.id, s.name, s.args);
                 try o.whole(try o.result(s));
             },
+            .answer_now => {},
             .client_call => |c| {
                 try o.close();
                 const id = try std.fmt.allocPrint(o.a(), "toolu_zinc_{x}_{d}", .{ o.id, o.index() });
