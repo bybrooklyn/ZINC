@@ -290,12 +290,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 }
 
 fn streamRam(c: *const engine.Config, threads: usize) u64 {
-    // 65536 spilled-walk head + per-expert Grams [E][H^2 + I^2] + layer average +
-    // 8 workers' weight/codes/quant buffers; independent of the token count.
+    // 65536 spilled-walk head (in RAM; past it the streams spill under --stream DIR)
+    // + per-expert Grams [E][H^2 + I^2] + layer average + a bounded 256-row flush
+    // scratch, workers' weight/codes/quant buffers, and chunk/state scratch. The
+    // streamed peak does not grow with --tokens; the spill file on disk does
+    // (~32 KiB/token on the real model: H*hc*4 B, docs/04). Modelled, not measured.
     const head: u64 = 65536 * c.hidden_size * c.hc_count * 4;
     const grams: u64 = @intCast(c.num_experts * (c.hidden_size * c.hidden_size + c.moe_inter * c.moe_inter) * 4);
     const worker: u64 = @intCast(@min(threads, 8) * (8 * c.moe_inter * c.hidden_size * 4 + 4 * c.hidden_size * c.moe_inter));
-    return head + grams + c.hidden_size * c.hidden_size * 4 + worker + c.hidden_size * c.hc_count * 1024;
+    return head + grams + c.hidden_size * c.hidden_size * 4 + worker + c.hidden_size * c.hc_count * 1024 + 256 * (c.hidden_size + c.moe_inter) * 4;
 }
 
 fn secs(io: std.Io, t0: std.Io.Timestamp) f64 {

@@ -146,59 +146,68 @@ pub const Collector = struct {
     }
 };
 
-/// Mean of x x^T over the rows of all parts (lower triangle), across the pool.
+/// Mean of x x^T over the rows of all parts (lower triangle). The parts' Grams are
+/// computed in waves across the pool but summed in part order, so the result is
+/// bit-identical one part at a time; a 256-row part's Gram is one gemm k-block.
 pub fn avgGram(gpa: std.mem.Allocator, pool: ?*Pool, parts: []const []const f32, d: usize) ![]f32 {
     const T = 8;
     const Job = struct {
         parts: []const []const f32,
         d: usize,
+        base: usize = 0,
         part: [T][]f32,
         xt: [T][]f32,
         fn work(p: *anyopaque, g: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            var i = g;
-            while (i < j.parts.len) : (i += T) {
-                const x = j.parts[i];
-                const n = x.len / j.d;
-                if (n == 0) continue;
-                for (0..n) |t| for (0..j.d) |c| {
-                    j.xt[g][c * n + t] = x[t * j.d + c];
-                };
-                @import("linalg.zig").gemmLower(j.d, n, 1, j.xt[g].ptr, n, x.ptr, j.d, j.part[g].ptr, j.d);
-            }
+            const x = j.parts[j.base + g];
+            const n = x.len / j.d;
+            if (n == 0) return;
+            @import("gptq.zig").gram(x, n, j.d, j.xt[g][0 .. j.d * n], j.part[g]);
         }
     };
     var job: Job = .{ .parts = parts, .d = d, .part = undefined, .xt = undefined };
     var most: usize = 0;
     var rows: usize = 0;
     for (parts) |x| {
-        most = @max(most, x.len);
+        most = @max(most, x.len / d);
         rows += x.len / d;
     }
-    const buf = try gpa.alloc(f32, T * (d * d + most));
+    const buf = try gpa.alloc(f32, T * (d * d + d * @max(most, 1)));
     defer gpa.free(buf);
     @memset(buf, 0);
     for (0..T) |g| {
-        job.part[g] = buf[g * d * d ..][0 .. d * d];
-        job.xt[g] = buf[T * d * d + g * most ..][0..most];
+        job.part[g] = buf[g * (d * d + d * @max(most, 1)) ..][0 .. d * d];
+        job.xt[g] = buf[g * (d * d + d * @max(most, 1)) + d * d ..][0 .. d * @max(most, 1)];
     }
-    if (pool) |p| p.run(T, &job, Job.work) else for (0..T) |g| Job.work(&job, g);
     const out = try gpa.alloc(f32, d * d);
     @memset(out, 0);
-    for (0..T) |g| for (out, job.part[g]) |*o, v| {
-        o.* += v;
-    };
+    var base: usize = 0;
+    while (base < parts.len) : (base += T) {
+        const cnt = @min(T, parts.len - base);
+        job.base = base;
+        if (pool) |p| p.run(cnt, &job, Job.work) else for (0..cnt) |g| Job.work(&job, g);
+        for (0..cnt) |g| for (out, job.part[g]) |*o, v| {
+            o.* += v;
+        };
+    }
     const inv: f32 = 1 / @as(f32, @floatFromInt(@max(1, rows)));
     for (out) |*o| o.* *= inv;
     return out;
 }
 
-/// avgGram of the rows of x [n x d], cut in 64 slices.
+/// avgGram of the rows of x [n x d] in 256-row blocks (gemm's k-block), summed in
+/// order: bit-identical to StreamH's iall accumulation over the same rows.
 pub fn avgRows(gpa: std.mem.Allocator, pool: ?*Pool, x: []const f32, d: usize) ![]f32 {
-    var parts: [64][]const f32 = undefined;
     const n = x.len / d;
-    for (&parts, 0..) |*p, i| p.* = x[i * n / 64 * d .. (i + 1) * n / 64 * d];
-    return avgGram(gpa, pool, &parts, d);
+    const nb = (n + 255) / 256;
+    const parts = try gpa.alloc([]const f32, @max(nb, 1));
+    defer gpa.free(parts);
+    for (0..@max(nb, 1)) |i| {
+        const lo = @min(i * 256, n);
+        const hi = @min((i + 1) * 256, n);
+        parts[i] = x[lo * d .. hi * d];
+    }
+    return avgGram(gpa, pool, parts[0..@max(nb, 1)], d);
 }
 
 /// H for inputs x [n x d] (lower), blended with the layer average; xt gets X^T.
@@ -413,8 +422,12 @@ pub fn whole(o: Options) bool {
 }
 
 /// Per-expert Hessians streamed during the walk: each expert's rows are buffered and
-/// flushed into its summed Gram every 256 rows (gemm's k-block, so the sums are
-/// bit-identical to one Gram over all rows). Past `cap` an expert, later rows drop out.
+/// flushed into its summed Gram every exactly 256 rows (gemm's k-block, so the sums
+/// are bit-identical to one Gram over all rows, whatever the hook's chunk sizes).
+/// Past `cap` an expert, later rows drop out. With a rotation (`rot_gu`/`rot_dn`) the
+/// rows are rotated as they arrive (R x), so every Gram already is R H R^T -- the same
+/// basis the in-memory path's rotated inputs give -- and the layer averages built from
+/// them rotate with the experts.
 pub const StreamH = struct {
     gpa: std.mem.Allocator,
     H: usize,
@@ -430,6 +443,10 @@ pub const StreamH = struct {
     ba: []std.ArrayList(f32),
     cap: usize = 0,
     failed: bool = false,
+    /// Rotation signs for gate_up/down inputs (owned by the fill loop), or null.
+    rot_gu: ?[]const f32 = null,
+    rot_dn: ?[]const f32 = null,
+    toks_buf: std.ArrayList(f32) = .empty,
 
     pub const flush_at = 256;
 
@@ -454,6 +471,7 @@ pub const StreamH = struct {
         s.gpa.free(s.hdn);
         s.gpa.free(s.iall);
         s.iall_buf.deinit(s.gpa);
+        s.toks_buf.deinit(s.gpa);
         for (s.bp, s.ba) |*a, *b| {
             a.deinit(s.gpa);
             b.deinit(s.gpa);
@@ -469,6 +487,7 @@ pub const StreamH = struct {
         @memset(s.iall, 0);
         s.iall_buf.clearRetainingCapacity();
         s.iall_n = 0;
+        s.toks_buf.clearRetainingCapacity();
         for (s.bp, s.ba) |*a, *b| {
             a.clearRetainingCapacity();
             b.clearRetainingCapacity();
@@ -481,21 +500,47 @@ pub const StreamH = struct {
 
     fn shTokens(ctx: *anyopaque, x: []const f32) void {
         const s: *StreamH = @ptrCast(@alignCast(ctx));
-        s.iall_buf.appendSlice(s.gpa, x) catch {
+        // rotate a copy (R x): the iall average must be in the same basis as the
+        // rotated per-expert Grams, as rotateInputs rotates col.all in memory.
+        const src = if (s.rot_gu) |signs| blk: {
+            s.toks_buf.clearRetainingCapacity();
+            s.toks_buf.appendSlice(s.gpa, x) catch {
+                s.failed = true;
+                return;
+            };
+            rot.rotateRows(signs, s.toks_buf.items);
+            break :blk s.toks_buf.items;
+        } else x;
+        s.iall_buf.appendSlice(s.gpa, src) catch {
             s.failed = true;
             return;
         };
-        s.iall_n += x.len / s.H;
-        if (s.iall_buf.items.len / s.H >= flush_at) s.flushIall() catch {
-            s.failed = true;
-        };
+        s.iall_n += src.len / s.H;
+        while (s.iall_buf.items.len / s.H >= flush_at) {
+            _ = s.flushIallBlock() catch {
+                s.failed = true;
+                return;
+            };
+        }
+    }
+
+    fn flushIallBlock(s: *StreamH) !usize {
+        const xt = try s.gpa.alloc(f32, s.H * flush_at);
+        defer s.gpa.free(xt);
+        gptq.gramAdd(s.iall_buf.items[0 .. flush_at * s.H], flush_at, s.H, xt, s.iall, 1);
+        const rest = s.iall_buf.items.len - flush_at * s.H;
+        if (rest > 0) std.mem.copyForwards(f32, s.iall_buf.items[0..rest], s.iall_buf.items[flush_at * s.H ..]);
+        s.iall_buf.shrinkRetainingCapacity(rest);
+        return flush_at;
     }
 
     fn flushIall(s: *StreamH) !void {
+        while (s.iall_buf.items.len / s.H >= flush_at) _ = try s.flushIallBlock();
         if (s.iall_buf.items.len == 0) return;
-        const xt = try s.gpa.alloc(f32, s.H * (@max(s.iall_buf.items.len / s.H, 1)));
+        const n = s.iall_buf.items.len / s.H;
+        const xt = try s.gpa.alloc(f32, s.H * @max(n, 1));
         defer s.gpa.free(xt);
-        gptq.gramAdd(s.iall_buf.items, s.iall_buf.items.len / s.H, s.H, xt, s.iall, 1);
+        gptq.gramAdd(s.iall_buf.items, n, s.H, xt, s.iall, 1);
         s.iall_buf.clearRetainingCapacity();
     }
 
@@ -512,13 +557,44 @@ pub const StreamH = struct {
         const room = if (s.cap == 0) std.math.maxInt(usize) else s.cap - s.counts[e];
         const take = @min(@min(xs.len / s.H, act.len / s.I), room);
         if (take == 0) return;
-        try s.bp[e].appendSlice(s.gpa, xs[0 .. take * s.H]);
-        try s.ba[e].appendSlice(s.gpa, act[0 .. take * s.I]);
+        // rotate copies (R x) so the Grams are R H R^T, matching weights W R^T.
+        // (Rotating the summed H afterwards would differ in rounding from the
+        // in-memory path's rotated rows.)
+        if (s.rot_gu) |signs| {
+            const tmp = try s.gpa.alloc(f32, take * s.H);
+            defer s.gpa.free(tmp);
+            @memcpy(tmp, xs[0 .. take * s.H]);
+            rot.rotateRows(signs, tmp);
+            try s.bp[e].appendSlice(s.gpa, tmp);
+        } else try s.bp[e].appendSlice(s.gpa, xs[0 .. take * s.H]);
+        if (s.rot_dn) |signs| {
+            const tmp = try s.gpa.alloc(f32, take * s.I);
+            defer s.gpa.free(tmp);
+            @memcpy(tmp, act[0 .. take * s.I]);
+            rot.rotateRows(signs, tmp);
+            try s.ba[e].appendSlice(s.gpa, tmp);
+        } else try s.ba[e].appendSlice(s.gpa, act[0 .. take * s.I]);
         s.counts[e] += take;
-        if (s.bp[e].items.len / s.H >= flush_at) try s.flush(e);
+        while (s.bp[e].items.len / s.H >= flush_at) try s.flushBlock(e);
+    }
+
+    fn flushBlock(s: *StreamH, e: usize) !void {
+        const xt = try s.gpa.alloc(f32, s.H * flush_at);
+        defer s.gpa.free(xt);
+        const xt2 = try s.gpa.alloc(f32, s.I * flush_at);
+        defer s.gpa.free(xt2);
+        gptq.gramAdd(s.bp[e].items[0 .. flush_at * s.H], flush_at, s.H, xt, s.hgu[e * s.H * s.H ..][0 .. s.H * s.H], 1);
+        gptq.gramAdd(s.ba[e].items[0 .. flush_at * s.I], flush_at, s.I, xt2, s.hdn[e * s.I * s.I ..][0 .. s.I * s.I], 1);
+        const rest_p = s.bp[e].items.len - flush_at * s.H;
+        if (rest_p > 0) std.mem.copyForwards(f32, s.bp[e].items[0..rest_p], s.bp[e].items[flush_at * s.H ..]);
+        s.bp[e].shrinkRetainingCapacity(rest_p);
+        const rest_a = s.ba[e].items.len - flush_at * s.I;
+        if (rest_a > 0) std.mem.copyForwards(f32, s.ba[e].items[0..rest_a], s.ba[e].items[flush_at * s.I ..]);
+        s.ba[e].shrinkRetainingCapacity(rest_a);
     }
 
     pub fn flush(s: *StreamH, e: usize) !void {
+        while (s.bp[e].items.len / s.H >= flush_at) try s.flushBlock(e);
         if (s.bp[e].items.len == 0) return;
         const xt = try s.gpa.alloc(f32, s.H * @max(s.bp[e].items.len / s.H, 1));
         defer s.gpa.free(xt);
@@ -536,33 +612,9 @@ pub const StreamH = struct {
     }
 };
 
-/// R H R^T (lower triangle), R the orthonormal Hadamard rotation of `signs`.
-fn rotH(gpa: std.mem.Allocator, h: []const f32, d: usize, signs: ?[]const f32) ![]f32 {
-    if (signs == null) return gpa.dupe(f32, h);
-    const s = signs.?;
-    const full = try gpa.alloc(f32, d * d);
-    defer gpa.free(full);
-    @memcpy(full, h);
-    for (0..d) |i| for (0..i) |j| {
-        full[j * d + i] = full[i * d + j];
-    };
-    // Columns: R H, then rows: (R H) R^T; R is symmetric and orthonormal.
-    for (0..d) |j| rot.rotate(s, full[j * d ..][0..d]);
-    // rows via a transpose
-    const t = try gpa.alloc(f32, d * d);
-    defer gpa.free(t);
-    for (0..d) |i| for (0..d) |j| {
-        t[j * d + i] = full[i * d + j];
-    };
-    for (0..d) |j| rot.rotate(s, t[j * d ..][0..d]);
-    const out2 = try gpa.alloc(f32, d * d);
-    for (0..d) |i| for (0..d) |j| {
-        out2[i * d + j] = t[j * d + i];
-    };
-    return out2;
-}
-
-/// One layer's experts from streamed Hessians, into buf. False: a mode that needs
+/// One layer's experts from streamed Hessians, into buf. The Grams are already in the
+/// rotated basis when o.rot_seed is set (StreamH rotates rows on arrival), so only the
+/// weights rotate here; the averages come from those same Grams. False: a mode that needs
 /// raw rows (whole-expert xtune, GPTAQ, tcq3) — the caller used the collector.
 pub fn quantLayerH(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, sh: *StreamH, total: usize, o: Options, target: Target, buf: []u8) !Totals {
     const c = &m.cfg;
@@ -618,8 +670,7 @@ pub fn quantLayerH(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: us
                 defer j.gpa.free(scales);
                 for (0..rows) |r| mat.row(r, w[r * d ..][0..d]);
                 if (j.rot) |r| rot.rotateRows(if (k == 0) r.gu else r.dn, w[0 .. rows * d]);
-                const hsum = try rotH(j.gpa, hs[k], d, if (j.rot) |r| (if (k == 0) r.gu else r.dn) else null);
-                defer j.gpa.free(hsum);
+                const hsum = hs[k];
                 const st = try quantWH(j.gpa, fmt, rows, d, w[0 .. rows * d], j.sh.counts[e], j.avg[k], j.o, hsum, w[rows * d ..], codes, scales);
                 if (k == 0) j.res[e].gate_up = .{ .energy = st[0], .err = st[1] } else j.res[e].down = .{ .energy = st[0], .err = st[1] };
                 if (j.sh.counts[e] < j.o.min_tokens) j.res[e].rtn = 1;
@@ -820,7 +871,7 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 /// and a rerun resumes after the last one.
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
     const streamed = o.stream_dir != null and o.write and o.errors == null and !whole(o) and !o.gptaq;
-    if (o.stream_dir != null and streamed and target == .bpx and (target.bpx.plan.gu[0] == .tcq3 or target.bpx.plan.dn[0] == .tcq3)) return error.TcqNeedsCollector;
+    if (streamed and target == .bpx and target.bpx.plan.trellis(m.cfg.numLayers())) return error.TcqNeedsCollector;
     if (streamed) return fillStreamed(gpa, pool, m, st, ids, o, target, sink, log);
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
     defer walk.deinit();
@@ -880,7 +931,8 @@ fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *Stat
     const io = st.io();
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, o.stream_dir.?);
-    var walk = try Walk.initCap(gpa, m, st, ids, o.window, o.chunk, 65536);
+    // spill under the stream dir (with the checkpoints), never TMPDIR/RAM-disk
+    var walk = try Walk.initCap(gpa, m, st, ids, o.window, o.chunk, 65536, o.stream_dir.?);
     defer walk.deinit();
     walk.dev = o.dev;
     var sh = try StreamH.init(gpa, m, o.cap);
@@ -890,14 +942,17 @@ fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *Stat
     var tot: Totals = .{};
     const saved = st.collect;
     defer st.collect = saved;
-    const seed = ckptSeed(&walk, ids, o);
+    const seed = ckptSeed(m, ids, o, target);
     var li: usize = 0;
-    // resume: replay the walk past checkpointed layers, applying their bytes to sink
+    // resume: walk checkpointed layers with collect off (their streams must advance),
+    // applying their bytes to sink; the first missing layer starts fresh collection.
     while (li < m.layers.len) : (li += 1) {
         const lb = try layerCkpt(gpa, io, o.stream_dir.?, li, seed, target.layerBytes(li));
         if (lb == null) break;
-        defer gpa.free(lb.?);
         try sink.put(target.layerOffset(li), lb.?);
+        gpa.free(lb.?);
+        st.collect = null;
+        try walk.layer(li);
         if (log) |w| {
             try w.print("layer {d}/{d}: resumed from checkpoint\n", .{ li + 1, m.layers.len });
             try w.flush();
@@ -906,6 +961,16 @@ fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *Stat
     for (li..m.layers.len) |l| {
         try shutdown.check();
         sh.clear();
+        var rr: ?rot.Rot = null;
+        if (o.rot_seed) |s| {
+            rr = try rot.Rot.init(gpa, s, l, sh.H, sh.I);
+            sh.rot_gu = rr.?.gu;
+            sh.rot_dn = rr.?.dn;
+        } else {
+            sh.rot_gu = null;
+            sh.rot_dn = null;
+        }
+        defer if (rr) |r| r.deinit(gpa);
         st.collect = sh.hook();
         const t0 = now();
         try walk.layer(l);
@@ -946,19 +1011,48 @@ fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *Stat
     return tot;
 }
 
-/// Identity of a streamed run for its per-layer checkpoints (never reused across inputs).
-fn ckptSeed(walk: *const Walk, ids: []const u32, o: Options) u64 {
+/// Identity of a streamed run for its per-layer checkpoints: the model fingerprint,
+/// the full token ids' hash, the walk shape, every quantizer knob that changes codes,
+/// and the target plan. A checkpoint of a different run never matches this seed.
+fn ckptSeed(m: *const Model, ids: []const u32, o: Options, target: Target) u64 {
     var h = std.hash.Wyhash.init(0x9e37);
+    h.update(std.mem.asBytes(&xfile.fingerprint(m)));
     h.update(std.mem.asBytes(&@as(u64, @intCast(ids.len))));
+    var ih = std.hash.Wyhash.init(0xc0ffee);
+    for (ids) |t| ih.update(std.mem.asBytes(&t));
+    h.update(std.mem.asBytes(&ih.final()));
     h.update(std.mem.asBytes(&@as(u64, @intCast(o.window))));
+    h.update(std.mem.asBytes(&@as(u64, @intCast(o.chunk))));
     h.update(std.mem.asBytes(&@as(u64, @intCast(o.cap))));
     h.update(std.mem.asBytes(&@as(f32, o.damp)));
     h.update(std.mem.asBytes(&@as(f32, o.prior)));
     h.update(std.mem.asBytes(&@as(u64, o.min_tokens)));
     h.update(std.mem.asBytes(&@as(u64, o.rot_seed orelse 0)));
-    for (ids[0..@min(ids.len, 4096)]) |t| h.update(std.mem.asBytes(&t));
-    if (ids.len > 4096) for (ids[ids.len - 4096 ..]) |t| h.update(std.mem.asBytes(&t));
-    _ = walk;
+    h.update(std.mem.asBytes(&@as(u8, o.refine)));
+    h.update(std.mem.asBytes(&@as(u8, @intFromBool(o.scale_tune))));
+    h.update(std.mem.asBytes(&@as(u8, @intFromBool(o.gptaq))));
+    h.update(std.mem.asBytes(&@as(u8, @intFromBool(o.awq))));
+    h.update(std.mem.asBytes(&@as(u8, @backingInt(o.round))));
+    h.update(std.mem.asBytes(&@as(u16, o.iters)));
+    h.update(std.mem.asBytes(&@as(u16, o.batch)));
+    switch (target) {
+        .bpx => |l| {
+            h.update("bpx");
+            for (0..l.layers) |i| {
+                h.update(std.mem.asBytes(&l.plan.gu[i].code()));
+                h.update(std.mem.asBytes(&l.plan.dn[i].code()));
+            }
+        },
+        .xfile => |l| {
+            h.update("xfile");
+            h.update(std.mem.asBytes(&@as(u8, l.gate_up.bits)));
+            h.update(std.mem.asBytes(&@as(u8, l.gate_up.levels)));
+            h.update(std.mem.asBytes(&@as(u16, l.gate_up.group)));
+            h.update(std.mem.asBytes(&@as(u8, l.down.bits)));
+            h.update(std.mem.asBytes(&@as(u8, l.down.levels)));
+            h.update(std.mem.asBytes(&@as(u16, l.down.group)));
+        },
+    }
     return h.final();
 }
 

@@ -112,6 +112,40 @@ test "compile plan: steps, the sensitivity branch, and the comparison" {
     try testing.expect(has_refine);
 }
 
+test "compile defaults: gen_tokens matches its usage text (4096)" {
+    const o: compile.Options = .{ .model = "/m", .experts = "/x/experts.q4x", .work = "/w" };
+    try testing.expectEqual(@as(usize, 4096), o.gen_tokens);
+}
+
+test "plan() does not depend on the cwd's calib/mix" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try a.dupe(u8, buf[0..try tmp.dir.realPath(testing.io, &buf)]);
+    // a fake mix in a temp dir is found when named; absent mix -> null
+    try testing.expect(try compile.mixTextsIn(testing.io, a, try std.fmt.allocPrint(a, "{s}/nope", .{dir})) == null);
+    const mixdir = try std.fmt.allocPrint(a, "{s}/mix", .{dir});
+    try std.Io.Dir.cwd().createDirPath(testing.io, mixdir);
+    for ([_][]const u8{ "prose.txt", "chat.txt", "code.txt", "math.txt", "tools.txt", "multi.txt" }) |n| {
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ mixdir, n }), .data = "x" });
+    }
+    const mt = (try compile.mixTextsIn(testing.io, a, mixdir)).?;
+    try testing.expect(mt.len == 6);
+    // plan() with explicit texts: steps are built from options only
+    const o: compile.Options = .{ .model = "/m", .experts = "/x/experts.q4x", .work = "/w", .texts = &.{"/t.txt"} };
+    const p = try compile.Paths.init(a, o);
+    const l = try compile.plan(a, o, p, false, false, null);
+    try testing.expect(l.len >= 1);
+    var saw_stream = false;
+    for (l[0].argv) |x| if (std.mem.eql(u8, x, "--stream")) {
+        saw_stream = true;
+    };
+    try testing.expect(saw_stream);
+}
+
 test "compile status: every line of the status file is JSON" {
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

@@ -10,6 +10,8 @@ const ecfg = @import("../engine/config.zig");
 pub const calib_text = @embedFile("calib.txt");
 /// The balanced mix at 128K tokens measured best on the real model (docs/04,
 /// night/RESULTS.md H2: prose 0.161 -> 0.145 -> 0.127 over default -> 40K -> 128K).
+/// That is a fetched corpus: the in-repo calib/mix seed is ~40K tokens (MANIFEST.md),
+/// so a default run over it alone reads 40K, not 128K.
 pub const calib_tokens = "131072";
 pub const mix_tokens = "131072";
 /// Shares of --tokens for calib/mix (scripts/recal.sh's weights).

@@ -68,12 +68,14 @@ stay separate — the table is measured, the times below are modelled from H2's 
 
 `zn quant --gptq` (and `scripts/recal.sh`) now stream by default (`--stream DIR`,
 `--no-stream` for the old path; GPTAQ/AWQ/AutoRound/`--errors`/`--probe` still use the
-in-memory walk). Each expert's Hessian `X^T X` is accumulated in 256-row flushes during the
-layer-major walk, the walk's HC streams spill to an unlinked file past 65536 tokens, and
-each finished layer is checkpointed under DIR (a rerun resumes). 256 is `gemm`'s k-block,
-so streamed Grams and codes are bit-identical to the in-memory ones at the same token count
-(tiny-model test: streamed vs in-memory Hessians/codes equal; `--balance` with a cap keeps
-the first rows past the cap instead of evenly spaced ones, so its counts differ).
+in-memory walk). Each expert's Hessian `X^T X` is accumulated in exactly-256-row flushes during the
+layer-major walk, the walk's HC streams spill under `--stream DIR` past 65536 tokens, and
+each finished layer is checkpointed under DIR (a rerun resumes, walking the checkpointed
+layers with collection off so later layers still see the right streams). 256 is `gemm`'s k-block,
+with the layer averages summed in the same 256-row block order over rotated rows, so streamed
+Grams, averages and codes are bit-identical to the in-memory ones at the same token count
+(tiny-model test: streamed vs in-memory Hessians/codes equal, rotated, multi-row chunks;
+`--balance` with a cap keeps the first rows past the cap instead of evenly spaced ones, so its counts differ).
 
 Peak RAM (excluding the mmap'd model itself) is
 
@@ -82,10 +84,14 @@ Peak RAM (excluding the mmap'd model itself) is
 + 8 workers * O(rows*cols) weights/codes + chunk/state scratch
 ```
 
-i.e. for the real model (H=2048, I=512, E=256) about **7 GiB, independent of the token
-count** — the old in-memory form was `n*(H*hc + k*(H+I) + H)*4 B` (~29 GiB at 257K tokens,
-over the 24 GB cap). Corpus disk use grows linearly (~33 MB per 100K tokens of streams,
-per-layer checkpoints sum to the experts-file size).
+Modelled (arithmetic, not measured) for the real model (H=2048, I=512, E=256, hc=4): the head
+is 2.0 GiB and the Grams 4.25 GiB, so ~6.3 GiB plus workers/scratch -- roughly the ~7 GiB
+figure before. RAM no longer grows with the token count, but **disk does**: a token's HC stream
+is H*hc*4 B = 32 KiB, so the spill file (past the 65536-token head) is ~3.3 GB per 100K tokens
+of streams (131072 tokens: 2.0 GiB spilled, 4.0 GiB of streams in all; 512K: 14 GiB spilled).
+The earlier "~33 MB per 100K tokens" understated this by ~100x. Per-layer checkpoints sum to
+the experts-file size. The old in-memory form was `n*(H*hc + k*(H+I) + H)*4 B` (~29 GiB at 257K tokens,
+over the 24 GB cap).
 
 ### Night runs: 256K and 512K tokens (exact commands)
 
@@ -101,8 +107,8 @@ TOKENS=524288 OUT=$HOME/.zinc/models/experts-mix512k.q4x scripts/recal.sh
 
 `recal.sh` quantizes (streamed, resumable under `$WORK/stream`) and gates old vs new against
 `$REFS` (gate-refs-new). Modelled from H2 (128K = 2000 s quant): **256K ≈ 67 min quant +
-~3 min gate, 512K ≈ 133 min quant + ~3 min gate**, both at the same ~7 GiB peak (plus the
-model's streamed pages inside the 26G scope). A killed 512K run resumes from the last
+~3 min gate, 512K ≈ 133 min quant + ~3 min gate**, both at the same modelled ~6–7 GiB RAM peak
+(plus the model's streamed pages inside the 26G scope; disk spill 6 GiB at 256K, 14 GiB at 512K). A killed 512K run resumes from the last
 checkpointed layer.
 
 ## The ladder (S0–S4)

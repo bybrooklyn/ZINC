@@ -1,6 +1,8 @@
 const std = @import("std");
 const testing = std.testing;
 const gl = @import("gptq_layer.zig");
+const rot = @import("rot.zig");
+const rott = @import("rot_test.zig");
 const gptq = @import("gptq.zig");
 const bpx = @import("bpx.zig");
 const bp3 = @import("../quant/bp3.zig");
@@ -333,8 +335,11 @@ test "streamed Hessian matches in-memory: Gram and codes bit-identical; spilled 
     const iall_got = try a.alloc(f32, c.hidden_size * c.hidden_size);
     defer a.free(iall_got);
     for (sh.iall, iall_got) |v, *o| o.* = v / @as(f32, @floatFromInt(hn));
-    // avgRows splits in 64 slices (different k-block sums): equal within ulps, not bits
-    for (iall_ref, iall_got) |r, g| try testing.expectApproxEqAbs(r, g, 1e-5 * (1 + @abs(r)));
+    // avgRows sums 256-row block Grams in order; sh.iall accumulated the same blocks
+    // one gramAdd at a time and is scaled by 1/hn here while avgGram scales by mean:
+    // both are the block sums / hn, bit-identical when hn is a power of two -- 600 is
+    // not, so they agree within ulps (the Grams themselves are bit-identical).
+    for (iall_ref, iall_got) |r, g| try testing.expectApproxEqAbs(r, g, 1e-6 * (1 + @abs(r)));
     // spilled Walk: cap below token count, streams read back equal
     var st = try mz.State.init(a, &model);
     defer st.deinit();
@@ -342,7 +347,7 @@ test "streamed Hessian matches in-memory: Gram and codes bit-identical; spilled 
     const ids = try a.alloc(u32, 300);
     defer a.free(ids);
     for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(c.vocab_size));
-    var wk = try @import("walk.zig").Walk.initCap(a, &model, &st, ids, 128, 50, 37);
+    var wk = try @import("walk.zig").Walk.initCap(a, &model, &st, ids, 128, 50, 37, null);
     defer wk.deinit();
     try testing.expect(wk.spill != null);
     for (0..model.layers.len) |li| try wk.layer(li);
@@ -472,4 +477,218 @@ test "expert-balanced calibration: twice the tokens with a cap raises the rarest
     try testing.expect(lo[1] > lo[0]);
     try testing.expect(kept[1] < 2 * kept[0]); // the common experts stay capped
     for (counts[1]) |n| try testing.expect(n <= 2 * base_tokens / E);
+}
+
+test "StreamH flushes exactly 256 rows regardless of hook chunk sizes" {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(99);
+    var ckpt = mz.Checkpoint.init(a);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(a, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    const c = &model.cfg;
+    var sh = try gl.StreamH.init(a, &model, 0);
+    defer sh.deinit();
+    // feed expert 0 in unaligned bites (1, then 300, then 200): 501 rows total
+    const total: usize = 501;
+    const xs_all = try a.alloc(f32, total * c.hidden_size);
+    defer a.free(xs_all);
+    const act_all = try a.alloc(f32, total * c.moe_inter);
+    defer a.free(act_all);
+    for (xs_all) |*v| v.* = prng.random().floatNorm(f32);
+    for (act_all) |*v| v.* = prng.random().floatNorm(f32);
+    var fed: usize = 0;
+    for ([_]usize{ 1, 300, 200 }) |bite| {
+        try sh.add(0, xs_all[fed * c.hidden_size ..][0 .. bite * c.hidden_size], act_all[fed * c.moe_inter ..][0 .. bite * c.moe_inter]);
+        fed += bite;
+        // after each bite the buffered remainder is < 256 rows (exact-256 flushes)
+        try testing.expect(sh.bp[0].items.len / c.hidden_size < 256);
+        try testing.expect(sh.ba[0].items.len / c.moe_inter < 256);
+    }
+    try sh.flushAll();
+    // reference: one Gram over all rows, and 256-block sums -- must agree bit for bit
+    const xt = try a.alloc(f32, c.hidden_size * total);
+    defer a.free(xt);
+    const href = try a.alloc(f32, c.hidden_size * c.hidden_size);
+    defer a.free(href);
+    gptq.gram(xs_all, total, c.hidden_size, xt, href);
+    try testing.expectEqualSlices(f32, href, sh.hgu[0 .. c.hidden_size * c.hidden_size]);
+    // iall: tokens fed in unaligned bites through the hook
+    var sh2 = try gl.StreamH.init(a, &model, 0);
+    defer sh2.deinit();
+    const hh = sh2.hook();
+    fed = 0;
+    for ([_]usize{ 37, 333, 131 }) |bite| {
+        hh.tokens(hh.ctx, xs_all[fed * c.hidden_size ..][0 .. bite * c.hidden_size]);
+        fed += bite;
+        try testing.expect(sh2.iall_buf.items.len / c.hidden_size < 256);
+    }
+    try sh2.flushAll();
+    const n2 = fed;
+    const xt2 = try a.alloc(f32, c.hidden_size * n2);
+    defer a.free(xt2);
+    const href2 = try a.alloc(f32, c.hidden_size * c.hidden_size);
+    defer a.free(href2);
+    gptq.gram(xs_all[0 .. n2 * c.hidden_size], n2, c.hidden_size, xt2, href2);
+    try testing.expectEqualSlices(f32, href2, sh2.iall);
+}
+
+test "streamed averages are in the rotated basis (StreamH rotates rows on arrival)" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    var ckpt = mz.Checkpoint.init(al);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try rott.widen(al));
+    var model = try mz.Model.init(al, &ckpt, try rott.wideConfig(al));
+    defer model.deinit();
+    const c = &model.cfg;
+    // tiny dims are not powers of two; the widened model is (128/128), rot needs both
+    try testing.expect(rot.ok(c.hidden_size) and rot.ok(c.moe_inter));
+    const r = try rot.Rot.init(a, rot.default_seed, 0, c.hidden_size, c.moe_inter);
+    defer r.deinit(a);
+    var sh = try gl.StreamH.init(a, &model, 0);
+    defer sh.deinit();
+    sh.rot_gu = r.gu;
+    sh.rot_dn = r.dn;
+    const hh = sh.hook();
+    const n: usize = 300;
+    const xs = try a.alloc(f32, n * c.hidden_size);
+    defer a.free(xs);
+    const act = try a.alloc(f32, n * c.moe_inter);
+    defer a.free(act);
+    for (xs) |*v| v.* = prng.random().floatNorm(f32);
+    for (act) |*v| v.* = prng.random().floatNorm(f32);
+    // expert 0 gets an outlier row late in the feed; tokens see the same rows
+    for (0..n) |t| {
+        const slot = [1]u32{@intCast(t * c.top_k)};
+        hh.expert(hh.ctx, 0, &slot, xs[t * c.hidden_size ..][0..c.hidden_size], act[t * c.moe_inter ..][0..c.moe_inter]);
+        hh.tokens(hh.ctx, xs[t * c.hidden_size ..][0..c.hidden_size]);
+    }
+    try sh.flushAll();
+    // reference: rotate the rows, then Gram (what rotateInputs + avgRows do in memory)
+    const rx = try a.dupe(f32, xs);
+    defer a.free(rx);
+    rot.rotateRows(r.gu, rx);
+    const ract = try a.dupe(f32, act);
+    defer a.free(ract);
+    rot.rotateRows(r.dn, ract);
+    const xt = try a.alloc(f32, c.hidden_size * n);
+    defer a.free(xt);
+    const hue = try a.alloc(f32, c.hidden_size * c.hidden_size);
+    defer a.free(hue);
+    gptq.gram(rx, n, c.hidden_size, xt, hue);
+    try testing.expectEqualSlices(f32, hue, sh.hgu[0 .. c.hidden_size * c.hidden_size]);
+    try testing.expectEqualSlices(f32, hue, sh.iall); // avg basis == expert basis
+    const xt2 = try a.alloc(f32, c.moe_inter * n);
+    defer a.free(xt2);
+    const hdn = try a.alloc(f32, c.moe_inter * c.moe_inter);
+    defer a.free(hdn);
+    gptq.gram(ract, n, c.moe_inter, xt2, hdn);
+    try testing.expectEqualSlices(f32, hdn, sh.hdn[0 .. c.moe_inter * c.moe_inter]);
+    // and avgRows over the rotated rows equals the streamed iall (order included)
+    const avg = try gl.avgRows(a, null, rx, c.hidden_size);
+    defer a.free(avg);
+    for (avg, sh.iall) |av, iv| try testing.expectApproxEqAbs(av, iv / @as(f32, @floatFromInt(n)), 1e-6 * (1 + @abs(av)));
+}
+
+fn wideModel(a: std.mem.Allocator) !struct { ck: mz.Checkpoint, model: mz.Model } {
+    var ck = mz.Checkpoint.init(a);
+    errdefer ck.deinit();
+    try ck.addSafetensors(try rott.widen(a));
+    var m = try mz.Model.init(a, &ck, try rott.wideConfig(a));
+    errdefer m.deinit();
+    return .{ .ck = ck, .model = m };
+}
+
+test "end-to-end: fill vs fillStreamed with --rotate, multi-row chunks, unaligned feeds, avg on" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var w = try wideModel(al);
+    defer w.model.deinit();
+    defer w.ck.deinit();
+    const model = &w.model;
+    const l = bpx.Layout.forModel(model);
+    try testing.expect(l.ok() and rot.ok(l.hidden) and rot.ok(l.inter));
+    var prng = std.Random.DefaultPrng.init(1234);
+    const ids = try al.alloc(u32, 900);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var st = try mz.State.init(a, model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    // chunk does not divide the feeds: hook calls arrive multi-row and unaligned
+    const chunk: usize = 77;
+    const o_mem: gl.Options = .{ .window = 256, .chunk = chunk, .rot_seed = rot.default_seed };
+    var o_str = o_mem;
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try al.dupe(u8, dirbuf[0..try tmp.dir.realPath(testing.io, &dirbuf)]);
+    o_str.stream_dir = try std.fmt.allocPrint(al, "{s}/stream", .{dir});
+    const want = try al.alignedAlloc(u8, .@"64", l.fileBytes());
+    const got = try al.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(want, 0);
+    @memset(got, 0);
+    var s1: xwrite.MemSink = .{ .bytes = want };
+    _ = try gl.fill(a, null, model, &st, ids, o_mem, .{ .bpx = l }, &s1, null);
+    var s2: xwrite.MemSink = .{ .bytes = got };
+    _ = try gl.fill(a, null, model, &st, ids, o_str, .{ .bpx = l }, &s2, null);
+    // bit-identical: stated tolerance is zero (same 256-row block order, rotated rows)
+    try testing.expectEqualSlices(u8, want, got);
+}
+
+test "resume equals an uninterrupted streamed run (checkpointed layers walked, collect off)" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var w = try wideModel(al);
+    defer w.model.deinit();
+    defer w.ck.deinit();
+    const model = &w.model;
+    const l = bpx.Layout.forModel(model);
+    var prng = std.Random.DefaultPrng.init(555);
+    const ids = try al.alloc(u32, 700);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var st = try mz.State.init(a, model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try al.dupe(u8, dirbuf[0..try tmp.dir.realPath(testing.io, &dirbuf)]);
+    const sdir = try std.fmt.allocPrint(al, "{s}/stream", .{dir});
+    const o: gl.Options = .{ .window = 256, .chunk = 100, .rot_seed = rot.default_seed, .stream_dir = sdir };
+    const full = try al.alignedAlloc(u8, .@"64", l.fileBytes());
+    const resumed = try al.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(full, 0);
+    @memset(resumed, 0);
+    // uninterrupted run in its own fresh stream dir
+    var o_full = o;
+    o_full.stream_dir = try std.fmt.allocPrint(al, "{s}/full", .{dir});
+    var sf: xwrite.MemSink = .{ .bytes = full };
+    _ = try gl.fill(a, null, model, &st, ids, o_full, .{ .bpx = l }, &sf, null);
+    // seed sdir with the first two layers' checkpoints from the full run's dir
+    {
+        const io = testing.io;
+        try std.Io.Dir.cwd().createDirPath(io, sdir);
+        var dit = (try std.Io.Dir.cwd().openDir(io, o_full.stream_dir.?, .{ .iterate = true })).iterate();
+        var copied: usize = 0;
+        while (try dit.next(io)) |ent| {
+            if (std.mem.startsWith(u8, ent.name, "layer0-") or std.mem.startsWith(u8, ent.name, "layer1-")) {
+                const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(al, "{s}/{s}", .{ o_full.stream_dir.?, ent.name }), al, .limited(1 << 30));
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(al, "{s}/{s}", .{ sdir, ent.name }), .data = bytes });
+                copied += 1;
+            }
+        }
+        try testing.expect(copied >= 2);
+    }
+    var sr: xwrite.MemSink = .{ .bytes = resumed };
+    _ = try gl.fill(a, null, model, &st, ids, o, .{ .bpx = l }, &sr, null);
+    try testing.expectEqualSlices(u8, full, resumed);
 }

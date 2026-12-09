@@ -19,17 +19,20 @@ pub const Walk = struct {
     base: usize = 0,
     /// The GPU-resident trunk (walk_dev.zig), or null: the CPU path.
     dev: ?*@import("devstep.zig").Dev = null,
-    /// Streams on disk (unlinked spill) past `mem_cap` tokens, else null.
+    /// Streams on disk past `mem_cap` tokens, else null.
     spill: ?std.Io.File = null,
+    /// The spill file's path when it is kept (under a stream dir), else null (unlinked).
+    spill_path: ?[]u8 = null,
     /// Where in the spill each token's stream sits (token * H4 * 4).
     spill_base: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize) !Walk {
-        return initCap(gpa, m, st, ids, window, per, 0);
+        return initCap(gpa, m, st, ids, window, per, 0, null);
     }
 
-    /// `mem_cap` tokens stay in RAM; past it the streams live in an unlinked spill file.
-    pub fn initCap(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize, mem_cap: usize) !Walk {
+    /// `mem_cap` tokens stay in RAM; past it the streams live in a spill file: under
+    /// `spill_dir` (kept, deleted on deinit) when given, else unlinked in TMPDIR.
+    pub fn initCap(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize, mem_cap: usize, spill_dir: ?[]const u8) !Walk {
         if (window == 0 or per == 0) return error.InvalidWindow; // layer() would never advance
         const c = &m.cfg;
         const H = c.hidden_size;
@@ -41,12 +44,22 @@ pub const Walk = struct {
         const streams = try a.alloc(f32, keep * H4);
         const x = try a.alloc(f32, H);
         var spill: ?std.Io.File = null;
+        var spill_path: ?[]u8 = null;
+        var tmp: ?[]f32 = null; // one scratch row, reused for every spilled token
         errdefer if (spill) |f| f.close(st.io());
         if (keep < ids.len) {
+            tmp = try a.alloc(f32, H4);
             var pb: [std.fs.max_path_bytes]u8 = undefined;
-            const path = try std.fmt.bufPrintSentinel(&pb, "{s}/zn-walk-{d}", .{ std.c.getenv("TMPDIR") orelse "/tmp", std.c.getpid() }, 0);
-            spill = try std.Io.Dir.cwd().createFile(st.io(), path, .{ .truncate = true, .read = true });
-            try std.Io.Dir.cwd().deleteFile(st.io(), path);
+            if (spill_dir) |dir| {
+                try std.Io.Dir.cwd().createDirPath(st.io(), dir);
+                const path = try std.fmt.bufPrintSentinel(&pb, "{s}/walk-spill-{d}", .{ dir, std.c.getpid() }, 0);
+                spill_path = try a.dupe(u8, path);
+                spill = try std.Io.Dir.cwd().createFile(st.io(), path, .{ .truncate = true, .read = true });
+            } else {
+                const path = try std.fmt.bufPrintSentinel(&pb, "{s}/zn-walk-{d}", .{ std.c.getenv("TMPDIR") orelse "/tmp", std.c.getpid() }, 0);
+                spill = try std.Io.Dir.cwd().createFile(st.io(), path, .{ .truncate = true, .read = true });
+                try std.Io.Dir.cwd().deleteFile(st.io(), path);
+            }
         }
         st.reset(m);
         for (ids, 0..) |tok, t| {
@@ -54,17 +67,18 @@ pub const Walk = struct {
             for (0..c.hc_count) |s| if (t < keep) @memcpy(streams[t * H4 + s * H ..][0..H], x);
             if (t >= keep) {
                 const io = st.io();
-                var tmp = try a.alloc(f32, H4);
-                for (0..c.hc_count) |s| @memcpy(tmp[s * H ..][0..H], x);
-                try spill.?.writePositionalAll(io, std.mem.sliceAsBytes(tmp), @intCast(t * H4 * @sizeOf(f32)));
+                const row = tmp.?;
+                for (0..c.hc_count) |s| @memcpy(row[s * H ..][0..H], x);
+                try spill.?.writePositionalAll(io, std.mem.sliceAsBytes(row), @intCast(t * H4 * @sizeOf(f32)));
             }
         }
         const ch = try prefill.Chunk.init(a, m, @min(per, window, ids.len));
-        return .{ .arena = arena, .m = m, .st = st, .ids = ids, .window = window, .per = @min(per, window), .streams = streams, .ch = ch, .spill = spill, .spill_base = keep };
+        return .{ .arena = arena, .m = m, .st = st, .ids = ids, .window = window, .per = @min(per, window), .streams = streams, .ch = ch, .spill = spill, .spill_path = spill_path, .spill_base = keep };
     }
 
     pub fn deinit(w: *Walk) void {
         w.arena.deinit();
+        if (w.spill_path) |p| std.Io.Dir.cwd().deleteFile(w.walkIo(), p) catch {};
         if (w.spill) |f| f.close(w.walkIo());
     }
 

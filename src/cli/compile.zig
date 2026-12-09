@@ -35,7 +35,7 @@ pub const Options = struct {
     budget: []const u8 = "15",
     tokens: []const u8 = setup_steps.calib_tokens,
     texts: []const []const u8 = &.{},
-    gen_tokens: usize = 0,
+    gen_tokens: usize = 4096,
     seeds: []const u8 = "calib/seeds.jsonl",
     kl_text: []const u8 = "tools/gate/prose.txt",
     sens: bool = false,
@@ -88,11 +88,16 @@ pub const Paths = struct {
 /// calib/mix file names when the mix is fetched (present in the repo at 40K tokens,
 /// replaceable by a larger fetch); null when absent, so compile falls back to calib.txt.
 pub fn mixTexts(io: std.Io, a: std.mem.Allocator) !?[]const []const u8 {
+    return mixTextsIn(io, a, "calib/mix");
+}
+
+/// The mix under `dir` ([file:W] shares), null when any file is absent.
+pub fn mixTextsIn(io: std.Io, a: std.mem.Allocator, dir: []const u8) !?[]const []const u8 {
     const cwd = std.Io.Dir.cwd();
     const names = [_][]const u8{ "prose.txt", "chat.txt", "code.txt", "math.txt", "tools.txt", "multi.txt" };
     var out: std.ArrayList([]const u8) = .empty;
     for (names, setup_steps.mix_weights) |n, w| {
-        const p = try std.fmt.allocPrint(a, "calib/mix/{s}:{s}", .{ n, w[w.len - 1 ..] });
+        const p = try std.fmt.allocPrint(a, "{s}/{s}:{s}", .{ dir, n, w[w.len - 1 ..] });
         if (cwd.statFile(io, p[0 .. p.len - 2], .{}) catch null == null) return null;
         try out.append(a, p);
     }
