@@ -82,7 +82,19 @@ static void bits_gemv(const uint8_t *planes, const uint16_t *scales, const uint1
             for (size_t s = 0; s < 16; s++) {
                 const uint8_t *sub = tile + s * (nb == 3 ? 24 : 16);
                 const __m128i l0 = _mm_loadu_si128((const __m128i *)sub);
-                const __m128i l1 = nb == 3 ? _mm_loadu_si128((const __m128i *)(sub + 12)) : l0;
+                // sub+12+16 overruns the last sub-step by 4 B, but the shuffle only
+                // indexes bytes 0..11 of l1 (plane bytes 12..23 of the step), so on
+                // the last step copy those 12 in-tile bytes and zero-fill the rest.
+                __m128i l1 = l0;
+                if (nb == 3) {
+                    if (s == 15) {
+                        uint8_t tail[16] = {0};
+                        memcpy(tail, sub + 12, 12);
+                        l1 = _mm_loadu_si128((const __m128i *)tail);
+                    } else {
+                        l1 = _mm_loadu_si128((const __m128i *)(sub + 12));
+                    }
+                }
                 __m256i e0 = spread256(l0, l1, 0, nb, 0);
                 __m256i e1 = spread256(l0, l1, 1, nb, 1);
                 __m256i e2 = nb == 3 ? spread256(l0, l1, 2, nb, 2) : e0;

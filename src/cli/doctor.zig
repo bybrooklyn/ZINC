@@ -133,8 +133,8 @@ fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
         try r.line(.warn, "kernels", "the CPU has AVX-512 VNNI and GFNI but this build does not use them", .{});
         try r.fix("rebuild: zig build -Dcpu=native --release=fast, or install the avx512 release", .{});
     } else if (chk.hasFlag(info, "avx2") and chk.hasFlag(info, "f16c")) {
-        try r.line(.info, "kernels", "AVX2 + F16C (no AVX-512): the AVX2 expert kernels run; expect them slower than AVX-512, and DRAM-bound decode closer than the gap suggests", .{});
-        try r.fix("ZINC_ISA=avx2 forces these kernels on any x86-64 v3 CPU", .{});
+        try r.line(.info, "kernels", "AVX2 + F16C (no AVX-512): the AVX2 expert kernels are the default here; expect them slower than AVX-512, and DRAM-bound decode closer than the gap suggests", .{});
+        try r.fix("ZINC_ISA=avx2 forces these kernels on any x86-64 v3 CPU (already the default on this one)", .{});
     } else {
         try r.line(.warn, "kernels", "no AVX2 + F16C: the experts run on the scalar kernels, much slower", .{});
     }
@@ -143,7 +143,7 @@ fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
 fn memory(r: *Report, pf: *const preflight.Result) !void {
     const total = gib(pf.ram_total);
     const avail = gib(pf.ram_avail);
-    if (total < 16) {
+    if (total < 14) {
         try r.line(.block, "RAM", "{d:.1} GiB total: the experts alone take 13 GiB; 16 GiB runs in --lite (hottest experts resident, the rest stream from disk)", .{total});
     } else if (total < 20) {
         try r.line(.warn, "RAM", "{d:.1} GiB total, {d:.1} GiB available: --lite is the right mode (a resident budget with the hottest experts in RAM); zn takes it automatically", .{ total, avail });
@@ -309,6 +309,15 @@ fn savedConfig(io: std.Io, a: std.mem.Allocator, r: *Report, home: []const u8, d
 test {
     _ = chk;
     _ = fsinfo;
+}
+
+test "audit-ram: a 16 GB box (MemTotal ~15.5 GiB) is not blocked" {
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var r: Report = .{ .out = &w, .color = false };
+    const pf: preflight.Result = .{ .ram_total = @intFromFloat(15.5 * GiB), .ram_avail = 8 * GiB, .swap_used = 0 };
+    try memory(&r, &pf);
+    try std.testing.expectEqual(@as(usize, 0), r.blocks);
 }
 
 /// The login name: USER, else the password entry of our uid.

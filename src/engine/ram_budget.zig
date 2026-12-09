@@ -20,7 +20,8 @@ pub const auto_lite_budget: u64 = 12 * GiB;
 /// Automatic lite for `total` GiB of RAM: the budget, or null on a machine with room.
 pub fn autoLite(total: u64) ?u64 {
     if (std.c.getenv("ZINC_NO_LITE") != null) return null;
-    return if (total > 0 and total < auto_lite_ram) @min(auto_lite_budget, total - 4 * GiB) else null;
+    // below 4 GiB the budget is 0 (refused downstream), never an underflowed huge number
+    return if (total > 0 and total < auto_lite_ram) @min(auto_lite_budget, total -| 4 * GiB) else null;
 }
 
 pub const Params = struct {
@@ -77,6 +78,10 @@ test "auto lite: small RAM takes the budget, big RAM and ZINC_NO_LITE do not" {
     try t.expectEqual(@as(?u64, auto_lite_budget), autoLite(16 * GiB));
     try t.expectEqual(@as(?u64, null), autoLite(24 * GiB));
     try t.expectEqual(@as(?u64, null), autoLite(0));
+    // below 4 GiB: no underflow, and no absurd huge budget
+    try t.expectEqual(@as(?u64, 0), autoLite(2 * GiB));
+    try t.expectEqual(@as(?u64, 0), autoLite(1));
+    try t.expectEqual(@as(?u64, 1 * GiB), autoLite(5 * GiB));
     const saved = std.c.getenv("ZINC_NO_LITE");
     _ = saved;
 }

@@ -121,6 +121,43 @@ test "gemv and gemm of every table and format equal the oracle bit for bit" {
     }
 }
 
+// (audit HIGH) simulated AVX2-only set (avx512f/bw/vnni/gfni/vbmi cleared) picks avx2_table; full set picks x86.
+test "audit-isa: AVX2-only picks avx2_table" {
+    if (@import("builtin").cpu.arch != .x86_64) return @import("../testkit.zig").skip("x86 only", .{});
+    var f = @import("builtin").cpu.features;
+    for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .avx512vbmi }) |feat| f.removeFeature(@backingInt(feat));
+    try t.expect(kern.x86.pickForTest(f).?.isa == .avx2);
+    var g = @import("builtin").cpu.features;
+    for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .f16c, .avx2 }) |feat| g.addFeature(@backingInt(feat));
+    try t.expect(kern.x86.pickForTest(g).?.isa == .x86);
+}
+
+test "audit-bp3: AVX2 BP3 gemv at the last tile reads no past-end byte" {
+    if (@import("builtin").cpu.arch != .x86_64 or !kern.x86.avx2_ok) return;
+    // one tile, 8 rows x 128 cols, planes exactly tile-sized (no +4 slack), guard page after
+    const ps = std.heap.pageSize();
+    const len = @as(usize, 384);
+    const body = (len + ps - 1) / ps * ps;
+    const m = try std.posix.mmap(null, body + ps, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(m);
+    if (std.c.mprotect(@ptrCast(@alignCast(m.ptr + body)), ps, .{}) != 0) return error.Mprotect;
+    const planes = m[body - len .. body];
+    var prng = std.Random.DefaultPrng.init(7);
+    prng.random().bytes(planes);
+    var scl: [8]u16 = undefined;
+    for (&scl) |*s| s.* = @bitCast(@as(f16, 0.03));
+    const mat = xmat.XMat.init(.bp3, 8, 128, planes.ptr, &scl);
+    var aq: [128]i8 = undefined;
+    var sum: [2]i32 = .{ 0, 0 };
+    var sc: [2]f32 = .{ 1, 1 };
+    for (&aq) |*v| v.* = 3;
+    var want: [8]f32 = undefined;
+    var got: [8]f32 = undefined;
+    kern.scalar.bp3(&mat.asBp3(), &aq, &sum, &sc, &want);
+    kern.x86.quarry_gemv_bp3_avx2(&mat.asBp3(), &aq, &sum, &sc, &got);
+    try same(want[0..8], got[0..8]);
+}
+
 test "the active table is one this CPU has" {
     var buf: [5]*const kern.Table = undefined;
     const all = kern.available(&buf);

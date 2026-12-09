@@ -69,6 +69,25 @@ pub const x86 = struct {
     const gemm_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.gfni) and has(.f16c);
     pub const zen5 = gemm_ok and has(.avx512vl) and has(.avx512vbmi) and has(.bmi2);
     pub const avx2_ok = has(.avx2) and has(.f16c) and has(.ssse3);
+    // the default table for a feature set: x86 where its AVX-512 kernels are real,
+    // otherwise avx2_table (the x86 table's gemvs fall back to oracles without them).
+    pub fn pickTable(f: std.Target.Cpu.Feature.Set) ?*const Table {
+        const h = struct {
+            fn has2(s: std.Target.Cpu.Feature.Set, x: std.Target.x86.Feature) bool {
+                return std.Target.x86.featureSetHas(s, x);
+            }
+        }.has2;
+        const g = h(f, .avx512f) and h(f, .avx512bw) and h(f, .avx512vnni) and h(f, .gfni) and h(f, .f16c);
+        if (g) return &table;
+        if (h(f, .avx2) and h(f, .f16c) and h(f, .ssse3)) return &avx2_table;
+        return &table;
+    }
+    pub fn pickForTest(f: std.Target.Cpu.Feature.Set) ?*const Table {
+        return pickTable(f);
+    }
+    pub fn avx2_table_packed() bool {
+        return avx2_ok;
+    }
     const avx2_table: Table = .{
         .isa = .avx2,
         .bp2 = zinc_gemv_bp2g_avx2,
@@ -135,13 +154,19 @@ extern "c" fn zinc_arm_features() c_uint;
 pub fn available(buf: *[5]*const Table) []*const Table {
     var n: usize = 0;
     if (builtin.cpu.arch == .x86_64) {
+        // AVX2 first when this CPU lacks the AVX-512 set the x86 kernels need: there
+        // x86.table's gemvs are oracles, so avx2_table must lead, not trail.
+        if (!x86.gemm_ok and x86.avx2_table_packed()) {
+            buf[n] = &x86.avx2_table;
+            n += 1;
+        }
         buf[n] = &x86.table;
         n += 1;
         if (x86.zen5) { // not the default until measured on the real model
             buf[n] = &x86.asm_table;
             n += 1;
         }
-        if (x86.avx2_ok) { // the v3 kernels: ZINC_ISA=avx2, and the default on a v3-only CPU
+        if (x86.avx2_ok and x86.gemm_ok) { // the v3 kernels, still forceable via ZINC_ISA=avx2
             buf[n] = &x86.avx2_table;
             n += 1;
         }
