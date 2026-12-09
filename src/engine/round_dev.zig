@@ -157,10 +157,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 // the projections land in the round's saves (a cut back reruns from them)
                 const g = &layer.gdn.?;
                 const sv = v.gdn[li].?;
-                try gpu.mmDev(g.qkv, n, b.x, sv.raw);
-                try gpu.mmDev(g.z, n, b.x, sv.z);
-                try gpu.mmDev(g.a, n, b.x, sv.a);
-                try gpu.mmDev(g.b, n, b.x, sv.b);
+                try gpu.mmDevEach(&.{ g.qkv, g.z, g.a, g.b }, n, b.x, &.{ sv.raw, sv.z, sv.a, sv.b });
                 if (v.tree != null) {
                     try v.gdnTree(d, c, li, b.o, b.qkv); // every node, the state untouched
                 } else for (0..segs.len) |si| { // each branch from the round's starting state
@@ -184,10 +181,10 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         try prefill_dev.inject(d, b, c, n);
         try prefill_dev.pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
         const mo = &layer.moe;
-        try gpu.mmDev(mo.router, n, b.x, b.logits);
-        if (devstep.serial_shared) try batch_round.shared(d, b, c, mo, n);
+        try gpu.mmDevEach(&.{ mo.router, mo.sh_scale }, n, b.x, &.{ b.logits, b.scale }); // (uploaded together)
+        if (devstep.serial_shared) try batch_round.shared(d, b, c, mo, n, false);
         try round_x.begin(d, c, st, mo, li, n, ch); // the wait, then x (idle stream)
-        try batch_round.sharedBeside(d, b, c, mo, n); // runs while the CPU runs the routed ones
+        try batch_round.sharedBeside(d, b, c, mo, n, false); // runs while the CPU runs the routed ones
         const t0 = now();
         const xn = try round_x.end(d, m, st, li, n, ch, &v.rx);
         st.step_prof.moe += now() - t0;

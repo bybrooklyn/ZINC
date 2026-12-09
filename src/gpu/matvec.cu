@@ -1031,6 +1031,13 @@ extern "C" __global__ void k_route_rows(const float *l, unsigned E, unsigned k, 
     ad_route(l + r * E, E, k, norm, t + 1, w + r * k);
 }
 
+// k_route for n tokens into runOn's tables (block t: table + t ts, w + t ws): a round's rows
+extern "C" __global__ void k_route_t(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w, unsigned ts, unsigned ws) {
+    size_t t = blockIdx.x;
+    if (threadIdx.x == 0) table[t * ts] = k;
+    ad_route(l + t * E, E, k, norm, table + t * ts + 1, w + t * ws);
+}
+
 // Decode routing for a cached layer (k <= 8), one block: ad_route on warp 0, then the
 // choice against the layer's cache map (expert -> slot, ~0u: none). The hits go to table/w
 // in route order (runOn's input, zero-padded to 8); st[0] = misses. To mapped host memory:
@@ -1221,6 +1228,20 @@ extern "C" __global__ void k_mix_q(const float *normed, const float *gate, float
     for (unsigned k = 0; k < hc; k++) {
         s0 += sigm(gate[k * H + j0]) * normed[k * H + j0];
         s1 += sigm(gate[k * H + j1]) * normed[k * H + j1];
+    }
+    put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
+}
+
+// k_mix then k_quant_x for n tokens (k_mix_q's sums), H a multiple of 64
+extern "C" __global__ void k_mix_qn(const float *normed, const float *gate, float *out, signed char *xq, float *xs, unsigned H, unsigned hc, unsigned n) {
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= H * n) return;
+    unsigned t = g * 64 / H, j0 = g * 64 % H + lane, j1 = j0 + 32;
+    const float *nr = normed + (size_t)t * hc * H, *gt = gate + (size_t)t * hc * H;
+    float s0 = 0.f, s1 = 0.f;
+    for (unsigned k = 0; k < hc; k++) {
+        s0 += sigm(gt[k * H + j0]) * nr[k * H + j0];
+        s1 += sigm(gt[k * H + j1]) * nr[k * H + j1];
     }
     put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
 }

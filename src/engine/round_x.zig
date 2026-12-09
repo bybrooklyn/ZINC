@@ -30,6 +30,7 @@ pub const Scratch = struct {
     host: []u32, // tw's host copy, then [cap * mh] the CPU's slots (mixed)
     cap: usize,
     k_quant: hal.Func = null,
+    k_route: hal.Func = null, // k_route_t (CUDA only)
 
     /// v: anything with alloc(d, floats) !Ptr (Verify), a: host memory.
     pub fn make(v: anytype, d: *Dev, a: std.mem.Allocator, H: usize, cap: usize) !Scratch {

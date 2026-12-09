@@ -490,6 +490,11 @@ pub const XCache = struct {
         return x.runRowStride(x.res[li], x.slot_bytes, x.table + r * (1 + k) * 4, x.wts + r * k * 4, xq, xs, y);
     }
 
+    /// runRouted on a table and weights of route's form made elsewhere (k_route_t's rows).
+    pub fn runRoutedAt(x: *XCache, li: usize, table: Ptr, wts: Ptr, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        return x.runRowStride(x.res[li], x.slot_bytes, table, wts, xq, xs, y);
+    }
+
     /// moe.route on the GPU: the choice into table, the weights into wts.
     pub fn route(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool) !void {
         return x.routeAt(logits, experts, k, norm, x.table, x.wts);

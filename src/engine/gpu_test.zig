@@ -2029,3 +2029,49 @@ test "k_route_n: moe.route's experts and weights for every token, bit for bit" {
     }
     try testing.expect(!gpu.failed);
 }
+
+test "k_route_t: a round's rows routed into runOn's tables, moe.route's choice bit for bit" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan()) return error.SkipZigTest; // (CUDA only)
+    const moe = @import("moe.zig");
+    const n = 16;
+    const E = 256;
+    const k = 8;
+    const ts = 9; // [count | slots]: 1 + xcache.max_hits
+    var prng = std.Random.DefaultPrng.init(0x41);
+    const r = prng.random();
+    var l: [n * E]f32 = undefined;
+    for (&l, 0..) |*v, i| v.* = if (i % 97 == 3) 0.5 else r.floatNorm(f32) * 2;
+    var got: [n * ts + n * k]f32 = undefined;
+    const dl = try gpu.allocF32(n * E);
+    defer gpu.freeDev(dl);
+    const dt = try gpu.allocF32(got.len);
+    defer gpu.freeDev(dt);
+    try gpu.put(dl, &l);
+    for ([_]bool{ true, false }) |norm| {
+        var c: @import("config.zig").Config = undefined;
+        c.norm_topk_prob = norm;
+        var pl = dl;
+        var Eu: u32 = E;
+        var ku: u32 = k;
+        var nu: u32 = @intFromBool(norm);
+        var pt = dt;
+        var pw = dt + 4 * n * ts;
+        var tsu: u32 = ts;
+        var wsu: u32 = k;
+        var p = [_]?*anyopaque{ &pl, &Eu, &ku, &nu, &pt, &pw, &tsu, &wsu };
+        try gpu.launch(try gpu.func("k_route_t"), .{ n, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try gpu.get(&got, dt);
+        const tab: []const u32 = @ptrCast(got[0 .. n * ts]);
+        for (0..n) |t| {
+            var sel: [k]u32 = undefined;
+            var w: [k]f32 = undefined;
+            moe.route(&c, l[t * E ..][0..E], &sel, &w);
+            try testing.expectEqual(@as(u32, k), tab[t * ts]);
+            try testing.expectEqualSlices(u32, &sel, tab[t * ts + 1 ..][0..k]);
+            try testing.expectEqualSlices(f32, &w, got[n * ts + t * k ..][0..k]);
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
