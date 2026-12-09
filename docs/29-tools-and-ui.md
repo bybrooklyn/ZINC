@@ -270,11 +270,12 @@ saved state (docs/28).
   before the client's own messages, its system messages included.
 - Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
   when it has nothing else to run, the tokens every new chat starts with (the template's first
-  turn with the tool schemas, then the stable turn) and keeps the state pinned in the shared
-  prefix cache, evicted last. It also writes it as a prefix file (`~/.zinc/cache/*.warm`, filed
-  by all its tokens and the variant, loaded only whole, newest 4 kept), so a restart reads it
-  back. A prefix under the cache's 256 tokens is not warmed (PrefixTooShort); a stop ends a warm
-  prefill at its next chunk. `/health` reports `warm_prompt` {tokens, how: none|held|disk|
+  turn with the tool schemas, then the stable turn) and keeps the state as the shared prefix
+  cache's pinned entry (a kind beside periodic and marked that eviction and idle release pass
+  over; docs/28). Serve's stop spills it to the conversation store after the conversations are
+  saved, and a restart reads it back (a saved conversation that extends it supersedes the file,
+  so a crash costs one prefill). A prefix under the cache's minimum is not warmed
+  (PrefixTooShort); a stop ends a warm prefill at its next chunk. `/health` reports `warm_prompt` {tokens, how: none|held|disk|
   prefilled|an error, ms}; `ZINC_WARM=0` turns it off.
 - `GET/PUT /zinc/admin` (config.json): `context` tokens, `ram`/`vram` MiB caps (0: what is free),
   `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool; read-only

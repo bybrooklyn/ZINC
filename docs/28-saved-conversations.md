@@ -110,7 +110,8 @@ any prefix; read-ahead while typing uses it through `Session.share` too.
 - **Eviction.** Past the byte budget (KV pages counted once, tracked incrementally):
   unrestored periodic entries go first, then unrestored marked ones, then restored ones,
   each by least recent use. A periodic entry is not made when four of it would not fit
-  (lite mode, `--ram`).
+  (lite mode, `--ram`). The pinned entry (serve's warmed system prompt, docs/29) is never
+  evicted nor freed by the idle release; serve's stop spills it.
 - **Spill.** An evicted entry goes to the conversation store (same file format, same
   budget, LRU by mtime) when reading it back is estimated to beat prefill:
   `tokens / prefill_tps > 1.25 * bytes / disk_bps`, both figures running averages of what
