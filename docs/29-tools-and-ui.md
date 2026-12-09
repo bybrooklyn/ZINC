@@ -324,14 +324,16 @@ file attachment in the UI, so it is documents-first too.
 - When `fetch_url` reads an HTML page, zn takes that page's icon from the HTML it already has
   (`<link rel="icon">` / `shortcut icon` / `apple-touch-icon`, the smallest sensible at most
   64 px, resolved against the page URL, http(s) only, same registrable site; else `/favicon.ico`
-  on the page's own origin), fetches it with the page client's pacing, timeouts and private-
-  address checks (64 KiB cap, png/svg/ico/jpeg/webp by sniffed bytes, a redirect to another
+  on the page's own origin), fetches it with the page client's pacing and private-
+  address checks in one try with a 2 s timeout (64 KiB cap, png/ico/jpeg/webp by
+  sniffed bytes — never svg, which can carry script — a redirect to another
   site refused, failures silent) and caches it under `<data>/favicons/<domain>` (a
   `<domain>.meta` line holds the content type and fetch time; 30-day expiry, at most 500
   entries, written atomically). Never a third-party favicon service.
 - `GET /zinc/favicon/<domain>` serves the cached icon (same auth as the other `/zinc` routes;
-  the domain must be a strict hostname): its content type, `Cache-Control: max-age=86400`,
-  404 when none is cached, 400 for a malformed domain.
+  the domain must be a strict hostname): its content type, `Cache-Control: max-age=86400`
+  plus `Content-Security-Policy: default-src 'none'; sandbox` and
+  `X-Content-Type-Options: nosniff`, 404 when none is cached, 400 for a malformed domain.
 - A source record (tool_end `sources`, stored `tools[].sources`) carries `icon`:
   `"/zinc/favicon/<domain>"` when cached, absent otherwise. Sources from `web_search` get one
   only if that domain was already cached by an earlier fetch.

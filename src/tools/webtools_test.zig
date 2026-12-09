@@ -62,6 +62,32 @@ test "web_search: junk out, one number per page, dates, a repeat costs nothing" 
     try testing.expectEqual(@as(usize, 0), again.sources.len);
 }
 
+test "fetch_url's icon fetch: a stalled icon costs the page at most its 2 s budget, once" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fx = .{ .s = .{ .sock = -1, .port = 0, .replies = &.{
+        .{ .path = "/page", .body = "<html><head><title>T</title><link rel=icon href=/stall></head><body><p>hello icon world</p></body></html>" },
+        .{ .path = "/stall", .hang = true },
+        .{ .path = "/favicon.ico", .hang = true },
+    } } };
+    try f.s.start();
+    defer f.s.stop();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var cache: @import("favicons.zig").Cache = .{ .dir = try std.fmt.allocPrint(a, "{s}/favicons", .{root}), .io = t.io };
+    f.env = .{ .io = t.io, .web = .{ .allow_private = true, .timeout_ms = 15_000, .pace_ms = 0 }, .favicons = &cache };
+    const t0 = std.Io.Clock.awake.now(t.io);
+    const r = try f.fetch(a, "/page", "");
+    const ms = t0.durationTo(std.Io.Clock.awake.now(t.io)).toMilliseconds();
+    try t.expect(has(r.text, "hello icon world")); // the page still answered
+    try t.expect(r.sources[0].icon == null); // the stalled icon was never cached
+    try t.expect(ms < 6_000); // old: 2 tries x the page's 15 s = 30 s
+}
+
 test "fetch_url: the relevant sections of an article, a listing said to be one, section=N" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

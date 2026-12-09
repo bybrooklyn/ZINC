@@ -89,7 +89,9 @@ fn favicon(alloc: std.mem.Allocator, cfg: http.ServerConfig, raw: []const u8) !h
         cache = &local;
     }
     const entry = cache.get(a, domain, tools.favicons.nowSeconds()) orelse return try err(alloc, "404 Not Found", "no icon for that domain");
-    return .{ .status = "200 OK", .content_type = entry.content_type, .body = try alloc.dupe(u8, entry.body), .extra = "Cache-Control: max-age=86400\r\n" };
+    // cached entries are sniff-checked on read (svg is never served); the CSP +
+    // nosniff keep even a bad cached type from executing same-origin, top-level or not
+    return .{ .status = "200 OK", .content_type = entry.content_type, .body = try alloc.dupe(u8, entry.body), .extra = "Cache-Control: max-age=86400\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nX-Content-Type-Options: nosniff\r\n" };
 }
 
 /// [{server, name, description, schema}] of the MCP tools registered (mcp__<server>__<name>).
@@ -207,7 +209,7 @@ test "GET /zinc/favicon/<domain>: 200 with type and cache header, 404, bad domai
     defer t.allocator.free(ok.body);
     try t.expectEqualStrings("200 OK", ok.status);
     try t.expectEqualStrings("image/png", ok.content_type);
-    try t.expectEqualStrings("Cache-Control: max-age=86400\r\n", ok.extra);
+    try t.expectEqualStrings("Cache-Control: max-age=86400\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nX-Content-Type-Options: nosniff\r\n", ok.extra);
     try t.expectEqualStrings(png, ok.body);
     const missing = (try route(t.allocator, cfg, "GET /zinc/favicon/absent.org HTTP/1.1\r\n\r\n")).?;
     defer t.allocator.free(missing.body);
@@ -218,4 +220,12 @@ test "GET /zinc/favicon/<domain>: 200 with type and cache header, 404, bad domai
         defer t.allocator.free(r.body);
         try t.expectEqualStrings("400 Bad Request", r.status);
     }
+    // a cached svg (an older build left it) is not served at all
+    try std.Io.Dir.cwd().createDirPath(t.io, cache.dir);
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/evil.com", .{cache.dir}), .data = "<svg onload=\"alert(1)\">" });
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/evil.com.meta", .{cache.dir}), .data = "image/svg+xml 1\n" });
+    const svg = (try route(t.allocator, cfg, "GET /zinc/favicon/evil.com HTTP/1.1\r\n\r\n")).?;
+    defer t.allocator.free(svg.body);
+    try t.expectEqualStrings("404 Not Found", svg.status);
+    try t.expectEqualStrings("application/json", svg.content_type);
 }

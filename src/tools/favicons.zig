@@ -8,6 +8,7 @@ const cites = @import("cites.zig");
 const Domains = @import("domains.zig").Domains;
 
 pub const max_bytes = 64 * 1024;
+pub const iconTimeoutMs: u64 = 2_000; // one try, soon: the page must not wait on its icon
 pub const ttl_s: i64 = 30 * 24 * 60 * 60;
 pub const max_entries_default: usize = 500;
 
@@ -18,13 +19,14 @@ pub fn nowSeconds() i64 {
 }
 
 /// The content types an icon may be (canonical: ico is image/x-icon).
+/// SVG is never accepted: it is text and can carry script (stored XSS on the
+/// same-origin /zinc/favicon route), so no svg is cached or served.
 pub fn canonicalType(ct: []const u8) ?[]const u8 {
     var b: [64]u8 = undefined;
     const t = std.mem.trim(u8, std.mem.sliceTo(ct, ';'), " \t");
     if (t.len == 0 or t.len > b.len) return null;
     const l = std.ascii.lowerString(&b, t);
     if (std.mem.eql(u8, l, "image/png")) return "image/png";
-    if (std.mem.eql(u8, l, "image/svg+xml")) return "image/svg+xml";
     if (std.mem.eql(u8, l, "image/x-icon") or std.mem.eql(u8, l, "image/vnd.microsoft.icon")) return "image/x-icon";
     if (std.mem.eql(u8, l, "image/jpeg")) return "image/jpeg";
     if (std.mem.eql(u8, l, "image/webp")) return "image/webp";
@@ -37,11 +39,7 @@ pub fn sniff(body: []const u8) ?[]const u8 {
     if (body.len >= 3 and body[0] == 0xff and body[1] == 0xd8 and body[2] == 0xff) return "image/jpeg";
     if (body.len >= 4 and body[0] == 0 and body[1] == 0 and body[2] == 1 and body[3] == 0) return "image/x-icon";
     if (body.len >= 12 and std.mem.eql(u8, body[0..4], "RIFF") and std.mem.eql(u8, body[8..12], "WEBP")) return "image/webp";
-    const head = body[0..@min(body.len, 1024)];
-    const lt = std.mem.indexOfScalar(u8, head, '<') orelse return null;
-    if (std.mem.trim(u8, head[0..lt], " \t\r\n").len > 0) return null;
-    if (tags.indexOfIgnoreCase(head, 0, "<svg") == null) return null;
-    return "image/svg+xml";
+    return null; // svg (script-capable text) is refused here too: never sniffed as an image
 }
 
 /// Lower-case, no www./trailing dot; a strict hostname (labels of [a-z0-9-]).
@@ -178,27 +176,27 @@ fn parseMeta(raw: []const u8) ?struct { []const u8, i64 } {
     return .{ ct, ts };
 }
 
-/// The registrable site of a host: the last two labels (three under a few known suffixes).
+/// The registrable site of a host: the last two labels (three under a few known
+/// suffixes); a host with fewer labels is itself. Only the last three dot
+/// positions are kept, so any depth is safe. Comparison is case-insensitive.
 pub fn registrable(host_in: []const u8) []const u8 {
     const h = std.mem.trim(u8, host_in, "[]");
     if (std.Io.net.IpAddress.parse(h, 0)) |_| return h else |_| {}
-    const labels = 3;
-    var starts: [4]usize = .{ 0, 0, 0, 0 };
-    var n: usize = 0;
+    var last3: [3]usize = .{ 0, 0, 0 }; // starts of the last 3 labels after the first
+    var n: usize = 0; // dots seen, capped at 3
     for (h, 0..) |c, i| if (c == '.') {
-        if (n < 4) starts[n] = i + 1;
-        n += 1;
+        last3[0] = last3[1];
+        last3[1] = last3[2];
+        last3[2] = i + 1;
+        n = @min(n + 1, 3);
     };
-    if (n == 0) return h;
-    if (n == 1) return h[starts[0]..];
-    const last2 = h[starts[n - 2]..];
-    const two_level = [_][]const u8{ "co.uk", "com.au", "co.jp", "com.br", "co.in", "com.cn", "co.nz", "com.tw", "co.kr", "com.mx", "co.za" };
-    if (n >= 2 and std.mem.eql(u8, last2, "uk")) return h;
+    if (n <= 1) return h;
+    const last2 = h[last3[1]..];
+    const two_level = [_][]const u8{ "co.uk", "com.au", "co.jp", "com.br", "co.in", "com.cn", "co.nz", "com.tw", "co.kr", "com.mx", "co.za", "uk" };
     for (two_level) |s| if (std.ascii.eqlIgnoreCase(last2, s)) {
-        if (n >= 3) return h[starts[n - 3]..];
+        if (n >= 3) return h[last3[0]..];
         return h;
     };
-    _ = labels;
     return last2;
 }
 
@@ -328,7 +326,7 @@ fn sizeScore(sz: []const u8) i64 {
 
 fn typeScore(ty: []const u8) i64 {
     const ct = canonicalType(ty) orelse return 50;
-    if (std.mem.eql(u8, ct, "image/svg+xml") or std.mem.eql(u8, ct, "image/png")) return 0;
+    if (std.mem.eql(u8, ct, "image/png")) return 0;
     if (std.mem.eql(u8, ct, "image/x-icon")) return 5;
     return 10;
 }
@@ -342,42 +340,30 @@ pub fn originFavicon(a: std.mem.Allocator, page_url: []const u8) ?[]const u8 {
     return std.fmt.allocPrint(a, "{s}/favicon.ico", .{origin}) catch return null;
 }
 
-/// Fetch the page's icon (link, else /favicon.ico) and cache it; the icon URL or null.
-/// A failure is silent; a redirect to another site is refused. `domains`: fetch allow list.
+/// Fetch the page's icon (the best link, else /favicon.ico) and cache it; the icon
+/// URL or null. One try, bounded by iconTimeoutMs, so the page's reply waits at most
+/// that long for its icon. A failure is silent; a redirect to another site is refused.
 pub fn fetchAndCache(c: *const Cache, a: std.mem.Allocator, io: std.Io, page_url: []const u8, html: []const u8, opts: web.Options, domains: ?*const Domains) ?[]const u8 {
     const key = (normalizeDomain(a, cites.domain(page_url)) catch return null) orelse return null;
     if (c.cachedUrl(a, key, nowSeconds())) |u| return u;
-    var tried: [2][]const u8 = .{ "", "" };
-    var n: usize = 0;
-    if (iconLink(a, html, page_url)) |u| {
-        tried[n] = u;
-        n += 1;
-    }
-    if (originFavicon(a, page_url)) |u| {
-        if (n == 0 or !std.mem.eql(u8, u, tried[0])) {
-            tried[n] = u;
-            n += 1;
-        }
-    }
+    const url = (iconLink(a, html, page_url) orelse originFavicon(a, page_url)) orelse return null;
     var o = opts;
     o.max_bytes = max_bytes;
-    o.accept = "image/png,image/svg+xml,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/webp;q=0.8,*/*;q=0.3";
+    o.timeout_ms = iconTimeoutMs;
+    o.accept = "image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/webp;q=0.8,*/*;q=0.3";
     o.post = null;
     o.headers = &.{};
-    for (tried[0..n]) |u| {
-        if (domains) |d| if (!d.allows(u, true)) continue;
-        const page = web.get(a, io, u, o) catch continue;
-        if (page.status != 200 or page.cut) continue;
-        if (!sameSite(a, page_url, page.url)) continue; // redirected to another site
-        if (domains) |d| if (!d.allows(page.url, true)) continue;
-        const real = sniff(page.body) orelse continue;
-        const hdr = canonicalType(page.content_type);
-        if (page.content_type.len > 0 and hdr == null and !std.ascii.eqlIgnoreCase(std.mem.trim(u8, std.mem.sliceTo(page.content_type, ';'), " \t"), "application/octet-stream")) continue;
-        if (hdr) |h| if (!std.mem.eql(u8, h, real)) continue;
-        if (!c.put(a, key, real, page.body, nowSeconds())) continue;
-        return std.fmt.allocPrint(a, "/zinc/favicon/{s}", .{key}) catch return null;
-    }
-    return null;
+    if (domains) |d| if (!d.allows(url, true)) return null;
+    const page = web.get(a, io, url, o) catch return null;
+    if (page.status != 200 or page.cut) return null;
+    if (!sameSite(a, page_url, page.url)) return null; // redirected to another site
+    if (domains) |d| if (!d.allows(page.url, true)) return null;
+    const real = sniff(page.body) orelse return null;
+    const hdr = canonicalType(page.content_type);
+    if (page.content_type.len > 0 and hdr == null and !std.ascii.eqlIgnoreCase(std.mem.trim(u8, std.mem.sliceTo(page.content_type, ';'), " \t"), "application/octet-stream")) return null;
+    if (hdr) |h| if (!std.mem.eql(u8, h, real)) return null;
+    if (!c.put(a, key, real, page.body, nowSeconds())) return null;
+    return std.fmt.allocPrint(a, "/zinc/favicon/{s}", .{key}) catch return null;
 }
 
 test "icon link: forms, resolution, same-site only, junk schemes refused" {
@@ -404,11 +390,47 @@ test "icon link: forms, resolution, same-site only, junk schemes refused" {
 test "sniffing refuses text pretending to be an image" {
     try std.testing.expectEqualStrings("image/png", sniff("\x89PNG\r\n\x1a\nrest").?);
     try std.testing.expectEqualStrings("image/x-icon", sniff("\x00\x00\x01\x00rest").?);
-    try std.testing.expectEqualStrings("image/svg+xml", sniff(" <svg xmlns=\"x\"></svg>").?);
+    try std.testing.expect(sniff(" <svg xmlns=\"x\"></svg>") == null); // svg refused: script-capable text
     try std.testing.expect(sniff("hello, definitely not a png") == null);
     try std.testing.expect(sniff("<html>a png in name only</html>") == null);
     try std.testing.expectEqualStrings("image/x-icon", canonicalType("image/vnd.microsoft.icon").?);
     try std.testing.expect(canonicalType("text/html") == null);
+}
+
+test "favicons: svg sniffed and cached is refused; registrable and icon fetch bound" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // SVG is refused by type, by sniff and by the cache: a script-carrying
+    // <svg onload=...> must never be stored or served as an icon.
+    try t.expect(canonicalType("image/svg+xml") == null);
+    try t.expect(sniff("<svg xmlns=\"x\" onload=\"alert(1)\"></svg>") == null);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var cache: Cache = .{ .dir = try std.fmt.allocPrint(a, "{s}/favicons", .{root}), .io = t.io };
+    const svg = "<svg xmlns=\"x\" onload=\"alert(1)\"></svg>";
+    try t.expect(!cache.put(a, "evil.com", "image/svg+xml", svg, 1000));
+    // an already-cached svg entry (meta + data written by hand, as an older build left)
+    // is not served either
+    try std.Io.Dir.cwd().createDirPath(t.io, cache.dir);
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/evil.com", .{cache.dir}), .data = svg });
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/evil.com.meta", .{cache.dir}), .data = "image/svg+xml 1000\n" });
+    try t.expect(cache.get(a, "evil.com", 1000) == null);
+    // registrable: one dot keeps the host (else every .com is one site), deep hosts
+    // do not overflow the dot table, subdomains share the registrable site
+    try t.expectEqualStrings("example.com", registrable("example.com"));
+    try t.expectEqualStrings("example.com", registrable("cdn.example.com"));
+    try t.expectEqualStrings("example.co.uk", registrable("www.example.co.uk"));
+    try t.expectEqualStrings("example.com", registrable("a.b.c.d.e.f.g.h.i.j.example.com"));
+    try t.expectEqualStrings("example.co.uk", registrable("a.b.example.co.uk"));
+    try t.expect(!sameSite(a, "https://example.com/x", "https://tracker.com/i.png"));
+    try t.expect(sameSite(a, "https://example.com/x", "https://cdn.example.com/i.png"));
+    try t.expect(!sameSite(a, "https://example.com/x", "https://a.b.c.d.e.f.g.h.i.j.other.com/i.png"));
+    // the icon fetch is bounded: one constant, 2 s
+    try t.expectEqual(@as(u64, 2_000), iconTimeoutMs);
 }
 
 test "cache: store, hit, expiry, cap, no tmp left behind" {
