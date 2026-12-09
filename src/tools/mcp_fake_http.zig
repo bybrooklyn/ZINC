@@ -26,9 +26,18 @@ pub fn start(f: *Fake) !void {
 
 pub fn stop(f: *Fake) void {
     f.stop_flag.store(true, .release);
+    wake(f.port); // on macOS shutdown does not wake a blocked accept; a connection does
     _ = std.c.shutdown(f.fd, 2);
     f.thread.join();
     _ = std.c.close(f.fd);
+}
+
+fn wake(port: u16) void {
+    const s = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (s < 0) return;
+    defer _ = std.c.close(s);
+    const addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    _ = std.c.connect(s, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in));
 }
 
 fn loop(f: *Fake) void {

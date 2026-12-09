@@ -13,7 +13,7 @@ const Value = std.json.Value;
 /// Run `t` with the tools (the caller holds the model, as for any conversation turn).
 pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     var tap: Tap = .{ .t = t };
-    var o = try agent.chatTurn(t.a, t.cfg, .{ .body = t.body, .msgs = t.msgs, .conversation = t.conv_id, .attachments = attachments, .tainted = tainted }, tap.sink());
+    var o = try agent.chatTurn(t.a, t.cfg, .{ .body = t.body, .msgs = t.msgs, .conversation = t.conv_id, .attachments = attachments, .tainted = tainted, .guard = false }, tap.sink());
     defer o.deinit();
     const a = t.a;
     t.content.clearRetainingCapacity();

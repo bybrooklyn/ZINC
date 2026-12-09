@@ -16,6 +16,8 @@ const prefix_cache = @import("prefix_cache.zig");
 const PrefixCache = prefix_cache.Cache;
 const kv_room = @import("kv_room.zig");
 const ConvStore = @import("conv_store.zig").Store;
+const spec_sel = @import("spec_sel.zig");
+const think_budget = @import("think_budget.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -79,6 +81,8 @@ pub const Session = struct {
     lookup: ?spec.Lookup = null,
     spec_stats: spec.Stats = .{},
     spec_depth: spec.Depth = .{}, // the conversation's (Options.adapt)
+    spec_sel: ?*spec_sel.Sel = null, // drafts chosen by expert cost (with adapt)
+    spec_sel_tried: bool = false,
     /// CLI-only timing, enabled after the initial sample.
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
@@ -100,6 +104,8 @@ pub const Session = struct {
     /// The last restore from `conv`: its tokens and time (0 when there was none).
     restored_tokens: usize = 0,
     restore_ns: u64 = 0,
+    /// Where the last reuse came from (null: nothing reused).
+    reuse_src: ?prefix_cache.Source = null,
     snap_tokens: std.ArrayList(u32) = .empty,
     /// The next prompt's images (set before generate, cleared by it): where each starts in
     /// the prompt, its merged-patch grid, its encoder output and a hash of its bytes.
@@ -109,6 +115,10 @@ pub const Session = struct {
     /// <|im_start|>: chat prompts leave entries there at their system turns' ends.
     turn: ?u32 = null,
     runner: ?Runner = null,
+    /// A cap on thinking tokens (think_budget.zig), set and cleared by the caller.
+    think: ?*think_budget.Budget = null,
+    /// The prompt continues a reply (think_budget): the end-of-prompt snapshot stays put.
+    mid_reply: bool = false,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
     img_hashes: std.ArrayList(u64) = .empty,
@@ -135,8 +145,10 @@ pub const Session = struct {
         if (self.gdn_rd) |*r| r.deinit();
         self.snap_tokens.deinit(self.gpa);
         if (self.lookup) |*lookup| lookup.deinit();
+        if (self.spec_sel) |s| s.destroy();
         self.history.deinit(self.gpa);
         self.img_hashes.deinit(self.gpa);
+        self.st.routes = null;
         self.st.deinit();
     }
 
@@ -169,24 +181,29 @@ pub const Session = struct {
         return n >= cs.min_tokens and n != self.conv_saved and n == sn.pos and sn.spans_len == 0 and !sn.kv_f32;
     }
 
-    /// Restore from `conv` if it holds more of `prompt` than `have` tokens by a margin.
+    /// Restore from `conv` (or the prefix cache's spill store) if it holds more of `prompt`
+    /// than `have` tokens and reading it beats prefilling the difference.
     /// wiped: a load failed after the state was forgotten (nothing in memory is left).
     fn convRestore(self: *Session, prompt: []const u32, have: usize) enum { no, yes, wiped } {
-        const cs = self.conv orelse return .no;
-        const gain = 256; // less is quicker to prefill than to read
-        if (prompt.len < have + gain) return .no;
-        // either codec: kv_room may have switched the saved conversation to NVFP4
+        const cost: prefix_cache.Cost = if (self.prefixes) |pc| pc.cost else .{};
+        const spill = if (self.prefixes) |pc| pc.spill else null;
+        var cs: *ConvStore = undefined;
         var codec = self.kv_base;
         var best: ?@import("conv_store.zig").Entry = null;
-        for ([_]@TypeOf(codec){ self.kv_base, if (self.kv_base == .bf16) .nvfp4 else .bf16 }) |k| {
-            const x = cs.match(prompt, k) orelse continue;
-            if (best == null or x.n > best.?.n) {
-                best = x;
-                codec = k;
+        // either codec: kv_room may have switched the saved conversation to NVFP4
+        for ([_]?*ConvStore{ self.conv, if (spill != null and spill != self.conv) spill else null }) |c| {
+            const store = c orelse continue;
+            for ([_]@TypeOf(codec){ self.kv_base, if (self.kv_base == .bf16) .nvfp4 else .bf16 }) |k| {
+                const x = store.match(prompt, k) orelse continue;
+                if (best == null or x.n > best.?.n) {
+                    best = x;
+                    codec = k;
+                    cs = store;
+                }
             }
         }
         const e = best orelse return .no;
-        if (e.n < have + gain or (self.images.len > 0 and self.images[0].start < e.n)) return .no;
+        if (e.n <= have or !cost.reloadWins(e.n - have, e.size) or (self.images.len > 0 and self.images[0].start < e.n)) return .no;
         const t0 = self.generationNow();
         self.forget();
         self.st.kv_codec = codec; // the file's (forget went back to kv_base)
@@ -232,12 +249,14 @@ pub const Session = struct {
         const images = self.images;
         var start: usize = 0;
         var kept = true;
+        var src: prefix_cache.Source = .slot;
         var own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
         // not one a switched conversation left (kv_room): this one starts in its own codec
         const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
         var snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
         self.restored_tokens = 0;
         self.restore_ns = 0;
+        self.reuse_src = null;
         const conv = self.convRestore(prompt, @max(own, snap_len, if (shared) |x| x.len else 0));
         if (conv == .wiped) { // only the shared prefixes and the disk cache are left
             own = 0;
@@ -246,6 +265,7 @@ pub const Session = struct {
         if (conv == .yes) {
             start = self.history.items.len;
             kept = false;
+            src = .disk;
         } else if (own > 0 and (shared == null or shared.?.len <= own)) {
             start = own;
         } else if (shared != null and shared.?.len > snap_len) {
@@ -255,6 +275,7 @@ pub const Session = struct {
             try self.history.appendSlice(self.gpa, prompt[0..shared.?.len]);
             start = shared.?.len;
             kept = false;
+            src = .shared;
             self.prefixes.?.hit(shared.?);
         } else if (snap_len > 0 and blk: {
             try self.snap.?.restore(&self.st);
@@ -274,11 +295,14 @@ pub const Session = struct {
                     start = hit.?;
                     try self.history.appendSlice(self.gpa, prompt[0..start]);
                     self.disk_loads += 1;
+                    src = .disk;
                 } else self.forget(); // a file that failed halfway may have touched the state
             }
         }
         if (start > 0) self.prefix_reuses += 1;
         self.reused_tokens = start;
+        self.reuse_src = if (start == 0) null else src;
+        if (self.prefixes) |pc| pc.noteReuse(src, start);
         // the new images go into the state at their places in the prompt
         for (images) |img| {
             if (img.start < start) continue;
@@ -288,15 +312,40 @@ pub const Session = struct {
         return .{ .start = start, .kept = kept };
     }
 
-    /// Prefill prompt[start..], leaving prefix-cache entries at its marks on the way.
+    /// Prefill prompt[start..], leaving prefix-cache entries at its marks and every
+    /// `every` tokens on the way.
     fn prefillMarked(self: *Session, prompt: []const u32, start: usize, part: usize, sink: ?prefill.Sink) !?[]const f32 {
         var at = start;
-        for (self.marks(prompt, start, part)) |mk| if (mk > at) {
+        const fixed = self.marks(prompt, start, part);
+        const img: ?usize = if (self.images.len > 0) self.images[0].start else null;
+        while (true) {
+            const mk = self.nextMark(prompt, at, fixed, img);
+            if (mk == 0) break;
+            const t0 = self.generationNow();
             _ = try self.model.prefillFed(&self.st, prompt[at..mk], false, self.output, sink);
-            self.share(prompt);
+            if (self.prefixes) |pc| pc.cost.noteTps(mk - at, self.generationNow() - t0);
+            self.share(prompt, if (isFixed(fixed, mk)) .marked else .periodic);
             at = mk;
-        };
+        }
         return self.model.prefillFed(&self.st, prompt[at..], true, self.output, sink);
+    }
+
+    fn isFixed(fixed: [3]usize, at: usize) bool {
+        return std.mem.indexOfScalar(usize, &fixed, at) != null;
+    }
+
+    /// The next place past `from` where prefill leaves a prefix-cache entry (0: none): the
+    /// first of `fixed` (marks) and the cache's periodic ones; `img`: the first image's start.
+    pub fn nextMark(self: *const Session, prompt: []const u32, from: usize, fixed: [3]usize, img: ?usize) usize {
+        var best: usize = 0;
+        for (fixed) |m| if (m > from and (best == 0 or m < best)) {
+            best = m;
+        };
+        if (self.prefixes) |pc| {
+            const p = pc.nextPeriodic(from, prompt.len, img);
+            if (p > 0 and (best == 0 or p < best)) best = p;
+        }
+        return best;
     }
 
     /// How much of `prompt` this state's last prompt or history shares (before reuse).
@@ -319,8 +368,42 @@ pub const Session = struct {
     }
 
     /// File the state as the end of prompt[0..pos] (not one kv_room switched to NVFP4).
-    pub fn share(self: *Session, prompt: []const u32) void {
-        if (self.st.kv_codec == self.kv_base) self.prefixes.?.put(&self.st, prompt[0..self.st.pos]) catch {};
+    pub fn share(self: *Session, prompt: []const u32, kind: prefix_cache.Kind) void {
+        if (self.st.kv_codec == self.kv_base) self.prefixes.?.putKind(&self.st, prompt[0..self.st.pos], kind) catch {};
+    }
+
+    pub const Warmed = enum { held, disk, prefilled };
+
+    /// The state at the end of `prefix` as the shared prefix cache's pinned entry, for the
+    /// chats that start with it (serve's system prompt and tools): held there already, read
+    /// back from the spill store (a restart), or prefilled once; this session is left at its
+    /// end. A stop (SIGINT/SIGTERM) ends the prefill at its next chunk.
+    pub fn warm(self: *Session, prefix: []const u32) !Warmed {
+        const pc = self.prefixes orelse return error.NoPrefixCache;
+        if (prefix.len < pc.min_len) return error.PrefixTooShort; // the cache would not keep it
+        if (pc.pin(prefix)) return .held;
+        self.images = &.{};
+        self.forget();
+        // a saved state that ends at `prefix` matches a prompt one token longer: the next turn
+        const probe = if (self.turn) |t| try std.mem.concat(self.gpa, u32, &.{ prefix, &.{t} }) else try self.gpa.dupe(u32, prefix);
+        defer self.gpa.free(probe);
+        const start = (try self.reuse(probe)).start; // the spill store, or the template's turn shared
+        const how: Warmed = if (start == prefix.len and self.reuse_src == .disk) .disk else .prefilled;
+        if (start < prefix.len) {
+            const hook = self.st.chunk_hook;
+            defer self.st.chunk_hook = hook;
+            self.st.chunk_hook = .{ .ctx = self, .f = stopped };
+            _ = try self.model.prefillFed(&self.st, prefix[start..], false, self.output, null);
+        }
+        self.history.shrinkRetainingCapacity(start);
+        try self.history.appendSlice(self.gpa, prefix[start..]);
+        self.share(prefix, .pinned);
+        if (!pc.pin(prefix)) return error.NotKept; // larger than the whole budget
+        return how;
+    }
+
+    fn stopped(_: *anyopaque) anyerror!void {
+        if (@import("../sys/shutdown.zig").requested()) return error.ShuttingDown;
     }
 
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep
@@ -331,13 +414,18 @@ pub const Session = struct {
         // the snapshot shares the BF16 pages: drop it so they go back
         if (self.snap) |*sn| sn.release();
         self.snap_tokens.clearRetainingCapacity();
-        try kv_room.toNvfp4(&self.st, self.model);
+        // it converts layer by layer: failed half way, the KV is neither codec's
+        kv_room.toNvfp4(&self.st, self.model) catch |e| {
+            self.forget();
+            return e;
+        };
     }
 
     /// After prefilling prompt[start..]: the history, the end-of-prompt snapshot and, after
     /// real work, the disk cache.
     pub fn endPrompt(self: *Session, prompt: []const u32, start: usize) !void {
         try self.history.appendSlice(self.gpa, prompt[start..]);
+        if (self.mid_reply) return;
         if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
         try self.snap.?.save(&self.st);
         self.snap_tokens.clearRetainingCapacity();
@@ -365,6 +453,22 @@ pub const Session = struct {
     /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.
     /// Stops at `stop_id` or the model's EOS; neither is reported.
     pub fn generateStream(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        prompt: []const u32,
+        max_tokens: usize,
+        stop_id: ?u32,
+        params: sampler.SampleParams,
+        ctx: anytype,
+        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
+    ) !usize {
+        if (self.think) |b| return think_budget.run(self, b, alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
+        return self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
+    }
+
+    /// generateStream without the thinking budget (what think_budget.run calls: a call back
+    /// into generateStream would instantiate run again with each wrapper, without end).
+    pub fn streamPlain(
         self: *Session,
         alloc: std.mem.Allocator,
         prompt: []const u32,
@@ -429,6 +533,7 @@ pub const Session = struct {
             return e;
         }).?;
         if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
+        if (std.c.getenv("ZINC_LOGITS_OUT")) |p| dumpLogits(p, logits);
         const snap_start = ttft.now();
         try self.endPrompt(prompt, start);
         if (drafter) |d| if (d.mark) |m| m(d.ctx);
@@ -483,17 +588,16 @@ pub const Session = struct {
             self.st.decode_profile = self.decode_profile;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
-            if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.drafterRows(d, 1, self.st.streams));
+            if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.st.streams);
         }
         return produced;
     }
 
-    /// What a stream-fed drafter takes for n tokens just fed: the target's taps (a block
-    /// drafter), else their final streams (`streams`).
-    fn drafterRows(self: *const Session, d: spec.Drafter, n: usize, streams: []const f32) []const f32 {
-        if (!d.taps) return streams;
-        const tp = self.st.taps.?;
-        return tp.rows[0 .. n * tp.width()];
+    /// ZINC_LOGITS_OUT=FILE: the logits after each prompt, raw F32 (two prefill paths' A/B).
+    fn dumpLogits(path: [*:0]const u8, lg: []const f32) void {
+        const f = std.c.fopen(path, "wb") orelse return;
+        defer _ = std.c.fclose(f);
+        _ = std.c.fwrite(std.mem.sliceAsBytes(lg).ptr, 1, 4 * lg.len, f);
     }
 
     pub fn specOptions(self: *Session) ?spec.Options {
@@ -563,8 +667,8 @@ pub const Session = struct {
         const V = self.model.cfg.vocab_size;
         // a second drafter's branch (on the device trunk): room for two paths
         // a grammar constraint advances while walking, so one path only
-        // (a block drafter's taps come from one path: no trees with it)
-        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature) and !options.drafter.taps;
+        // (a block drafter's taps: the kept branch's rows move first, verifyTree)
+        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature);
         self.spec_depth.fixed_draft = options.drafter.taps;
         const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
@@ -575,6 +679,8 @@ pub const Session = struct {
         defer alloc.free(own_buf);
         const nodes = try alloc.alloc(u32, if (tree) 2 * (cap + 1) else 0);
         defer alloc.free(nodes);
+        const chain = try alloc.alloc(u32, cap + 1); // a chain round's nodes, for recycling
+        defer alloc.free(chain);
         const logits = try alloc.alloc(f32, try std.math.mul(usize, paths * (cap + 1), V));
         defer alloc.free(logits);
         // the main model's final streams of each verified position, for an MTP drafter
@@ -602,6 +708,7 @@ pub const Session = struct {
             self.history.appendAssumeCapacity(last);
             var propose_ns: u64 = 0;
             var draft_ns: u64 = 0; // (always timed: Depth reads it)
+            if (options.mix) |mx| mx.skip(); // (plan sets it when the mix drafts)
             const forced = if (self.constraint) |c| c.forced() else &.{};
             const proposed = if (forced.len > 0 and out.len > 0) blk: {
                 const n = @min(forced.len, out.len); // the grammar's forced run: drafts that hold
@@ -609,7 +716,9 @@ pub const Session = struct {
                 break :blk n;
             } else if (out.len > 0 and gate.paused == 0) blk: {
                 const most = @min(out.len, options.max_draft);
-                const want = if (options.adapt) self.spec_depth.pick(most) else most;
+                if (options.adapt) self.spec_depth.atContext(self.st.pos);
+                if (options.prior) |pr| self.spec_depth.seed(pr);
+                const want = if (options.mix) |mx| (if (mx.plan(&self.spec_depth, most, tree, self.history.items).a) |a| a.k else 0) else if (options.adapt) self.spec_depth.pick(most) else most;
                 if (want == 0) break :blk 0;
                 const clock = HeadClock.start(self);
                 const t0 = Gpu.now();
@@ -618,6 +727,8 @@ pub const Session = struct {
                 propose_ns = clock.stop(self);
                 break :blk count;
             } else 0;
+            var conf_buf: [32]f32 = undefined; // the drafts' confidences, if the drafter has them
+            const conf: []const f32 = if (proposed > 0 and forced.len == 0 and d.confidence != null) conf_buf[0..d.confidence.?(d.ctx, conf_buf[0..@min(conf_buf.len, proposed)])] else &.{};
             gate.paused -|= 1;
             var alt_n: usize = 0;
             if (tree and out.len > 0) {
@@ -632,7 +743,7 @@ pub const Session = struct {
             // prefix and sample the next token from the corresponding row.
             var k: usize = 0;
             while (k < proposed and out[k] < V) : (k += 1) {}
-            const own = own_buf[0..k]; // the first drafter's drafts, for its own score
+            var own = own_buf[0..k]; // the first drafter's drafts, for its own score
             @memcpy(own, out[0..k]);
             // a branch that is a prefix of the other adds nothing; one alone is a chain
             var alt: []const u32 = alt_out[0..alt_n];
@@ -642,27 +753,54 @@ pub const Session = struct {
                 k = alt.len;
                 alt = &.{};
             }
+            // drafts priced by the experts they add (spec_pick): fewer, or the second alone
+            var drafted = proposed; // the first drafter's drafts verified (its score's count)
+            const sel = if (options.adapt and options.mix == null and forced.len == 0 and self.constraint == null) self.specSel() else null; // a mix plans its own rounds
+            const prev = if (history_len > 0) self.history.items[history_len - 1] else last;
+            if (sel) |s| {
+                const a = s.apply(&self.spec_depth, &self.st, prev, last, out, k, alt, own, conf);
+                k = a.k;
+                alt = alt[0..a.kb];
+                if (a.own < own.len) {
+                    own = own[0..a.own];
+                    drafted = a.own;
+                }
+                s.begin(&self.st, prev, last, out[0..k], alt, a.guess);
+            }
+            const alt_v = spec_sel.altVerified(alt_out[0..alt_n], alt.len, out[0..k]);
             tokens[0] = last;
+            @memcpy(chain[0 .. k + 1], tokens[0 .. k + 1]);
             const verify_start = Gpu.now();
-            const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
+            const round = self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes) catch |e| {
+                if (sel) |s| s.abort(&self.st);
+                return e;
+            };
+            const verify_ns = Gpu.now() - verify_start;
+            // two branches that went as one (no mirror, no room): the mix stops planning trees
+            if (options.mix) |mx| if (k > 0 and alt.len > 0 and !round.tree) mx.treeFailed();
+            const distinct = if (sel) |s| s.end(&self.spec_depth, &self.st) else null;
             // a round's rows as verified (drafts dropped for want of room: a plain step)
             const rows_n = if (!round.verified_draft) 1 else if (round.tree) k + alt.len + 2 else k + 1;
-            const verify_ns = Gpu.now() - verify_start;
+            self.recycle(options, params, round, if (round.tree) nodes[0..rows_n] else chain[0..rows_n], logits);
             // each drafter scored by how many of its own drafts lead what came out
             const emitted = tokens[1 .. round.consumed + 1];
             const own_accepted = leading(own, emitted);
-            if (alt_n > 0) if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, leading(alt_out[0..alt_n], emitted), alt_n);
+            if (alt_v > 0) {
+                const alt_accepted = leading(alt_out[0..alt_v], emitted);
+                if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, alt_accepted, alt_v);
+                if (options.adapt and round.verified_draft) self.spec_depth.observeAlt(alt_accepted, alt_v);
+            }
             // All output IDs from one verification round become available together.
             const generated_at = if (self.generation_usage != null) self.generationNow() else 0;
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
             const feed_start = Gpu.now();
             if (d.accept) |accept| {
                 const clock = HeadClock.start(self);
-                accept(d.ctx, tokens[0..round.consumed], if (d.taps) self.drafterRows(d, round.consumed, &.{}) else rows[0 .. round.consumed * self.st.streams.len]);
+                accept(d.ctx, tokens[0..round.consumed], if (rows.len > 0) rows[0 .. round.consumed * self.st.streams.len] else &.{});
                 _ = clock.stop(self);
             }
             // the head's feed is part of a round's time (plain rounds feed it too)
-            if (options.adapt) self.spec_depth.timed(rows_n, verify_ns + (Gpu.now() - feed_start), draft_ns, proposed);
+            if (options.adapt) self.spec_depth.timed(rows_n, verify_ns + (Gpu.now() - feed_start), draft_ns, proposed, distinct);
             if (self.st.decode_profile) |profile| {
                 const timing = if (round.verified_draft) &self.spec_stats.draft else &self.spec_stats.no_draft;
                 timing.total_ns += self.decodeElapsed(round_start);
@@ -675,10 +813,13 @@ pub const Session = struct {
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += own_accepted;
-            if (proposed > 0) {
-                if (d.observe) |observe| observe(d.ctx, own_accepted, proposed);
+            if (drafted > 0) {
+                if (d.observe) |observe| observe(d.ctx, own_accepted, drafted);
                 // a grammar's forced run holds by construction: not the drafter's to score
-                if (!options.adapt) gate.score(options, own_accepted, proposed) else if (round.verified_draft and forced.len == 0) self.spec_depth.observe(own_accepted, proposed);
+                if (!options.adapt) gate.score(options, own_accepted, drafted) else if (round.verified_draft and forced.len == 0) {
+                    self.spec_depth.observe(own_accepted, drafted);
+                    self.spec_depth.observeConf(conf[0..@min(conf.len, drafted)], own_accepted);
+                }
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
@@ -695,6 +836,25 @@ pub const Session = struct {
             }
         }
         return produced;
+    }
+
+    /// Drafters that recycle (Drafter.rows) get each verified node and the top token after it.
+    fn recycle(self: *Session, options: spec.Options, params: sampler.SampleParams, round: Round, toks: []const u32, logits: []const f32) void {
+        const a = options.drafter.rows;
+        const b = if (options.alt) |x| x.rows else null;
+        var top: [64]u32 = undefined;
+        if (a == null and b == null or toks.len > top.len) return;
+        const V = self.model.cfg.vocab_size;
+        const ids = if (self.st.dev != null and round.verified_draft and self.greedyRounds(params)) verify_dev.ids(self.st.dev.?) else null;
+        for (top[0..toks.len], 0..) |*t, r| t.* = if (ids) |g| g[r] else sampler.argmax(logits[r * V ..][0..V]);
+        if (a) |f| f(options.drafter.ctx, toks, top[0..toks.len]);
+        if (b) |f| f(options.alt.?.ctx, toks, top[0..toks.len]);
+    }
+
+    pub fn specSel(self: *Session) ?*spec_sel.Sel {
+        if (!self.spec_sel_tried) self.spec_sel = spec_sel.Sel.create(self.gpa, self.model);
+        self.spec_sel_tried = true;
+        return self.spec_sel;
     }
 
     /// How many of drafts lead `emitted` (the round's tokens after its root).
@@ -944,6 +1104,7 @@ pub const Session = struct {
         // the kept path in the places the caller reads
         @memcpy(tokens[0..consumed], nodes[o..][0..consumed]);
         if (rows.len > 0 and b_wins) std.mem.copyForwards(f32, rows[0 .. consumed * W], rows[o * W ..][0 .. consumed * W]);
+        if (b_wins) if (self.st.taps) |tp| tp.keep(o, consumed);
         if (greedy) try verify_dev.rowTo(d, o + w.position, self.st.logits) else if (self.output == null) @memcpy(self.st.logits, logits[(o + w.position) * V ..][0..V]);
         tokens[consumed] = w.next;
         self.spec_stats.tree_rounds += 1;
@@ -1362,6 +1523,39 @@ pub const TinyMtp = struct {
     }
 };
 
+test "MTP sibling branch: the first draft's runner-up and its chain, once, for its history" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+    gpa.free(try s.generate(gpa, &.{ 11, 22, 33, 44, 55 }, 12, null, .{}));
+    const d = &mtp.drafter;
+    const hist = try std.mem.concat(gpa, u32, &.{ d.seen.items, &.{7} });
+    defer gpa.free(hist);
+    var out: [3]u32 = undefined;
+    var alt: [3]u32 = undefined;
+    const main = d.drafter();
+    try testing.expectEqual(@as(usize, 3), main.propose(main.ctx, hist, &out));
+    const pos = mtp.head.state.pos;
+    const sib = d.sibling();
+    try testing.expectEqual(@as(usize, 0), sib.propose(sib.ctx, hist, &alt)); // off
+    d.sib_len = 3;
+    try testing.expectEqual(@as(usize, 3), main.propose(main.ctx, hist, &out));
+    try testing.expectEqual(pos, mtp.head.state.pos); // only the teacher-forced entry stays
+    try testing.expectEqual(@as(usize, 0), sib.propose(sib.ctx, hist[0 .. hist.len - 1], &alt)); // not its history
+    try testing.expectEqual(@as(usize, 3), sib.propose(sib.ctx, hist, &alt));
+    try testing.expect(alt[0] != out[0] and alt[0] < model.cfg.vocab_size);
+    try testing.expectEqual(@as(usize, 0), sib.propose(sib.ctx, hist, &alt)); // once
+}
+
 test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1..4" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);
@@ -1436,7 +1630,7 @@ test "MTP over a draft vocabulary without the likely tokens: greedy output uncha
     try testing.expectEqualSlices(u32, expected, got);
     try testing.expectEqual(@as(u64, 0), s.spec_stats.accepted);
     try testing.expect(s.spec_depth.p[0] < 0.1);
-    // after the first ones, rounds draft only as Depth's probes (1 in 8)
+    // after the first ones, rounds draft only as Depth's probes (1 in 4 to 64)
     try testing.expect(s.spec_stats.drafted < 40);
 }
 
@@ -1873,6 +2067,8 @@ test "session ngram proposals match a fresh search across history reuse and repl
 
 test {
     _ = @import("constrained_test.zig");
+    _ = @import("think_budget.zig");
+    _ = @import("think_budget_test.zig");
 }
 
 test "walkTree: one sample a position, from the target at temperature > 0" {

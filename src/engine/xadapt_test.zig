@@ -101,6 +101,13 @@ test "adaptive VRAM: grow and shrink mid-generation keep the tokens; same schedu
     try t.expectEqualSlices(f32, base.logits[0 .. 21 * V], a.logits[0 .. 21 * V]);
     // the same schedule twice: bit for bit
     try t.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a.logits)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b.logits)));
+    // and with the CPU routing (the GPU's map follows every resize: xroute.zig)
+    @import("xroute.zig").on = false;
+    const cr = gen(&w, gpu, &sched);
+    @import("xroute.zig").on = true;
+    const cpu = try cr;
+    defer cpu.deinit();
+    try t.expectEqualSlices(u32, @ptrCast(a.logits), @ptrCast(cpu.logits));
     // what VRAM held followed the schedule (two resident layers take the padded slots'
     // room back: 221 KB a layer against 8 slots of 410 KB)
     try t.expect(a.held[30] > a.held[10] and a.held[50] < a.held[30] and a.held[70] < a.held[50] and a.held[90] > a.held[70]);
@@ -182,7 +189,7 @@ fn expectIntact(x: *xcache.XCache, m: *const qwen4.Model) !void {
                 if (sl < 0) continue;
                 break :blk x.pool + x.phys[@intCast(sl)] * x.stride;
             };
-            x.convert(&bp.gu[e], &bp.dn[e], want);
+            x.stage(&bp.gu[e], &bp.dn[e], want);
             try hal.Backend.download(got, at, x.gpu.stream);
             try hal.Backend.syncStream(x.gpu.stream);
             try t.expectEqualSlices(u8, want, got);

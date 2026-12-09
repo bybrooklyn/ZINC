@@ -58,6 +58,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     try gpu.put(r.xd, xh);
     const layer_mb = @as(f64, @floatFromInt(lay.layerBytes(0))) / 1e6;
     try out.print("prefill experts on the GPU: {d} of {d} experts a token, {d:.0} MB a layer ({d} layers in RAM stand in for {d})\n", .{ K, E, layer_mb, LH, L });
+    if (std.c.getenv("ZINC_XPF_BENCH_HOT") != null) { // the skewed part alone
+        try hotCold(&r, rnd, out);
+        return 0;
+    }
     const b = try chunk(gpa, rnd, N);
     for ([_]bool{ true, false }) |pin| {
         var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
@@ -88,7 +92,85 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         try out.flush();
     }
     try sweep(&r, rnd, out);
+    try hotCold(&r, rnd, out);
     return 0;
+}
+
+/// Skewed routing, one popularity for every chunk (xsim_gen's global shape, rank^-0.3
+/// exp(-rank/60) over a random order; ZINC_XPF_BENCH_SKEW=D: exp(-rank/D), 30 routes 66%
+/// of the experts at 512 tokens, the real 32K prompt 68%): the auto share in id order
+/// (today) against ranked by the chunk before (xpf adapt; a prompt whose chunks route
+/// alike, the best case), then that with skip (late pieces copy only routed experts).
+fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
+    const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3 else 3;
+    const dk: ?f32 = if (std.c.getenv("ZINC_XPF_BENCH_SKEW")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch null else null;
+    var p: [E]f32 = undefined;
+    var perm: [E]u16 = undefined;
+    for (&perm, 0..) |*v, i| v.* = @intCast(i);
+    rnd.shuffle(u16, &perm);
+    var sum: f32 = 0;
+    for (perm, 1..) |e, rk| {
+        const x: f32 = @floatFromInt(rk);
+        p[e] = if (dk) |d| @exp(-x / d) else std.math.pow(f32, x, -0.3) * @exp(-x / 60);
+        sum += p[e];
+    }
+    var top: f32 = 0;
+    for (perm[0 .. E / 4]) |e| top += p[e] / sum;
+    try out.print("  skewed routing (busiest quarter {d:.0}% of choices), auto share; tokens, experts routed, then eg, tok/s, MB copied a layer and the CPU measured over modelled: id order, hottest first by the chunk before, the faster a layer (auto), auto with skip:\n", .{100 * top});
+    for ([_]usize{ N / 4, N / 2, N }) |n| {
+        const b = try skewed(r.gpa, rnd, n, &p);
+        const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;
+        var used: usize = 0;
+        for (0..E) |e| used += @intFromBool(b.start[e + 1] > b.start[e]);
+        try out.print("    {d:>6} {d:>3}", .{ n, used });
+        for ([_]bool{ false, true, true, true }, [_]@import("../engine/xpf_cost.zig").Order{ .id, .hot, .auto, .auto }, 0..) |ad, od, vi| {
+            var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
+            if (std.c.getenv("ZINC_XPF_CPU") == null) o.cpu = null; // (set: one share for all)
+            o.adapt = ad;
+            o.order = od;
+            o.skip = vi == 3;
+            const x = try xpf.XPf.init(r.gpa, r.gpu, r.io, &r.layers, E, H, I, K, N, o) orelse {
+                _ = try refused(out);
+                return;
+            };
+            defer x.deinit();
+            _ = try chunkMs(r, x, &b, n, trunk); // (adapt learns the chunk, skip the gaps)
+            var best: f64 = 1e9;
+            const c0 = x.copied;
+            launch_ms = 0;
+            wait_ms = 0;
+            for (0..3) |_| best = @min(best, try chunkMs(r, x, &b, n, trunk));
+            const mb = @as(f64, @floatFromInt(x.copied - c0)) / 3e6 / L;
+            try out.print("  {d:>3} {d:>7.0} {d:>4.0} k{d:.2} l{d:.1} w{d:.1}", .{ x.eg, tps(n, best), mb, x.cpu_k, launch_ms / 3 / L, wait_ms / 3 / L });
+            if (x.skip) {
+                const nl = @max(1, x.late_t[2]);
+                try out.print(" je{d}/{d} gap{d:.1} late{d:.1}+{d:.1} {s}", .{ x.je[1], x.ppl, x.tr[1] * @as(f32, @floatFromInt(n)), x.late_t[0] / nl, x.late_t[1] / nl, if (x.reg != null) "pinned" else "staged" });
+            }
+        }
+        try out.writeAll("\n");
+        try out.flush();
+    }
+}
+
+/// n tokens routed to K distinct experts each, drawn by popularity p (Gumbel top-K).
+fn skewed(gpa: std.mem.Allocator, rnd: std.Random, n: usize, p: *const [E]f32) !moe.Batch {
+    var b: moe.Batch = undefined;
+    b.sel = try gpa.alloc(u32, n * K);
+    b.wts = try gpa.alloc(f32, n * K);
+    b.order = try gpa.alloc(u32, n * K);
+    b.start = try gpa.alloc(u32, E + 1);
+    var g: [E]f32 = undefined;
+    for (0..n) |t| {
+        for (&g, p) |*v, q| v.* = @log(q) - @log(-@log(rnd.float(f32) + 1e-12));
+        for (0..K) |i| {
+            const e = std.mem.indexOfMax(f32, &g);
+            b.sel[t * K + i] = @intCast(e);
+            b.wts[t * K + i] = 1.0 / @as(f32, K);
+            g[e] = -std.math.inf(f32);
+        }
+    }
+    moe.sortSlots(&b, n * K, E);
+    return b;
 }
 
 /// Whole chunks, tok/s: a host sleep for the trunk (ZINC_XPF_BENCH_TRUNK ms a layer at 512
@@ -96,8 +178,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
 fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
     const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3 else 3;
     try out.print("  chunks, tok/s, with a {d:.0} ms trunk a layer at 512 tokens (a host sleep, in proportion):\n", .{t512});
-    try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 1/8  GPU+CPU 1/4  GPU+CPU 1/2\n");
-    const shares = [_]f32{ 0, 0.125, 0.25, 0.5 };
+    try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 1/8  GPU+CPU 1/4  GPU+CPU 3/8  GPU+CPU 1/2  GPU+CPU 5/8\n");
+    const shares = [_]f32{ 0, 0.125, 0.25, 0.375, 0.5, 0.625 };
     for ([_]usize{ N / 4, N / 2, N }) |n| {
         const b = try chunk(r.gpa, rnd, n);
         const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;
@@ -147,15 +229,26 @@ fn sleep(io: std.Io, t_ms: f64) !void {
 
 /// ms for L layers of n tokens as prefill_dev runs them: trunk (a sleep), launch, the CPU's
 /// share, finish, and the next layer's wait.
+var launch_ms: f64 = 0; // host time in launch, summed (chunkMs)
+var wait_ms: f64 = 0; // host time in the layer's last sync
+
 fn chunkMs(r: *Rig, x: *xpf.XPf, b: *const moe.Batch, n: usize, trunk: f64) !f64 {
     const t0 = Gpu.now();
     if (!try x.begin(n)) return error.GpuOom;
     for (0..L) |li| {
         try sleep(r.io, trunk);
+        const tl = Gpu.now();
         try x.launch(li, b, n, r.xd);
-        if (x.eg < E) r.cpu.run(r.pool, r.layers[li].?, b, x.eg, E);
+        launch_ms += ms(tl);
+        if (x.eg < E) {
+            const t1 = Gpu.now();
+            r.cpu.runIds(r.pool, r.layers[li].?, b, x.cpuIds(li));
+            x.noteCpu(li, b, ms(t1));
+        }
         try x.finish(n, r.yd, x.eg < E);
+        const tw = Gpu.now();
         try B.syncStream(r.gpu.stream);
+        wait_ms += ms(tw);
     }
     return ms(t0);
 }
@@ -204,9 +297,10 @@ pub const Cpu = struct {
         l: bpx.Layer,
         b: *const moe.Batch,
         lo: usize,
+        ids: ?[]const u16 = null,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const e = j.lo + i;
+            const e = if (j.ids) |d| d[i] else j.lo + i;
             const M = bpx.max_tokens;
             var ap: [M][*]const i8 = undefined;
             var sp: [M][*]const i32 = undefined;
@@ -231,5 +325,11 @@ pub const Cpu = struct {
     pub fn run(c: *const Cpu, pool: *Pool, l: bpx.Layer, b: *const moe.Batch, lo: usize, hi: usize) void {
         var job: Job = .{ .c = c, .l = l, .b = b, .lo = lo };
         pool.run(hi - lo, &job, Job.work);
+    }
+
+    /// The same over the experts `ids` (xpf's cpuIds).
+    pub fn runIds(c: *const Cpu, pool: *Pool, l: bpx.Layer, b: *const moe.Batch, ids: []const u16) void {
+        var job: Job = .{ .c = c, .l = l, .b = b, .lo = 0, .ids = ids };
+        pool.run(ids.len, &job, Job.work);
     }
 };

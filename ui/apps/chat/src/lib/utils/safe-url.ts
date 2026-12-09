@@ -13,3 +13,8 @@ export function safeHref(url: unknown): string | null {
 export function escapeHtml(s: string): string {
 	return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
+
+/** Text rendered as HTML when markdown processing fails: escaped first, so model output cannot inject markup. */
+export function markdownFallbackHtml(markdown: string): string {
+	return escapeHtml(markdown).replace(/\n/g, '<br>');
+}

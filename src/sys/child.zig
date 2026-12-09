@@ -6,17 +6,32 @@ const linux = @import("builtin").os.tag == .linux;
 
 pub const key = "ZINC_PARENT_PID";
 
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn pause() c_int;
 
 /// First thing in main: SIGTERM (a graceful stop) when the parent dies; exit at once if it
 /// is gone already.
 pub fn dieWithParent() void {
     if (!linux) return;
-    const v = std.c.getenv(key) orelse return;
-    const want = std.fmt.parseInt(std.c.pid_t, std.mem.span(v), 10) catch return;
-    _ = unsetenv(key); // not for our own children: their parent is us
-    arm(want);
+    var b: [16]u8 = undefined;
+    const v = take(std.c.environ, key, &b) orelse return; // not for our children: we are their parent
+    arm(std.fmt.parseInt(std.c.pid_t, v, 10) catch return);
+}
+
+/// `name`'s value in `env` (copied to `buf`), emptied in place. Not unsetenv: that shifts
+/// the array, which Zig's spawn reads with its length at startup (an assert, or in
+/// ReleaseFast an unset pointer in the child's environment).
+fn take(env: [*:null]?[*:0]u8, name: []const u8, buf: []u8) ?[]const u8 {
+    var i: usize = 0;
+    while (env[i]) |e| : (i += 1) {
+        const kv = std.mem.span(e);
+        if (kv.len <= name.len or kv[name.len] != '=' or !std.mem.eql(u8, kv[0..name.len], name)) continue;
+        const v = kv[name.len + 1 ..];
+        if (v.len == 0 or v.len > buf.len) return null;
+        @memcpy(buf[0..v.len], v);
+        v[0] = 0;
+        return buf[0..v.len];
+    }
+    return null;
 }
 
 /// SIGTERM when `parent` dies (a forked child calls it with getppid()).
@@ -43,6 +58,22 @@ pub fn environ(a: std.mem.Allocator) !std.process.Environ.Map {
 pub fn mark(m: *std.process.Environ.Map) !void {
     var b: [16]u8 = undefined;
     try m.put(key, try std.fmt.bufPrint(&b, "{d}", .{std.c.getpid()}));
+}
+
+test "the parent's pid leaves the environment without shifting it" {
+    const a = std.testing.allocator;
+    const strs = [_][:0]u8{ try a.dupeSentinel(u8, "A=1", 0), try a.dupeSentinel(u8, key ++ "=4242", 0), try a.dupeSentinel(u8, "B=2", 0) };
+    defer for (strs) |s| a.free(s);
+    var env: [3:null]?[*:0]u8 = .{ strs[0].ptr, strs[1].ptr, strs[2].ptr };
+    var b: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("4242", take(&env, key, &b).?);
+    try std.testing.expect(take(&env, key, &b) == null); // emptied: our children do not inherit it
+    // a spawn copies the startup array by its startup length: still whole (unsetenv: an assert)
+    const block: std.process.Environ = .{ .block = .{ .slice = @ptrCast(env[0..3 :null]) } };
+    const copy = try block.createPosixBlock(a, .{});
+    defer copy.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), copy.slice.len);
+    try std.testing.expectEqualStrings(key ++ "=", std.mem.span(copy.slice[1].?));
 }
 
 test "a child marked with our pid dies when we are killed" {

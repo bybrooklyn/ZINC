@@ -1,5 +1,6 @@
 //! Decode is a function of the tokens: identical runs from fresh states give the same logits
-//! bit for bit, with the VRAM expert cache filling and evicting, and whatever the threads.
+//! bit for bit, with the VRAM expert cache filling and evicting, whatever its size or policy
+//! (its kernels replay the CPU's, xexact.cuh), and whatever the threads.
 const std = @import("std");
 const testing = std.testing;
 const Gpu = @import("gpu.zig").Gpu;
@@ -106,11 +107,14 @@ pub fn widen(a: std.mem.Allocator) ![]u8 {
 const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
-var cache_opts: @import("xslots.zig").Opts = .{};
+pub var cache_opts: @import("xslots.zig").Opts = .{};
 pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig)
 /// The last run's deferral counts: layers kicked, sums landed, landed wrong (defer_test.zig).
 pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
-var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
+/// The last run's GPU-routed layers and, of them, those with every expert cached (xroute.zig).
+pub var last_xr: [2]u64 = .{ 0, 0 };
+pub var last_xr_made = false;
+pub var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
 
@@ -144,7 +148,7 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         if (d.xc) |x| x.deinit();
         d.xc = null;
         const c = &m.cfg;
-        const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
+        const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
         if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k, cache_opts);
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
         if (resident_mask != 0) {
@@ -170,6 +174,8 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
     if (dev) |d| if (stats) |s| {
         s.* = .{ d.xc.?.s.hits, d.xc.?.s.fills };
     };
+    last_xr = if (dev) |d| if (d.xr) |r| .{ r.routed, r.all_hit } else .{ 0, 0 } else .{ 0, 0 };
+    last_xr_made = if (dev) |d| d.xr != null else false;
     return out;
 }
 
@@ -194,12 +200,46 @@ test "decode with the expert cache filling and evicting is the same run to run, 
         defer gpa.free(b);
         try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
     }
-    // another size moves experts between the GPU and the CPU kernels: other logits (why
-    // the default size is coarse and printed)
-    const c = try run(&w, gpu, pool, 3, null);
-    defer gpa.free(c);
-    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(c)));
     try testing.expect(!gpu.failed);
+}
+
+fn sameBits(a: []const f32, b: []const f32) !void {
+    try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
+}
+
+/// Cache off, then on at 1, 2, 3 and 8 slots, both policies: one set of logits.
+fn cacheOnOff(seed: ?u64) !void {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    rotate_seed = seed;
+    defer rotate_seed = null;
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    const off = try run(&w, gpu, pool, 0, null);
+    defer gpa.free(off);
+    defer cache_opts = .{};
+    for ([_]usize{ 1, 2, 3, 8 }) |slots| for ([_]@import("xslots.zig").Opts{ .{}, .{ .policy = .lru2, .fills = 2 } }) |o| {
+        cache_opts = o;
+        var s: [2]u64 = undefined;
+        const on = try run(&w, gpu, pool, slots, &s);
+        defer gpa.free(on);
+        try testing.expect(s[0] > 0); // experts ran on the GPU
+        try sameBits(off, on);
+    };
+    try testing.expect(!gpu.failed);
+}
+
+test "decode with the expert cache on is decode with it off, bit for bit, at any size" {
+    try cacheOnOff(null);
+}
+
+test "rotated experts: the cache on or off gives the same logits bit for bit" {
+    try cacheOnOff(0x5eed);
 }
 
 test "decode is the same with the expert prefetch on and off, bit for bit" {
@@ -293,8 +333,7 @@ fn residentGaps(seed: ?u64) ![2]f64 {
     _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
     const none = try run(&w, gpu, null, 0, null);
     defer gpa.free(none);
-    // 8 slots: every expert, after warm-up. The old policy: with lfu the cached run is ~1e-8
-    // from the CPU's, which the resident path (and lru2, 2+ fills a token) is not (unexplained)
+    // 8 slots: every expert, after warm-up
     cache_opts = .{ .policy = .lru2, .fills = 2 };
     const ev = run(&w, gpu, null, 8, null);
     cache_opts = .{};
@@ -305,21 +344,20 @@ fn residentGaps(seed: ?u64) ![2]f64 {
     all_resident = false;
     const r = try res;
     defer gpa.free(r);
+    try sameBits(none, r);
+    try sameBits(none, every);
     return .{ gap(none, r)[0], gap(none, every)[0] };
 }
 
 test "with every layer's experts resident in VRAM decode is as close as with cached experts" {
-    // the same 4-bit rows as cached experts: no further from the CPU's experts than they are
+    // the same tiles and kernels as cached experts: no further from the CPU's experts than they are
     const g = try residentGaps(null);
-    std.debug.print("resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
-    try testing.expect(g[0] <= 1.1 * g[1] + 1e-6);
+    try testing.expect(g[0] == 0 and g[1] == 0); // the CPU's logits, bit for bit
 }
 
 test "resident layers take the rotated input of rotated experts" {
     const g = try residentGaps(0x5eed);
-    std.debug.print("rotated experts, resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
-    // unrotated input gave 0.236; with per-64 CPU activations both paths agree to ~1e-8
-    try testing.expect(g[0] <= 1.5 * g[1] + 1e-4);
+    try testing.expect(g[0] == 0 and g[1] == 0);
 }
 
 test "resident layers routed on the GPU decode exactly as when routed on the CPU" {
@@ -379,8 +417,8 @@ test "a mixed-format file on the GPU: cached and resident layers stay as close a
     const res = try run(&w, gpu, null, 0, null);
     all_resident = false;
     defer gpa.free(res);
-    const g = [_]f64{ gap(truth, off)[0], gap(truth, every)[0], gap(truth, res)[0] };
-    std.debug.print("mixed formats, mean KL vs the original experts: cache off {e:.3}, every expert cached {e:.3}, resident {e:.3}\n", .{ g[0], g[1], g[2] });
-    // a wrong zero point is off by ~100x: KL far above
-    try testing.expect(g[1] <= 1.1 * g[0] and g[2] <= 1.1 * g[0]);
+    // every format replayed bit for bit (a wrong zero point would be ~100x off)
+    try sameBits(off, every);
+    try sameBits(off, res);
+    try testing.expect(gap(truth, off)[0] < 1);
 }

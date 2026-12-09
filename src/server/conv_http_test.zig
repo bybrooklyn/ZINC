@@ -11,7 +11,7 @@ const live = @import("conv_live.zig");
 const Slots = @import("slots.zig").Slots;
 const Scheduler = @import("scheduler.zig").Scheduler;
 
-const Fixture = struct {
+pub const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     tmp: std.testing.TmpDir,
     ckpt: engine.Checkpoint,
@@ -20,7 +20,7 @@ const Fixture = struct {
     store: cs.Store,
     cfg: http.ServerConfig,
 
-    fn init(f: *Fixture) !void {
+    pub fn init(f: *Fixture) !void {
         const gpa = std.testing.allocator;
         f.arena = .init(gpa);
         const a = f.arena.allocator();
@@ -37,7 +37,7 @@ const Fixture = struct {
         f.cfg = .{ .io = std.testing.io, .loaded_model = &f.session, .tokenizer = tok, .max_tokens = 8, .read_timeout_ms = 5000, .conv_store = &f.store, .home = home };
         try http.ignoreSigpipe(null);
     }
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.session.deinit();
         f.model.deinit();
         f.ckpt.deinit();
@@ -45,14 +45,14 @@ const Fixture = struct {
         f.arena.deinit();
     }
     /// The whole reply to one request (headers included).
-    fn call(f: *Fixture, cfg: http.ServerConfig, method: []const u8, target: []const u8, body: []const u8) ![]const u8 {
+    pub fn call(f: *Fixture, cfg: http.ServerConfig, method: []const u8, target: []const u8, body: []const u8) ![]const u8 {
         const a = f.arena.allocator();
         const req = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}", .{ method, target, body.len, body });
         const r = try hf.exchange(std.testing.allocator, cfg, req);
         defer std.testing.allocator.free(r);
         return a.dupe(u8, r);
     }
-    fn json(f: *Fixture, method: []const u8, target: []const u8, body: []const u8) !std.json.Value {
+    pub fn json(f: *Fixture, method: []const u8, target: []const u8, body: []const u8) !std.json.Value {
         const r = try f.call(f.cfg, method, target, body);
         std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200")) catch |e| {
             std.debug.print("{s} {s}: {s}\n", .{ method, target, r });
@@ -60,12 +60,12 @@ const Fixture = struct {
         };
         return std.json.parseFromSliceLeaky(std.json.Value, f.arena.allocator(), r[std.mem.indexOf(u8, r, "\r\n\r\n").? + 4 ..], .{});
     }
-    fn path(f: *Fixture, comptime fmt: []const u8, args: anytype) ![]const u8 {
+    pub fn path(f: *Fixture, comptime fmt: []const u8, args: anytype) ![]const u8 {
         return std.fmt.allocPrint(f.arena.allocator(), fmt, args);
     }
 };
 
-fn stats(msg: std.json.Value) std.json.ObjectMap {
+pub fn stats(msg: std.json.Value) std.json.ObjectMap {
     return msg.object.get("stats").?.object;
 }
 

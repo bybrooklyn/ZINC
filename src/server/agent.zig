@@ -2,6 +2,7 @@
 //! chatTurn is the one entry: request in, events out through a Sink, the turn back.
 const std = @import("std");
 const http = @import("http.zig");
+const reqlog = @import("reqlog.zig");
 const ctx_limit = @import("ctx_limit.zig");
 const grammar_req = @import("../tok/grammar_req.zig");
 const stream_decoder = @import("../tok/stream_decoder.zig");
@@ -16,6 +17,7 @@ const shutdown = @import("../sys/shutdown.zig");
 const conv_ids = @import("conv_ids.zig");
 const chat = @import("../tok/chat.zig");
 const agent_api = @import("agent_api.zig");
+const think_req = @import("think_req.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -34,6 +36,8 @@ pub const Request = struct {
     tainted: bool = false,
     /// The stored history `body` came from: its replies' own ids go in (conv_ids.zig).
     msgs: []const Value = &.{},
+    /// Put tools.guard first; false: the body's system prompt has it (ZInC's chats).
+    guard: bool = true,
 };
 
 /// Whether this /v1/chat/completions request runs zn's tools: only when it opts in, with
@@ -89,7 +93,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
         try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
         const sub = try a.create(tools.tool.Registry);
         sub.* = .{ .gpa = a };
-        list = try withTools(a, rt, &root, sub);
+        list = try withTools(a, rt, &root, sub, req.guard);
         env.reg = sub; // a client tool named like a built-in goes back to the client
     } else { // the app's server-tool entry is its consent: no approvals
         const p = try agent_api.prepare(a, req.api, rt, &root);
@@ -120,11 +124,11 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     return o;
 }
 
-/// The guard first, the built-ins after the request's own tools (a client tool of the same
-/// name wins); a server-tool entry ({"type":"web_search"}) brings web_search and fetch_url
-/// only. Returns the merged list, also put in `root`; `added` gets the built-ins in it.
-fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap, added: ?*tools.tool.Registry) ![]Value {
-    try tools.guard.inject(a, root);
+/// The guard first (if `guard`), the built-ins after the request's own tools (a client tool
+/// of the same name wins); a server-tool entry ({"type":"web_search"}) brings web_search and
+/// fetch_url only. Returns the merged list, also put in `root`; `added` gets the built-ins in it.
+fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap, added: ?*tools.tool.Registry, guard: bool) ![]Value {
+    if (guard) try tools.guard.inject(a, root);
     const web_only = webSearchOnly(root.*);
     var list: std.ArrayList(Value) = .empty;
     if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (!isWebSearchEntry(x)) try list.append(a, x);
@@ -139,14 +143,14 @@ fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.Obj
     return list.items;
 }
 
-/// `body` as chatTurn renders it (guard and tools; no pasted URLs or attachments), for a
-/// prefix that matches its prompts.
+/// A chat's `body` as chatTurn renders it (tools; its system prompt has the guard; no pasted
+/// URLs or attachments), for a prefix that matches its prompts.
 pub fn toolBody(a: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8) ![]const u8 {
     const rt = cfg.tools orelse return body;
     const v = try std.json.parseFromSliceLeaky(Value, a, body, .{});
     if (v != .object) return error.InvalidRequest;
     var root = v.object;
-    _ = try withTools(a, rt, &root, null);
+    _ = try withTools(a, rt, &root, null, false);
     return std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 }
 
@@ -207,12 +211,15 @@ const Gen = struct {
         var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
+        var think = try think_req.budget(a, g.tok, root, g.thinking);
+        lm.think = if (think) |*b| b else null;
+        defer lm.think = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| if (e != error.StopSequence) return e;
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool, .stop = live.filt.hit, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 
@@ -270,7 +277,9 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
         conv = c.string;
     };
     const gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
-    var out: Out = .{ .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
+    http.startChunks();
+    const zinc_events = parsed.value == .object and if (parsed.value.object.get("zinc_tools")) |z| z == .bool and z.bool else false;
+    var out: Out = .{ .zinc_events = zinc_events, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
     // headers go out with the first event: a request refused before that gets its 4xx
     var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
     defer o.deinit();
@@ -294,10 +303,11 @@ fn timingsOf(r: *const loop.Outcome) Timings {
         t.predicted_ms += @as(f64, @floatFromInt(g.work_ns)) / std.time.ns_per_ms;
     }
     zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms, t.ttft_ms);
+    reqlog.timings(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
     return t;
 }
 
-const chunk_head = "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ http.model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":";
+const choice_open = "\"choices\":[{\"index\":0,\"delta\":";
 
 /// The HTTP side of the sink.
 const Out = struct {
@@ -310,17 +320,22 @@ const Out = struct {
     raw: bool = false, // reasoning_format "none": reasoning inline as <think>...</think>
     think_open: bool = false,
     headers: bool = false,
+    zinc_events: bool = false,
 
     fn head(o: *Out) !void {
         if (o.headers or !o.stream) return;
         o.headers = true;
         try http.writeAll(o.fd, http.sse_headers);
+        const role = try http.roleChunk(o.alloc, "}\n\n");
+        defer o.alloc.free(role);
+        try http.writeAll(o.fd, role);
     }
 
     fn text(o: *Out, field: []const u8, s: []const u8) !void {
         var b: std.ArrayList(u8) = .empty;
         defer b.deinit(o.alloc);
-        try b.appendSlice(o.alloc, chunk_head);
+        try b.appendSlice(o.alloc, http.chunkHead());
+        try b.appendSlice(o.alloc, choice_open);
         try b.print(o.alloc, "{{\"{s}\":\"", .{field});
         try http.appendJsonEscaped(o.alloc, &b, s);
         try b.appendSlice(o.alloc, "\"},\"finish_reason\":null}]}\n\n");
@@ -354,17 +369,20 @@ const Out = struct {
                 try o.closeThink();
                 return o.text("content", s);
             },
-            .zinc => |z| try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}),
+            // zinc's extension: only for a client that sent "zinc_tools": true
+            .zinc => |z| if (o.zinc_events) try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}) else return,
             .step => return,
             .client_call => |c| {
                 try o.closeThink();
-                try b.appendSlice(o.alloc, chunk_head);
+                try b.appendSlice(o.alloc, http.chunkHead());
+                try b.appendSlice(o.alloc, choice_open);
                 try b.print(o.alloc, "{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ o.calls, http.freshSeed(null), o.calls });
                 try http.appendJsonEscaped(o.alloc, &b, c.name);
                 try b.appendSlice(o.alloc, "\",\"arguments\":\"");
                 try http.appendJsonEscaped(o.alloc, &b, c.arguments);
                 try b.appendSlice(o.alloc, "\"}}]},\"finish_reason\":null}]}\n\n");
                 o.calls += 1;
+                reqlog.tool();
             },
         }
         try http.writeAll(o.fd, b.items);
@@ -379,22 +397,23 @@ const Out = struct {
     }
 
     fn end(o: *Out, r: *const loop.Outcome) !void {
-        var b: [256]u8 = undefined;
+        var b: [512]u8 = undefined;
         try o.head();
         try o.closeThink();
         const t = timingsOf(r);
         if (o.timings) {
-            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .choices = [0]u32{}, .timings = t }, .{});
+            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .created = http.created_at, .model = http.model_id, .choices = [0]u32{}, .timings = t }, .{});
             defer o.alloc.free(rec);
             try http.writeAll(o.fd, "data: ");
             try http.writeAll(o.fd, rec);
             try http.writeAll(o.fd, "\n\n");
         }
-        try http.writeAll(o.fd, chunk_head);
+        try http.writeAll(o.fd, http.chunkHead());
+        try http.writeAll(o.fd, choice_open);
         try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{r.finish()}));
         if (o.usage) {
             const prompt = if (r.gens.len > 0) r.gens[0].prompt else 0;
-            try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n", .{ prompt, t.predicted_n, prompt + t.predicted_n }));
+            try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "{s}\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n", .{ http.chunkHead(), prompt, t.predicted_n, prompt + t.predicted_n }));
         }
         try http.writeAll(o.fd, "data: [DONE]\n\n");
     }
@@ -423,6 +442,7 @@ const Out = struct {
         const doc = try std.json.Stringify.valueAlloc(a, .{
             .id = "chatcmpl-zinc",
             .object = "chat.completion",
+            .created = http.created_at,
             .model = http.model_id,
             .choices = .{.{ .index = 0, .message = msg, .finish_reason = r.finish() }},
             .usage = .{ .prompt_tokens = prompt, .completion_tokens = r.ids.len -| prompt, .total_tokens = r.ids.len },
@@ -451,7 +471,7 @@ test "a client tool named like a built-in is not run as the built-in" {
     for ([_][]const u8{ "web_search", "fetch_url", "run_code", "read_file" }) |n| try rt.reg.add(.{ .name = n, .description = "", .schema = "{}", .call = T.call });
     var root = (try std.json.parseFromSliceLeaky(Value, a, "{\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"function\":{\"name\":\"run_code\"}}]}", .{})).object;
     var sub: tools.tool.Registry = .{ .gpa = a };
-    _ = try withTools(a, &rt, &root, &sub);
+    _ = try withTools(a, &rt, &root, &sub, true);
     try std.testing.expect(sub.find("web_search") != null and sub.find("fetch_url") != null);
     try std.testing.expect(sub.find("run_code") == null and sub.find("read_file") == null);
 }

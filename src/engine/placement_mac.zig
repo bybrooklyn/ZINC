@@ -56,6 +56,18 @@ pub fn plan(z: Sizes, weights: u64, m: Mac, ctx: usize) Plan {
     return p;
 }
 
+/// `zn plan` on a Mac: one pool of RAM, not VRAM + RAM.
+pub fn format(p: Plan, m: Mac, ctx: usize, out: *std.Io.Writer) !void {
+    const g = struct {
+        fn f(b: u64) f64 {
+            return @as(f64, @floatFromInt(b)) / GiB;
+        }
+    }.f;
+    try out.print("zn: plan (unified memory): RAM {d:.1} GiB, macOS and apps {d:.1}, int8 trunk {d:.2}, {d}K context {d:.2}, PLE cache {d:.2}, scratch {d:.2}: experts up to {d:.1} GiB on the CPU", .{ g(m.ram), g(p.os), g(p.trunk), ctx / 1024, g(p.kv), g(p.ple), g(p.scratch), g(p.cpu_budget) });
+    if (m.working_set > 0) try out.print(", {d:.1} on the GPU (Metal working set {d:.1})", .{ g(p.gpu_budget), g(m.working_set) });
+    try out.print("; smallest experts file {d:.1} GiB, all BP2 {d:.1}\n", .{ g(p.min_file), g(p.bp2_file) });
+}
+
 test "a 16 GB M4: the smallest file fits beside the trunk; Metal's default working set does not hold it" {
     const z = @import("placement.zig").qwen4;
     // the default file (gate_up BP3, down Q4) is the 12.97 GiB the engine measures

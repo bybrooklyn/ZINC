@@ -54,9 +54,10 @@ fn check(m: *model_zig.Model, name: []const u8) !void {
     defer dev.deinit();
     defer devstep.cpu_route = false;
     const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
-    const want = try gpa.alloc(f32, 2 * toks.len * V);
+    const want = try gpa.alloc(f32, 3 * toks.len * V);
     defer gpa.free(want);
-    const got = want[toks.len * V ..];
+    const got = want[toks.len * V ..][0 .. toks.len * V];
+    const cpu = want[2 * toks.len * V ..]; // the round with the CPU's experts
     // CPU experts; resident layers (routed on the GPU, then on the CPU); two slots
     for (0..4) |pass| {
         if (dev.xc) |x| x.deinit();
@@ -88,6 +89,8 @@ fn check(m: *model_zig.Model, name: []const u8) !void {
         kl /= toks.len;
         std.debug.print("round vs steps, {s}, pass {d}: mean KL {e:.2}\n", .{ name, pass, kl });
         try testing.expect(kl < 1e-6); // a dropped GPU sum is off by far more
+        // the GPU's experts sum as the CPU's: the round is the CPU's bit for bit
+        if (pass == 0) @memcpy(cpu, got) else try testing.expectEqualSlices(u32, @ptrCast(cpu), @ptrCast(got));
     }
     try testing.expect(!gpu.failed);
 }

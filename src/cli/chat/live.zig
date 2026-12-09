@@ -4,41 +4,54 @@ const std = @import("std");
 const text = @import("text.zig");
 const wrap = @import("wrap.zig");
 const count = @import("stats.zig").count;
+const headline = @import("../../tok/headline.zig");
 
 const spin = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
-pub const preview_lines = 3;
+pub const preview_lines = 0;
+/// A headline stays this long (seconds) before the next replaces it.
+const dwell = 0.8;
 
 pub const State = struct {
     phase: enum { prompt, thinking } = .prompt,
     /// prompt position and length (total 0: unknown, as from a server)
     done: usize = 0,
     total: usize = 0,
-    /// the latest reasoning, whitespace runs as one space
-    tail: [1024]u8 = undefined,
-    tn: usize = 0,
-    dropped: bool = false,
+    /// what the model is working on, read off its thinking (tok/headline.zig)
+    hl: headline.Headliner = .{},
+    shown: [headline.max_len + 8]u8 = undefined,
+    sn: usize = 0,
+    shown_ver: usize = 0,
+    shown_at: f64 = -dwell,
 
     pub fn addThinking(st: *State, bytes: []const u8) void {
-        for (bytes) |b| {
-            const c: u8 = if (b < 0x20 or b == 0x7f) ' ' else b; // no escapes in the live area
-            if (c == ' ' and (st.tn == 0 or st.tail[st.tn - 1] == ' ')) continue;
-            if (st.tn == st.tail.len) { // keep the second half, from a codepoint start
-                var k = st.tail.len / 2;
-                while (k < st.tn and st.tail[k] & 0xc0 == 0x80) k += 1;
-                std.mem.copyForwards(u8, st.tail[0 .. st.tn - k], st.tail[k..st.tn]);
-                st.tn -= k;
-                st.dropped = true;
-            }
-            st.tail[st.tn] = c;
-            st.tn += 1;
+        _ = st.hl.feed(bytes);
+    }
+
+    /// The headline now: the newest one once the last has been up for `dwell`.
+    fn current(st: *State, secs: f64) []const u8 {
+        if (st.hl.version != st.shown_ver and secs - st.shown_at >= dwell) {
+            const c = st.hl.current();
+            @memcpy(st.shown[0..c.len], c);
+            st.sn = c.len;
+            st.shown_ver = st.hl.version;
+            st.shown_at = secs;
         }
+        return st.shown[0..st.sn];
     }
 };
 
-/// Writes the area's lines (each starting with \r and a line clear, none reaching the last
-/// column); returns how many.
-pub fn frame(w: *std.Io.Writer, st: *const State, tick: usize, secs: f64, width: usize) !usize {
-    var head: [128]u8 = undefined;
+/// The rows `widths` (columns of lines drawn) take at `width` now, once the terminal
+/// re-flowed them: what to move up over to redraw.
+pub fn rows(widths: []const usize, width: usize) usize {
+    var n: usize = 0;
+    for (widths) |c| n += @max(1, (c + @max(width, 1) - 1) / @max(width, 1));
+    return n;
+}
+
+/// Writes the area's one line (overwritten from \r and cleared after, short of the last
+/// column), its width in `widths`; returns how many lines (1).
+pub fn frame(w: *std.Io.Writer, st: *State, tick: usize, secs: f64, width: usize, widths: *[1 + preview_lines]usize) !usize {
+    var head: [192]u8 = undefined;
     var a: [16]u8 = undefined;
     var b: [16]u8 = undefined;
     const label = switch (st.phase) {
@@ -48,48 +61,64 @@ pub fn frame(w: *std.Io.Writer, st: *const State, tick: usize, secs: f64, width:
             std.fmt.bufPrint(&head, "reading prompt · {s} tokens · {d:.1}s", .{ count(&a, st.total), secs })
         else
             std.fmt.bufPrint(&head, "reading prompt · {d:.1}s", .{secs}),
-        .thinking => std.fmt.bufPrint(&head, "thinking · {d:.1}s", .{secs}),
+        .thinking => blk: { // the headline gives way, the timer stays
+            var t: [24]u8 = undefined;
+            const timer = std.fmt.bufPrint(&t, " · {d:.1}s", .{secs}) catch "";
+            const h = st.current(secs);
+            var hb: [120]u8 = undefined;
+            const room_h = (@max(width, 12) - 3) -| text.width(timer);
+            break :blk std.fmt.bufPrint(&head, "{s}{s}", .{ wrap.truncate(&hb, if (h.len > 0) h else "thinking", @max(room_h, 4)), timer });
+        },
     } catch "";
-    var cut: [160]u8 = undefined;
+    var cut: [200]u8 = undefined;
     const room = @max(width, 12) - 3;
-    try w.print("\r\x1b[2K\x1b[36m{s}\x1b[0m \x1b[2m{s}\x1b[0m", .{ spin[tick % spin.len], wrap.truncate(&cut, label, room) });
-    if (st.phase != .thinking) return 1;
-    var lines: [preview_lines][]const u8 = undefined;
-    var body = text.completePrefix(st.tail[0..st.tn]);
-    if (st.dropped) body = if (std.mem.indexOfScalar(u8, body, ' ')) |sp| body[sp + 1 ..] else body;
-    const all = wrap.tail(body, room - 1, &lines);
-    const n: usize = @min(all, lines.len);
-    for (lines[0..n], 0..) |l, i| {
-        const more = i == 0 and (st.dropped or all > n);
-        try w.print("\n\r\x1b[2K  \x1b[2;3m{s}{s}\x1b[0m", .{ if (more) "…" else "", l });
-    }
-    return 1 + n;
+    const lab = wrap.truncate(&cut, label, room);
+    try w.print("\r\x1b[36m{s}\x1b[0m \x1b[2m{s}\x1b[0m\x1b[K", .{ spin[tick % spin.len], lab });
+    widths[0] = 2 + text.width(lab);
+    return 1;
 }
 
-test "the thinking frame fits the width and shows the latest reasoning" {
+test "the thinking frame is one clean line that fits, with the headline and the timer" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var st: State = .{ .phase = .thinking };
-    for (0..200) |i| st.addThinking(if (i % 2 == 0) "word\n" else "more ");
-    st.addThinking("THE END");
-    const n = try frame(&out.writer, &st, 3, 1.24, 30);
-    try std.testing.expectEqual(@as(usize, 4), n);
-    const got = out.written();
-    try std.testing.expect(std.mem.indexOf(u8, got, "thinking · 1.2s") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got, "THE END") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got, "…") != null);
-    var it = std.mem.splitScalar(u8, got, '\n');
-    while (it.next()) |l| {
-        var vis: [256]u8 = undefined;
-        try std.testing.expect(text.width(strip(&vis, l)) < 30);
+    // block art, fences, CJK and a long sentence in the thinking
+    st.addThinking("████████████ ████████ ██████████████████████████\n```\nlet x = 1;\n```\n");
+    st.addThinking("Okay, so let me sketch the characters for 思考は日本語で続きます、とても長い文です。 and then the plot of the story.\n");
+    var ws: [1 + preview_lines]usize = undefined;
+    for ([_]usize{ 80, 30, 14 }) |width| {
+        out.clearRetainingCapacity();
+        const n = try frame(&out.writer, &st, 3, 4.24, width, &ws);
+        try std.testing.expectEqual(@as(usize, 1), n);
+        try std.testing.expect(ws[0] < width);
+        var vis: [512]u8 = undefined;
+        const got = strip(&vis, out.written());
+        try std.testing.expect(std.mem.indexOf(u8, got, "█") == null and std.mem.indexOf(u8, got, "`") == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), '\n') == null);
+        try std.testing.expect(text.width(got) < width);
+        try std.testing.expect(std.mem.indexOf(u8, got, "4.2s") != null); // the timer survives the cut
     }
+    out.clearRetainingCapacity();
+    _ = try frame(&out.writer, &st, 3, 4.24, 200, &ws);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Sketching the characters") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "4.2s") != null);
+}
+
+test "a headline stays up for the dwell time" {
+    var st: State = .{ .phase = .thinking };
+    st.addThinking("Wait, I should check the first idea again.\n");
+    try std.testing.expectEqualStrings("Checking the first idea again", st.current(0.1));
+    st.addThinking("Now let me write the opening line of the story.\n");
+    try std.testing.expectEqualStrings("Checking the first idea again", st.current(0.5));
+    try std.testing.expectEqualStrings("Writing the opening line of the story", st.current(1.0));
 }
 
 test "the prompt frame shows progress when known" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    const st: State = .{ .done = 512, .total = 2048 };
-    try std.testing.expectEqual(@as(usize, 1), try frame(&out.writer, &st, 0, 0.5, 80));
+    var st: State = .{ .done = 512, .total = 2048 };
+    var ws: [1 + preview_lines]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try frame(&out.writer, &st, 0, 0.5, 80, &ws));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "reading prompt · 512/2K tokens · 25% · 0.5s") != null);
 }
 

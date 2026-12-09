@@ -2,8 +2,8 @@
 
 The target is the owner's M4 MacBook Air (16 GB unified memory, ~120 GB/s, 256 GB SSD), plus
 ARM Linux in general. `31` §5 and §7 give the plan; this note covers what was built on
-2026-12-07 and how to test it. There is no Mac here: everything Mac-side was cross-compiled
-from Linux and has never run.
+2026-12-07 and how to test it. It was cross-compiled from Linux; the first run on the M4
+(2026-12-08) is §7.
 
 Labels as in `26`: **measured** (on this box), **derived** (arithmetic from measured or
 published numbers), **guess**.
@@ -13,14 +13,14 @@ published numbers), **guess**.
 | Piece | Where | State |
 |---|---|---|
 | Kernel tables picked at run time (x86, NEON, +SDOT, +SMMLA, scalar) | `src/cpu/kern.zig` | x86: tested, same kernels as before. aarch64: bit for bit equal to the scalar oracles under `qemu-aarch64` on cortex-a53 (NEON only), cortex-a76 (+dotprod), neoverse-v1 and max (+i8mm) |
-| NEON / SDOT / SMMLA expert kernels (BP2, BP3, Q4, Q8; gemv, gemm; activation quantization) | `src/cpu/neon_body.h`, `gemv_neon*.c` | tested under qemu (correctness only, no speed) |
-| `zig build` for aarch64-linux and aarch64-macos (CPU path) | `build.zig`, `src/sys/` | both link; never run on a Mac |
-| macOS memory signals (hw.memsize, host_statistics64, vm.swapusage, pressure level) | `src/sys/mac_mem.c`, `os.zig` | compiled only |
-| Metal HAL through the Objective-C runtime | `src/gpu/metal_hal.c`, `metal.zig` | compiled only |
-| MSL kernels (34) | `src/gpu/metal/*.metal` | never compiled by a Metal compiler; a C++ shim syntax check passed |
-| `zn metal-check` (every MSL kernel against a CPU reference) | `src/cli/metal_check.zig` | compiled only |
-| Unified-memory plan | `src/engine/placement_mac.zig` | unit-tested arithmetic |
-| `zn doctor` on macOS | `src/cli/doctor_mac.zig` | compiled only |
+| NEON / SDOT / SMMLA expert kernels (BP2, BP3, Q4, Q8; gemv, gemm; activation quantization) | `src/cpu/neon_body.h`, `gemv_neon*.c` | bit-exact on the M4 too (all four tables); speed in §7 |
+| `zig build` for aarch64-linux and aarch64-macos (CPU path) | `build.zig`, `src/sys/` | native on the M4: every test passes (§7) |
+| macOS memory signals (hw.memsize, host_statistics64, vm.swapusage, pressure level) | `src/sys/mac_mem.c`, `os.zig` | run on the M4 (doctor, plan, /zinc/stats) |
+| Metal HAL through the Objective-C runtime | `src/gpu/metal_hal.c`, `metal.zig` | runs on the M4 |
+| MSL kernels (34) | `src/gpu/metal/*.metal` | compile at run time on the M4 (no Xcode Metal toolchain needed) |
+| `zn metal-check` (every MSL kernel against a CPU reference) | `src/cli/metal_check.zig` | 36 of 36 PASS on the M4; `--bench` times the experts |
+| Unified-memory plan | `src/engine/placement_mac.zig` | `zn plan` and doctor on the M4 |
+| `zn doctor` on macOS | `src/cli/doctor_mac.zig` | runs on the M4 |
 
 ## 2. CPU kernels
 
@@ -199,8 +199,9 @@ For scale: 46-49 tok/s measured on the Linux box (8 GB 3070 Ti + DDR5) with the 
 
 ### Test checklist (on the device)
 
-- [ ] `zig build test --summary all`: includes `kern_test` on the real CPU (expect the
-  `i8mm` table on an M4) and the HAL signature test. GPU tests skip unless `ZINC_METAL=1`.
+- [ ] `zig build test-all --summary all`: includes `kern_test` on the real CPU (expect the
+  `i8mm` table on an M4) and the HAL signature test. The Metal tier is
+  `ZINC_METAL=1 zig build test-gpu` (a test that needs an unported kernel skips).
 - [ ] `ZINC_KERN_LIST=1 zig build test -Dtest-filter="active table"` prints `kern: i8mm`,
   `dot`, `neon`, `scalar`.
 - [ ] `zn doctor`: the Machine section shows the M4, `i8mm`, the memory pressure, the Metal
@@ -215,3 +216,48 @@ For scale: 46-49 tok/s measured on the Linux box (8 GB 3070 Ti + DDR5) with the 
 - [ ] `ZINC_METAL=1 zn bench model`: does the GPU matvec path run, and is it faster?
 - [ ] `sysctl iogpu.wired_limit_mb` before and after raising it: does `zn doctor`'s working
   set change?
+
+## 7. First run on the M4 (2026-12-08)
+
+MacBook Air M4 (4 P + 6 E cores, GPU family 9), 16 GB, macOS 27.2, Zig 0.17.1 native; Xcode
+is installed but not its Metal toolchain, which nothing needs. All numbers **measured** there.
+It is fanless and had 5-13 of background load (mediaanalysisd, suggestd): the same bench run
+again, or in another order, moves 20-30%, so the tables give the best of several runs.
+
+- **Tests** (before the test tiers, every test in one run): 711 pass, 143 skip; `ZINC_METAL=1`
+  725 pass, 129 skip (a test that needs an unported kernel skips); `ZINC_ISA=neon` and `dot`
+  pass too. Tables found: i8mm, dot, neon, scalar.
+- **Metal:** working set 11.8 GiB (not 10.7), largest buffer 8.9 GiB. `zn metal-check`: 36 of
+  36 PASS, every MSL kernel but the empty `k_spin` (`k_mx` bit-exact in all formats; the
+  hyper-connection and GDN kernels against `hyper.zig` and `gdn.core`). With `ZINC_METAL=1` the tiny
+  model decodes on per-matvec GPU calls (the device step needs unported kernels): the same 24
+  token ids as the CPU, at 119 tok/s against 6500, as each round trip costs ~180 µs.
+- **What broke on first run** (fixed, one commit each): `zn serve` could not listen
+  (`SOCK.CLOEXEC` is a std.posix shim on Darwin); the file tools' openat2 and stdio MCP's
+  pidfd_open ran raw Linux syscalls (now `O_RESOLVE_BENEATH` and kqueue); `zn status`, `zn
+  stop` and restart read `/proc`; `/zinc/stats` and `zn bench model` read only `/proc`; `zn
+  plan` counted the working set as VRAM; doctor said 0 GiB free and sent you to `zn setup`;
+  three test harnesses hung (8 KiB socket pairs, `accept` not woken by `shutdown`, warm's hook).
+- **Not yet:** the runtime plan under `ZINC_METAL=1` still counts the working set as VRAM
+  beside RAM (only `zn plan` uses `placement_mac`); `install.sh` refuses macOS.
+
+| One P-core, 2048x512, GMAC/s (gemv / gemm of 8) | BP2 | BP3 | Q4 | Q8 |
+|---|---|---|---|---|
+| i8mm | 32.6 / 87.8 | 21.7 / 75.2 | 72.1 / 103.7 | 77.0 / 94.5 |
+| dot | 32.6 / 84.1 | 21.7 / 72.3 | 72.1 / 99.4 | 77.0 / 92.8 |
+| neon | 23.6 / 40.2 | 17.3 / 37.3 | 42.8 / 43.8 | 43.3 / 42.1 |
+| scalar | 1.8 | 2.5 | 6.8 | 2.3 |
+
+| Decode expert phase, 8 of 64 random experts (10.9 MB a layer) | 4 P threads | 10 threads |
+|---|---|---|
+| memory read alone | 72 GB/s | 100 GB/s |
+| i8mm or dot (the same gemv) | 270-345 µs a layer (11-14 ms a token) | 189-218 µs (7.6-8.7 ms) |
+| neon | 318-442 µs | 232-271 µs |
+| Metal `k_mx_sel`, queued / a sync each layer | 552 / 830 µs | |
+
+- The CPU kernels are compute-bound (about 2x the read time). The GPU's `k_mx` runs at half
+  the CPU's speed: a bit at a time, one simdgroup a row tile. It needs the CPU's decode tricks.
+- Prefill, batched (SMMLA): 285 GMAC/s on 4 P threads, 436 on 10 (dot 238 / 397, neon 115 / 196).
+- Metal int8 matvec (`zn bench gpu`): 23-25 GB/s on 1 MB matrices, 63-72 at 16-32 MB, with a
+  ~12 µs floor a call. The 32-token column waits for `mm_q8q8`.
+- `zn bench step|rows|round|vram|prefill` stop at the first unported kernel.

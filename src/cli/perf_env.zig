@@ -1,22 +1,39 @@
-//! Machine facts for `zn bench model`: /proc and /sys, read soft (missing: 0 or "").
+//! Machine facts for `zn bench model`: /proc and /sys (sysctl on macOS), read soft (missing: 0 or "").
 const std = @import("std");
+const os = @import("../sys/os.zig");
 
 pub const Proc = struct { name: []const u8 = "", pid: u32 = 0, rss_mib: u64 = 0 };
 
 /// Counters read before and after the measured window.
 pub const Counters = struct {
-    majflt: u64 = 0,
+    majflt: u64 = 0, // ours, file-backed too (the PLE rows are read from disk by design)
     swap_pages: u64 = 0, // pswpin + pswpout
+    swap_out: u64 = 0, // pswpout: our cgroup's, else the system's
+    anon_refault: u64 = 0, // anonymous pages faulted back in: our cgroup's, else the system's
 
     pub fn now(io: std.Io) Counters {
+        if (os.macMem()) |m| return .{ .majflt = majflt(), .swap_pages = m.swapins + m.swapouts, .swap_out = m.swapouts };
         var buf: [16384]u8 = undefined;
         const vm = read(io, "/proc/vmstat", &buf);
-        return .{ .majflt = majflt(), .swap_pages = field(vm, "pswpin ") + field(vm, "pswpout ") };
+        var c: Counters = .{ .majflt = majflt(), .swap_pages = field(vm, "pswpin ") + field(vm, "pswpout "), .swap_out = field(vm, "pswpout ") };
+        c.anon_refault = field(vm, "workingset_refault_anon ");
+        var cb: [512]u8 = undefined;
+        const cg = std.mem.trimEnd(u8, read(io, "/proc/self/cgroup", &cb), "\n");
+        if (std.mem.startsWith(u8, cg, "0::/")) {
+            var pb: [600]u8 = undefined;
+            const p = std.fmt.bufPrint(&pb, "/sys/fs/cgroup{s}/memory.stat", .{cg[3..]}) catch return c;
+            var mb: [8192]u8 = undefined;
+            const ms = read(io, p, &mb);
+            if (std.mem.indexOf(u8, ms, "workingset_refault_anon ") != null) c.anon_refault = field(ms, "workingset_refault_anon ");
+            // (other jobs' swapping is load, not this run's pages)
+            if (std.mem.indexOf(u8, ms, "\npswpout ") != null) c.swap_out = field(ms, "pswpout ");
+        }
+        return c;
     }
 };
 
 fn majflt() u64 {
-    if (@import("builtin").os.tag != .linux) return 0;
+    if (!os.linux and !os.darwin) return 0;
     return @intCast(std.posix.getrusage(std.posix.rusage.SELF).majflt);
 }
 
@@ -66,19 +83,33 @@ pub fn line(a: std.mem.Allocator, io: std.Io, path: []const u8) []const u8 {
 
 /// 1-minute load average.
 pub fn load1(io: std.Io) f64 {
+    if (os.darwin) {
+        var l: [1]f64 = .{0};
+        return if (getloadavg(&l, 1) == 1) l[0] else 0;
+    }
     var buf: [128]u8 = undefined;
     var it = std.mem.tokenizeScalar(u8, read(io, "/proc/loadavg", &buf), ' ');
     return std.fmt.parseFloat(f64, it.next() orelse return 0) catch 0;
 }
 
+extern "c" fn getloadavg(out: [*]f64, n: c_int) c_int;
+
+pub fn hostName(a: std.mem.Allocator, io: std.Io) []const u8 {
+    if (!os.darwin) return line(a, io, "/proc/sys/kernel/hostname");
+    var buf: [256]u8 = @splat(0);
+    if (std.c.gethostname(&buf, buf.len - 1) != 0) return "";
+    return a.dupe(u8, std.mem.sliceTo(&buf, 0)) catch "";
+}
+
 pub fn cpuName(a: std.mem.Allocator, io: std.Io) []const u8 {
     var buf: [8192]u8 = undefined;
+    if (os.darwin) return a.dupe(u8, os.sysctlStr("machdep.cpu.brand_string", &buf) orelse "") catch "";
     return text(a, read(io, "/proc/cpuinfo", &buf), "model name");
 }
 
 /// MemTotal, MemAvailable, SwapTotal, SwapFree in bytes.
 pub fn mem(io: std.Io) [4]u64 {
-    if (@import("../sys/os.zig").macMem()) |m| return .{ m.total, m.avail, m.swap_total, m.swap_total -| m.swap_used };
+    if (os.macMem()) |m| return .{ m.total, m.avail, m.swap_total, m.swap_total -| m.swap_used };
     var buf: [8192]u8 = undefined;
     const t = read(io, "/proc/meminfo", &buf);
     return .{ field(t, "MemTotal:") << 10, field(t, "MemAvailable:") << 10, field(t, "SwapTotal:") << 10, field(t, "SwapFree:") << 10 };
@@ -88,6 +119,7 @@ pub fn mem(io: std.Io) [4]u64 {
 pub fn topRss(a: std.mem.Allocator, io: std.Io, n: usize) []Proc {
     var all: std.ArrayList(Proc) = .empty;
     const self: u32 = @intCast(std.c.getpid());
+    if (os.darwin) return biggest(macAll(a, self), n);
     var d = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return &.{};
     defer d.close(io);
     var it = d.iterate();
@@ -102,12 +134,32 @@ pub fn topRss(a: std.mem.Allocator, io: std.Io, n: usize) []Proc {
         if (rss == 0) continue;
         all.append(a, .{ .name = text(a, st, "Name"), .pid = pid, .rss_mib = rss }) catch break;
     }
-    std.mem.sort(Proc, all.items, {}, struct {
+    return biggest(all.items, n);
+}
+
+fn biggest(all: []Proc, n: usize) []Proc {
+    std.mem.sort(Proc, all, {}, struct {
         fn gt(_: void, x: Proc, y: Proc) bool {
             return x.rss_mib > y.rss_mib;
         }
     }.gt);
-    return all.items[0..@min(n, all.items.len)];
+    return all[0..@min(n, all.len)];
+}
+
+/// macOS (libproc): the processes we may inspect, as topRss reads them from /proc.
+fn macAll(a: std.mem.Allocator, self: u32) []Proc {
+    const cap = 4096;
+    const pid = a.alloc(c_int, cap) catch return &.{};
+    const rss = a.alloc(u64, cap) catch return &.{};
+    const name = a.alloc([32]u8, cap) catch return &.{};
+    const got = os.macProcs(pid, rss, name);
+    var all: std.ArrayList(Proc) = .empty;
+    for (0..got) |i| {
+        if (pid[i] <= 0 or @as(u32, @intCast(pid[i])) == self or rss[i] < 1 << 20) continue;
+        const nm = a.dupe(u8, std.mem.sliceTo(&name[i], 0)) catch break;
+        all.append(a, .{ .name = nm, .pid = @intCast(pid[i]), .rss_mib = rss[i] >> 20 }) catch break;
+    }
+    return all.items;
 }
 
 /// `NAME=value` of every ZINC_* variable set: they change what is measured.
@@ -134,6 +186,7 @@ test "fields from proc text" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     try std.testing.expectEqualStrings("Ryzen 9", text(a.allocator(), t, "model name"));
-    _ = topRss(a.allocator(), std.testing.io, 3);
+    const top = topRss(a.allocator(), std.testing.io, 3);
+    if (os.darwin) try std.testing.expect(top.len > 0 and top[0].rss_mib > 0 and top[0].name.len > 0);
     populate(try a.allocator().alloc(u8, 3 << 16));
 }

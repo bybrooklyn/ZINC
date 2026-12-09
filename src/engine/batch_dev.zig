@@ -17,6 +17,7 @@ const verify_dev = @import("verify_dev.zig");
 const gdn_round = @import("gdn_round.zig");
 const gdn_tree = @import("gdn_tree.zig");
 const batch = @import("batch.zig");
+const round_x = @import("round_x.zig");
 const Ptr = hal.DevPtr;
 
 /// Where a stream's GDN state is: host, its slot, or Dev's buffers (resident).
@@ -60,13 +61,14 @@ pub const BatchDev = struct {
     hproj: []f32 = &.{},
     gproj: []?Proj = &.{},
     xrow: Ptr = 0, // a row's x on its way to the expert cache
+    rx: ?round_x.Scratch = null, // cached experts' rows (made on first use: scratch)
     owned: std.ArrayList(Ptr) = .empty, // what the round buffers hold
     steps: u64 = 0, // rounds run
     rows: u64 = 0, // their rows
     on_host: u64 = 0, // streams that got no VRAM slot
     mirror_rows: u64 = 0, // rows whose attention ran on their mirror, or the CPU core
     cpu_rows: u64 = 0,
-    pingpong: bool = false, // rounds as two halves in turn (batch_pp.zig), ZINC_PINGPONG=1
+    pingpong: bool = true, // rounds as two halves in turn (batch_pp.zig); ZINC_PINGPONG=0 off
     pp_rounds: u64 = 0,
     pp: @import("batch_pp.zig").Bufs = .{},
     /// VRAM left free when making a slot (the desktop, scratch).
@@ -80,7 +82,7 @@ pub const BatchDev = struct {
         const c = &m.cfg;
         const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
         if (d.ad) |a| a.dropMirror(); // the streams' own mirrors take its place
-        return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd, .pingpong = std.c.getenv("ZINC_PINGPONG") != null };
+        return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd, .pingpong = if (std.c.getenv("ZINC_PINGPONG")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true };
     }
 
     pub fn deinit(b: *BatchDev) void {
@@ -130,7 +132,23 @@ pub const BatchDev = struct {
         b.proj = 0;
         b.logits = 0;
         b.xrow = 0;
+        if (b.rx) |r| b.gpa.free(r.host);
+        b.rx = null;
         b.cap = 0;
+    }
+
+    /// The cached experts' rows for cap rows (round_x.mixed), made once a round needs them.
+    pub fn scratch(b: *BatchDev, H: usize) !*round_x.Scratch {
+        if (b.rx == null) {
+            const A = struct {
+                b: *BatchDev,
+                pub fn alloc(s: @This(), _: *Dev, n: usize) !Ptr {
+                    return s.b.alloc(n);
+                }
+            };
+            b.rx = try round_x.Scratch.make(A{ .b = b }, b.d, b.gpa, H, b.cap);
+        }
+        return &b.rx.?;
     }
 
     pub fn find(b: *BatchDev, st: *const State) ?*Slot {

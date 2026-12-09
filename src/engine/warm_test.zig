@@ -4,6 +4,12 @@ const warm = @import("warm.zig");
 const model_zig = @import("model.zig");
 const tiny = @import("testdata.zig");
 
+/// The copy (mremap) and populate (MADV_POPULATE_READ) are Linux only: elsewhere the
+/// experts stay file-mapped and the hook never runs, so holdAtFirstChunk would spin.
+fn linuxOnly() !void {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+}
+
 var reached: std.atomic.Value(bool) = .init(false);
 var release: std.atomic.Value(bool) = .init(false);
 
@@ -36,6 +42,7 @@ fn reader(bytes: []const u8, want: u64) void {
 }
 
 test "warm: a mapped file moves into RAM in place while a reader checks every byte" {
+    try linuxOnly();
     const a = testing.allocator;
     defer warm.reset();
     var tmp = testing.tmpDir(.{});
@@ -85,6 +92,7 @@ fn greedy(m: *const model_zig.Model, n: usize, out: []u32) !void {
 }
 
 test "warm: tokens decoded while the weights move into RAM equal those after" {
+    try linuxOnly();
     const a = testing.allocator;
     defer warm.reset();
     var tmp = testing.tmpDir(.{});
@@ -115,6 +123,7 @@ test "warm: tokens decoded while the weights move into RAM equal those after" {
 }
 
 test "warm: populate faults the pages in and reports done" {
+    try linuxOnly();
     const a = testing.allocator;
     defer warm.reset();
     var tmp = testing.tmpDir(.{});

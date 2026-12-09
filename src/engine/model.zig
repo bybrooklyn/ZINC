@@ -30,6 +30,7 @@ pub const DecodeProfile = state.DecodeProfile;
 pub const Mtp = @import("mtp.zig").Mtp;
 pub const draft_vocab = @import("draft_vocab.zig");
 pub const mtp_x = @import("mtp_x.zig");
+pub const lowrank_head = @import("lowrank_head.zig");
 pub const vision = @import("vision.zig");
 pub const vision_lazy = @import("vision_lazy.zig");
 pub const image = @import("image.zig");
@@ -38,15 +39,18 @@ pub const vision_rand = @import("vision_rand.zig");
 pub const vision_gpu = @import("vision_gpu.zig");
 pub const Trace = state.Trace;
 pub const Hook = state.Hook;
+pub const LayerHook = state.LayerHook;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
 pub const dflash = @import("dflash.zig");
+pub const spec_mix = @import("spec_mix.zig");
 pub const taps = @import("taps.zig");
 pub const Session = @import("session.zig").Session;
 pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
 pub const gpu_prec = @import("gpu_prec.zig");
 pub const placement = @import("placement.zig");
+pub const ram_budget = @import("ram_budget.zig");
 pub const placement_mac = @import("placement_mac.zig");
 pub const kv_room = @import("kv_room.zig");
 pub const qmat = @import("qmat.zig");
@@ -68,10 +72,12 @@ pub const xalloc = @import("xalloc.zig");
 pub const gptq_probe = @import("gptq_probe.zig");
 pub const xtune_probe = @import("xtune_probe.zig");
 pub const testdata = @import("testdata.zig");
+pub const qch_mod = @import("qch.zig");
 pub const diag = @import("diag.zig");
 pub const startup = @import("startup.zig");
 pub const trunk_cache = @import("trunk_cache.zig");
 pub const warm = @import("warm.zig");
+pub const xtier = @import("xtier.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;
@@ -102,6 +108,8 @@ pub const Model = struct {
     /// From a ZIR package: its verified experts fingerprint. The BF16 routed experts are
     /// then absent (empty `gate_up`/`down`) and the Q4ZB experts must be attached.
     experts_fp: ?u64 = null,
+    /// The correction head beside the experts file (qch.zig), applied before lm_head.
+    qch: ?qch_mod.Qch = null,
 
     pub fn init(gpa: std.mem.Allocator, ckpt: *const Checkpoint, config_json: []const u8) !Model {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -281,7 +289,7 @@ pub const Model = struct {
                     }
                 }
                 const total_rows = rows_per_shard * n_shards;
-                if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
+                if (!pleHeadsOk(sizes, offs, total_rows)) return checkpoint.Error.ShapeMismatch;
 
                 layer.ple = .{
                     .shards = shards.items,
@@ -431,6 +439,7 @@ pub const Model = struct {
             sp.moe += now() - t;
             st.timeDecode(.hyper, post_moe);
 
+            if (st.layer_hook) |h| h.f(h.ctx, li, st.streams);
             if (st.trace) |tr| {
                 if (tr.hidden) |h| @memcpy(h[li * st.streams.len ..][0..st.streams.len], st.streams);
             }
@@ -447,6 +456,7 @@ pub const Model = struct {
         const start = st.decodeNow();
         defer st.timeDecode(.head, start);
         const H = self.cfg.hidden_size;
+        if (self.qch) |*q| q.applyOne(st.x[0..H]);
         if (output) |o| {
             const x = st.x[0..H];
             if (st.gpu != null) {
@@ -476,7 +486,7 @@ pub const Model = struct {
             var out: ?[]const f32 = null;
             for (tokens, 0..) |*t, i| {
                 out = try self.stepWithOutput(st, t.*, want_logits and i + 1 == tokens.len, output);
-                if (sink) |s| s.put(t[0..1], if (st.taps) |tp| tp.rows[0..tp.width()] else st.streams);
+                if (sink) |s| s.put(t[0..1], st.streams);
             }
             return out;
         }
@@ -515,20 +525,29 @@ test {
     _ = @import("xtier_model.zig");
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("qch_dev.zig");
+    _ = @import("qch_dev_test.zig");
+    _ = @import("fused_q_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
     _ = @import("dflash.zig");
+    _ = @import("spec_mix.zig");
     _ = @import("dflash_test.zig");
     _ = @import("taps.zig");
     _ = @import("gdn_round.zig");
     _ = @import("gdn_tree_test.zig");
     _ = @import("round_x_test.zig");
+    _ = @import("chain_test.zig");
     _ = @import("spec_cost.zig");
+    _ = @import("spec_route.zig");
+    _ = @import("spec_pick.zig");
+    _ = @import("spec_sel_test.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
+    _ = @import("xroute_test.zig");
     _ = @import("xslab.zig");
     _ = @import("xadapt.zig");
     _ = @import("determinism_test.zig");
@@ -557,6 +576,8 @@ test {
     _ = @import("rot_test.zig");
     _ = @import("xrot_test.zig");
     _ = @import("xpf_test.zig");
+    _ = @import("xhot.zig");
+    _ = @import("xpf_cost.zig");
     _ = @import("pf_attn_test.zig");
     _ = @import("ttft_test.zig");
     _ = @import("ple_drop_test.zig");
@@ -584,6 +605,7 @@ test {
     _ = Mtp;
     _ = draft_vocab;
     _ = mtp_x;
+    _ = lowrank_head;
     _ = vision;
     _ = vision_lazy;
     _ = image;
@@ -594,6 +616,7 @@ test {
     _ = @import("vision_gpu_test.zig");
     _ = @import("state.zig");
     _ = placement;
+    _ = ram_budget;
     _ = placement_mac;
     _ = kv_room;
     _ = startup;
@@ -627,4 +650,20 @@ test "decodeBatchStreams gives each position's final streams, as step does" {
     _ = try model.step(&b, tokens[0], false);
     try std.testing.expectEqualSlices(f32, a.streams, rows[0..W]);
     for (b.streams, rows[0..W]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+}
+
+/// Every PLE head's rows inside the table: not empty (the hash is taken modulo its size).
+fn pleHeadsOk(sizes: []const u64, offs: []const u64, total_rows: usize) bool {
+    for (sizes, offs) |n, o| {
+        const end = std.math.add(u64, o, n) catch return false;
+        if (n == 0 or end > total_rows) return false;
+    }
+    return true;
+}
+
+test "pleHeadsOk checks every head, empty ones and overflow" {
+    try std.testing.expect(pleHeadsOk(&.{ 4, 4 }, &.{ 0, 4 }, 8));
+    try std.testing.expect(!pleHeadsOk(&.{ 9, 4 }, &.{ 0, 4 }, 8)); // not only the last head
+    try std.testing.expect(!pleHeadsOk(&.{ 0, 4 }, &.{ 0, 4 }, 8));
+    try std.testing.expect(!pleHeadsOk(&.{ 2, 4 }, &.{ std.math.maxInt(u64), 4 }, 8));
 }

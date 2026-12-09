@@ -54,6 +54,10 @@ pub const Backend = struct {
     pub fn setDevice(ordinal: c_int) bool {
         return zinc_mtl_set_device(ordinal);
     }
+    /// HIP is not on Apple; gpu.zig names this in a branch Metal never takes.
+    pub fn hipStatus() []const u8 {
+        return "";
+    }
     pub fn shutdown() void {
         zinc_mtl_shutdown();
     }
@@ -74,6 +78,7 @@ pub const Backend = struct {
         return .{ .max_buffer = m, .unified = u };
     }
     pub fn alloc(bytes: usize) !DevPtr {
+        if (hal.refuse_above) |r| if (bytes > r) return error.GpuOom;
         const p = zinc_mtl_buf_alloc(bytes);
         return if (p != 0) p else error.GpuOom;
     }

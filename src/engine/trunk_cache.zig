@@ -244,7 +244,10 @@ fn pidAlive(name: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, stem, '.') orelse return false;
     const pid = std.fmt.parseInt(i32, stem[dot + 1 ..], 10) catch return false;
     if (pid == std.c.getpid()) return true;
-    if (!@import("../sys/os.zig").linux) return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
+    if (!@import("../sys/os.zig").linux) { // EPERM: it runs, as another user
+        const rc = std.c.kill(pid, @fromBackingInt(@intCast(0)));
+        return rc == 0 or std.c.errno(rc) == .PERM;
+    }
     var buf: [32]u8 = @splat(0);
     _ = std.fmt.bufPrint(buf[0 .. buf.len - 1], "/proc/{d}", .{pid}) catch return false;
     return std.c.access(@ptrCast(&buf), 0) == 0;

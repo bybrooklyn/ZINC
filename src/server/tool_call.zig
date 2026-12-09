@@ -71,7 +71,32 @@ fn utf8String(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) 
     try pyjson.string(alloc, out, fixed);
 }
 
+/// The JSON form `{"name": .., "arguments": {..}}` (arguments may be a JSON string).
+fn parseJson(alloc: std.mem.Allocator, body: []const u8) !?Parsed {
+    const t = std.mem.trim(u8, body, " \t\r\n");
+    if (t.len == 0 or t[0] != '{') return null;
+    var p = std.json.parseFromSlice(Value, alloc, t, .{}) catch return null;
+    defer p.deinit();
+    const n = field(p.value, "name") orelse return null;
+    if (n != .string) return null;
+    const at = std.mem.indexOf(u8, body, n.string) orelse return null; // escaped names fall through
+    const a = field(p.value, "arguments") orelse field(p.value, "parameters");
+    const args: []u8 = switch (a orelse .null) {
+        .object => try std.json.Stringify.valueAlloc(alloc, a.?, .{}),
+        .string => |s| if (isJsonObject(alloc, s)) try alloc.dupe(u8, s) else try alloc.dupe(u8, "{}"),
+        else => try alloc.dupe(u8, "{}"),
+    };
+    return .{ .name = body[at..][0..n.string.len], .arguments = args };
+}
+
+fn isJsonObject(alloc: std.mem.Allocator, s: []const u8) bool {
+    const parsed = std.json.parseFromSlice(Value, alloc, s, .{}) catch return false;
+    defer parsed.deinit();
+    return parsed.value == .object;
+}
+
 pub fn parse(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Parsed {
+    if (std.mem.indexOf(u8, body, "<function=") == null) if (try parseJson(alloc, body)) |j| return j;
     var args: std.ArrayList(u8) = .empty;
     errdefer args.deinit(alloc);
     try args.append(alloc, '{');
@@ -148,4 +173,16 @@ test "values are typed by the schema and stay strings otherwise" {
     const d = try parse(alloc, "garbage", null);
     defer d.deinit(alloc);
     try std.testing.expectEqualStrings("unknown_tool", d.name);
+}
+
+test "the JSON form parses to its tool" {
+    const alloc = std.testing.allocator;
+    const a = try parse(alloc, "\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n", null);
+    defer a.deinit(alloc);
+    try std.testing.expectEqualStrings("get_weather", a.name);
+    try std.testing.expectEqualStrings("{\"city\":\"Paris\",\"days\":3}", a.arguments);
+    const b = try parse(alloc, "{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":1}\"}", null);
+    defer b.deinit(alloc);
+    try std.testing.expectEqualStrings("f", b.name);
+    try std.testing.expectEqualStrings("{\"x\":1}", b.arguments);
 }

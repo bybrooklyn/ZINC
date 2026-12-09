@@ -1,7 +1,8 @@
 //! Slash commands: parsing and Tab completion.
 const std = @import("std");
+const think_level = @import("../../tok/think_level.zig");
 
-pub const Think = enum { on, off, low, high, xhigh, show, hide };
+pub const Think = union(enum) { show, hide, level: think_level.Level };
 
 pub const Cmd = union(enum) {
     help,
@@ -12,7 +13,7 @@ pub const Cmd = union(enum) {
     top_p: f32,
     top_k: u32,
     seed: ?u64, // null: fresh randomness every reply
-    max: usize,
+    max: ?usize,
     image: []const u8,
     save: []const u8,
     load: []const u8,
@@ -22,24 +23,29 @@ pub const Cmd = union(enum) {
     model,
     history: []const u8, // empty: list; N or an id: continue it
     exit,
+    /// carry on with a reply cut at its budget
+    cont,
     /// a malformed or unknown command, with what to say
     bad: []const u8,
 };
 
 pub const names = [_][]const u8{
-    "/help",  "/clear", "/system", "/think", "/temp",  "/top_p", "/top_k", "/seed",    "/max",
-    "/image", "/save",  "/load",   "/stats", "/retry", "/undo",  "/model", "/history", "/exit",
-    "/quit",
+    "/help",  "/clear",    "/system", "/think", "/temp",  "/top_p", "/top_k", "/seed",    "/max",
+    "/image", "/save",     "/load",   "/stats", "/retry", "/undo",  "/model", "/history", "/exit",
+    "/quit",  "/continue",
 };
 
 pub const help =
     \\  /help                 this list
     \\  /clear                start a new conversation
     \\  /system <text>        set the system prompt (no text: show it; /system - drops it)
-    \\  /think on|off|low|high|xhigh   reasoning effort; /think show|hide the thinking
+    \\  /think auto|off|low|medium|high|xhigh|N   thinking budget in tokens (low 512,
+    \\                        medium 2K, high 8K, xhigh 32K; auto: by the message)
+    \\  /think show|hide      the thinking as it streams, or one summary line
     \\  /temp <t>  /top_p <p>  /top_k <k>   sampling (temp 0: greedy)
     \\  /seed <n>|random      seed each reply (random: fresh entropy)
-    \\  /max <tokens>         reply length limit
+    \\  /max <tokens>|auto    answer length limit (auto: 32K or more, as the context allows)
+    \\  /continue             carry on with a reply cut at /max (or type: continue)
     \\  /image <path>         attach a PNG or JPEG to the next message
     \\  /save <file>  /load <file>   conversation as JSON (an OpenAI chat request)
     \\  /stats                last reply and session counters
@@ -48,8 +54,9 @@ pub const help =
     \\  /model info           model, experts, placement, context
     \\  /history [N|id]       saved conversations; N or an id continues one
     \\  /exit                 quit (also Ctrl+D)
-    \\  keys: Alt+Enter or a trailing \ for a new line, Ctrl+C clears / stops a reply,
-    \\        Up/Down history, Tab completes commands; //text sends a line starting with /
+    \\  keys: Shift+Enter, Alt+Enter or a trailing \ for a new line; Ctrl+C stops a reply
+    \\        or clears the line (twice at an empty prompt quits); Up/Down history; Tab
+    \\        completes commands; //text sends a line starting with /
     \\
 ;
 
@@ -70,7 +77,9 @@ pub fn parse(line: []const u8) ?Cmd {
     if (eq(name, "system")) return .{ .system = arg };
     if (eq(name, "think")) {
         if (arg.len == 0) return .{ .think = null };
-        return .{ .think = std.meta.stringToEnum(Think, arg) orelse return .{ .bad = "/think on|off|low|high|xhigh|show|hide" } };
+        if (eq(arg, "show")) return .{ .think = .show };
+        if (eq(arg, "hide")) return .{ .think = .hide };
+        return .{ .think = .{ .level = think_level.parse(arg) orelse return .{ .bad = "/think auto|off|low|medium|high|xhigh|<tokens>|show|hide" } } };
     }
     if (eq(name, "temp")) return .{ .temp = num(f32, arg, 0, 5) orelse return .{ .bad = "/temp <0..5>" } };
     if (eq(name, "top_p")) return .{ .top_p = num(f32, arg, 0, 1) orelse return .{ .bad = "/top_p <0..1>" } };
@@ -79,7 +88,8 @@ pub fn parse(line: []const u8) ?Cmd {
         if (eq(arg, "random") or eq(arg, "off")) return .{ .seed = null };
         return .{ .seed = num(u64, arg, 0, std.math.maxInt(u64)) orelse return .{ .bad = "/seed <n>|random" } };
     }
-    if (eq(name, "max")) return .{ .max = num(usize, arg, 1, 1 << 24) orelse return .{ .bad = "/max <tokens>" } };
+    if (eq(name, "max")) return .{ .max = if (arg.len == 0) null else if (eq(arg, "auto")) 0 else num(usize, arg, 1, 1 << 24) orelse return .{ .bad = "/max <tokens>|auto" } };
+    if (eq(name, "continue")) return .cont;
     if (eq(name, "image")) return if (arg.len > 0) .{ .image = arg } else .{ .bad = "/image <path to a PNG or JPEG>" };
     if (eq(name, "save")) return if (arg.len > 0) .{ .save = arg } else .{ .bad = "/save <file>" };
     if (eq(name, "load")) return if (arg.len > 0) .{ .load = arg } else .{ .bad = "/load <file>" };
@@ -101,7 +111,7 @@ fn num(comptime T: type, s: []const u8, lo: T, hi: T) ?T {
     return v;
 }
 
-const think_args = [_][]const u8{ "on", "off", "low", "high", "xhigh", "show", "hide" };
+const think_args = [_][]const u8{ "auto", "off", "low", "medium", "high", "xhigh", "show", "hide" };
 
 /// Tab on `line`: the completed line (in `buf`), or null with the candidates in `list`
 /// when there are several (and no longer common prefix).
@@ -132,7 +142,13 @@ test "parsing commands and messages" {
     try std.testing.expect(parse("//etc/passwd") == null);
     try std.testing.expectEqual(@as(f32, 0.7), parse("/temp 0.7").?.temp);
     try std.testing.expect(parse("/temp hot").? == .bad);
-    try std.testing.expectEqual(Think.low, parse(" /think low ").?.think.?);
+    try std.testing.expectEqual(@as(usize, 512), parse(" /think low ").?.think.?.level.tokens);
+    try std.testing.expectEqual(@as(usize, 3000), parse("/think 3000").?.think.?.level.tokens);
+    try std.testing.expect(parse("/think show").?.think.? == .show);
+    try std.testing.expect(parse("/think lots").? == .bad);
+    try std.testing.expectEqual(@as(?usize, 0), parse("/max auto").?.max);
+    try std.testing.expectEqual(@as(?usize, null), parse("/max").?.max);
+    try std.testing.expect(parse("/continue").? == .cont);
     try std.testing.expectEqualStrings("be brief", parse("/system   be brief").?.system);
     try std.testing.expectEqual(@as(?u64, 42), parse("/seed 42").?.seed);
     try std.testing.expectEqual(@as(?u64, null), parse("/seed random").?.seed);

@@ -34,13 +34,17 @@ pub fn run(io: std.Io, a: std.mem.Allocator, root: []const u8, files: []const Fi
     return verdict(a, r.stdout, r.stderr, r.timed_out);
 }
 
+/// The driver's verdict is its last marker (the solution's own output comes before it and
+/// may print one too); a run cut by the clock fails whatever it printed.
 pub fn verdict(a: std.mem.Allocator, out: []const u8, err: []const u8, timed_out: bool) !Verdict {
-    if (std.mem.lastIndexOf(u8, out, "ZN_PASS")) |_| return .{ .ok = true, .why = "" };
-    if (std.mem.lastIndexOf(u8, out, "ZN_FAIL")) |i| {
-        const line = std.mem.sliceTo(out[i + 8 ..], '\n');
+    if (timed_out) return .{ .ok = false, .why = "timed out" };
+    const pass = std.mem.lastIndexOf(u8, out, "ZN_PASS");
+    const fail = std.mem.lastIndexOf(u8, out, "ZN_FAIL");
+    if (pass != null and (fail == null or pass.? > fail.?)) return .{ .ok = true, .why = "" };
+    if (fail) |i| {
+        const line = std.mem.sliceTo(out[@min(out.len, i + 8)..], '\n');
         return .{ .ok = false, .why = try a.dupe(u8, line[0..@min(line.len, 200)]) };
     }
-    if (timed_out) return .{ .ok = false, .why = "timed out" };
     return .{ .ok = false, .why = try std.fmt.allocPrint(a, "no verdict: {s}", .{err[err.len -| 200..]}) };
 }
 
@@ -60,6 +64,10 @@ test "judge: verdict lines" {
     try t.expect(!f.ok);
     try t.expectEqualStrings("2 wrong answer", f.why);
     try t.expectEqualStrings("timed out", (try verdict(a, "", "", true)).why);
+    // a solution that prints the pass marker itself, then fails or runs out the clock
+    try t.expectEqualStrings("0 wrong answer", (try verdict(a, "ZN_PASS\nZN_FAIL 0 wrong answer\n", "", false)).why);
+    try t.expect(!(try verdict(a, "ZN_PASS\n", "", true)).ok);
+    try t.expect(!(try verdict(a, "ZN_FAIL", "", false)).ok);
 }
 
 test "judge: a driver reads its files in the sandbox, without network" {

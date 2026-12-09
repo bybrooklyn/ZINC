@@ -3,6 +3,7 @@
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const nvml = @import("nvml.zig");
+const os = @import("../sys/os.zig");
 
 /// What the server knows (http.zig fills it in).
 pub const Engine = struct {
@@ -106,6 +107,15 @@ pub fn readFile(path: [*:0]const u8, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
+/// macOS: host_processor_info's ticks in parseCpu's layout.
+fn macCpu(cpus: []Cpu) usize {
+    var busy: [max_cores + 1]u64 = undefined;
+    var total: [max_cores + 1]u64 = undefined;
+    const n = os.macCpuTicks(busy[0..cpus.len], total[0..cpus.len]);
+    for (cpus[0..n], busy[0..n], total[0..n]) |*c, b, t| c.* = .{ .busy = b, .total = t };
+    return n;
+}
+
 fn share(now: Cpu, before: Cpu) ?f32 {
     if (now.total <= before.total) return null;
     const busy: f64 = @floatFromInt(now.busy -| before.busy);
@@ -116,7 +126,7 @@ fn share(now: Cpu, before: Cpu) ?f32 {
 pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
     var buf: [64 * 1024]u8 = undefined;
     var cpus: [max_cores + 1]Cpu = undefined;
-    const n = parseCpu(readFile("/proc/stat", &buf), &cpus);
+    const n = if (os.darwin) macCpu(&cpus) else parseCpu(readFile("/proc/stat", &buf), &cpus);
     var per_core: [max_cores]f32 = undefined;
     var overall: ?f32 = null;
     var cores: usize = 0;
@@ -133,10 +143,11 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
     lock.unlock();
 
     const mem = readFile("/proc/meminfo", &buf);
-    const total = field(mem, "MemTotal") orelse 0;
-    const avail = field(mem, "MemAvailable") orelse 0;
-    const swap_total = field(mem, "SwapTotal") orelse 0;
-    const swap_free = field(mem, "SwapFree") orelse 0;
+    const mm = os.macMem();
+    const total = if (mm) |m| m.total else field(mem, "MemTotal") orelse 0;
+    const avail = if (mm) |m| m.avail else field(mem, "MemAvailable") orelse 0;
+    const swap_total = if (mm) |m| m.swap_total else field(mem, "SwapTotal") orelse 0;
+    const swap_free = if (mm) |m| m.swap_total -| m.swap_used else field(mem, "SwapFree") orelse 0;
     var sbuf: [8 * 1024]u8 = undefined;
     const self = readFile("/proc/self/status", &sbuf);
 
@@ -157,7 +168,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
             .available = avail,
             .swap_total = swap_total,
             .swap_used = swap_total -| swap_free,
-            .process_rss = field(self, "VmRSS"),
+            .process_rss = os.macRss() orelse field(self, "VmRSS"),
             .process_swap = field(self, "VmSwap"),
         },
         .gpu = if (has_gpu) @as(?Gpu, .{

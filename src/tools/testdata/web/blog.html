@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en-gb">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>The LLM CLI tool with reasoning and OpenAI endpoints</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta property="og:updated_time" content="1796687852">
+<link rel="alternate" type="application/atom+xml" title="Atom" href="/atom/everything/">
+<style>#smallhead { background: #eee }</style>
+</head>
+<body class="smallhead">
+<div id="smallhead">
+  <div id="smallhead-inner">
+    <h1><a href="/">Example Weblog</a></h1>
+    <a id="smallhead-about" href="/newsletters/">Newsletter</a>
+  </div>
+</div><!-- #smallhead -->
+<div id="sponsored-banner" class="sponsor-scheme-sky">
+  <div id="sponsored-banner-inner">
+    <strong class="sponsored-label">Sponsored by:</strong> Example Cloud &mdash; Give your AI a memory every tool can share. <a class="sponsor-learn-more-label" href="https://ads.example.com/x">Learn more</a>
+  </div>
+</div>
+<div id="wrapper">
+<div id="primary">
+<div class="entry entryPage">
+<p class="mobile-date-eyebrow">7th December 2026 - Link Blog</p>
+<div data-permalink-context="/2026/Dec/7/llm/">
+<p><strong><a href="https://video.example.com/watch?v=abc">The LLM CLI tool with reasoning, OpenAI endpoints, and integration with a database tool (Advent Day 7)</a></strong>. I've expanded my talk notes into a video walk-through of the features below.</p>
+<p>I demonstrate the two biggest features to land in LLM this year, both <a href="https://llm.example.org/changelog.html#reasoning">from LLM 0.32 in August</a>.</p>
+<p>The first is reasoning support: LLM can now display reasoning tokens from models as grey text on standard error, and those get logged and made available via the Python API as well.</p>
+<p>The second is the <a href="https://llm.example.org/other-models.html#endpoint">llm openai endpoint</a> command, which can be used to run prompts against any server that speaks the OpenAI API, without configuring it first:</p>
+<pre><code>uvx llm openai endpoint http://localhost:8080/v1 \
+  --model Qwen4-35B-A3B \
+  'describe this photo' -a pelicans.jpg --responses
+</code></pre>
+<p>The video also includes a demo of a feature I <a href="/2026/Dec/7/db-llm-2/">added to the database plugin</a> today: an interface for managing which models are available to it.</p>
+<p><lite-youtube videoid="abc" title="The LLM CLI tool (Advent Day 7)"> </lite-youtube></p>
+</div>
+<div class="entryFooter">Posted <a href="/2026/Dec/7/">7th December 2026</a> at 11:57 pm</div>
+<p class="edit-page-link" data-admin-url="/admin/blog/blogmark/9792/" style="display: none;">Edit</p>
+</div>
+<div class="recent-articles">
+<h2>Recent articles</h2>
+<ul class="bullets">
+    <li><a href="/2026/Dec/7/transcribe-2/">A web app for running live transcription in the browser</a> - 7th December 2026</li>
+    <li><a href="/2026/Nov/29/podcast/">A podcast about whether coding is solved</a> - 29th November 2026</li>
+    <li><a href="/2026/Nov/28/illustrations/">Code-driven illustrations are more useful than images from image models</a> - 28th November 2026</li>
+</ul>
+</div>
+</div> <!-- #primary -->
+<div id="secondary">
+<div class="metabox">
+<p class="this-is">This is a <strong>link post</strong> by Example Author, posted on <a href="/2026/Dec/7/">7th December 2026</a>.</p>
+        <a class="item-tag" href="/tags/youtube/" rel="tag">youtube <span>74</span></a>
+        <a class="item-tag" href="/tags/ai/" rel="tag">ai <span>2,352</span></a>
+        <a class="item-tag" href="/tags/datasette/" rel="tag">datasette <span>1,596</span></a>
+        <a class="item-tag" href="/tags/generative-ai/" rel="tag">generative-ai <span>2,087</span></a>
+        <a class="item-tag" href="/tags/llms/" rel="tag">llms <span>2,051</span></a>
+</div>
+</div>
+</div> <!-- #wrapper -->
+<div id="ft">
+  <ul>
+    <li><a href="/about/#disclosures">Disclosures</a></li>
+    <li><a href="/about/#about-site">Colophon</a></li>
+    <li>&copy;</li>
+    <li><a href="/2002/">2002</a></li>
+  </ul>
+</div>
+</body>
+</html>

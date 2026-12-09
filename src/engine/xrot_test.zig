@@ -1,4 +1,4 @@
-//! Rotated experts in the VRAM cache against the CPU, at the real expert shape.
+//! Rotated experts in the VRAM cache, bit for bit the CPU's, at the real expert shape.
 const std = @import("std");
 const testing = std.testing;
 const rot = @import("rot.zig");
@@ -51,6 +51,14 @@ test "the cache's rotated x and expert match the CPU's rotated expert" {
     const want = try a.dupe(f32, x);
     rot.rotate(r.gu, want);
     for (want, 0..) |w, i| try testing.expectApproxEqAbs(w, @as(f32, @floatFromInt(qi[i])) * qs[i / 64], 0.51 * qs[i / 64] + 1e-6);
+    { // and bit for bit the CPU's int8 R x
+        var aq: [H]i8 align(64) = undefined;
+        var sum: [H / bpx.ag]i32 = undefined;
+        var s: [H / bpx.ag]f32 = undefined;
+        bpx.quantRot(r.gu, try a.dupe(f32, x), &aq, &sum, &s);
+        try testing.expectEqualSlices(i8, &aq, qi);
+        try testing.expectEqualSlices(f32, &s, &qs);
+    }
 
     // one rotated expert, cached, against the CPU kernels
     const wg = try a.alloc(f32, 2 * I * H);
@@ -98,5 +106,5 @@ test "the cache's rotated x and expert match the CPU's rotated expert" {
     xc.rot = xr;
     const e0 = relErr(cpu, got);
     std.debug.print("cached rotated expert vs CPU: relative difference {d:.4} (h unrotated: {d:.3})\n", .{ e, e0 });
-    try testing.expect(e < 0.03 and e0 > 0.5);
+    try testing.expect(e == 0 and e0 > 0.5);
 }

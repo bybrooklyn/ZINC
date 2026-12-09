@@ -163,10 +163,11 @@ pub fn planMultiGpuSplit(alloc: std.mem.Allocator, gpus: []const GpuDevice, n_la
     const out = try alloc.alloc(LayerRange, gpus.len);
     var cursor: usize = 0;
     for (gpus, 0..) |g, i| {
-        const share: usize = if (i + 1 == gpus.len)
-            n_layers - cursor
-        else
-            @intCast((@as(u128, n_layers) * @as(u128, @max(g.vram_free, 1))) / total_vram);
+        const by_vram: usize = @intCast((@as(u128, n_layers) * @as(u128, @max(g.vram_free, 1))) / total_vram);
+        // a layer at least while there are enough for every GPU left (no empty ranges)
+        const later = gpus.len - 1 - i;
+        const room = (n_layers - cursor) -| later;
+        const share: usize = if (later == 0) n_layers - cursor else @min(@max(by_vram, 1), room);
         const end = @min(n_layers, cursor + share);
         out[i] = .{
             .gpu_index = i,
@@ -177,6 +178,17 @@ pub fn planMultiGpuSplit(alloc: std.mem.Allocator, gpus: []const GpuDevice, n_la
         cursor = end;
     }
     return out;
+}
+
+test "Multi-GPU split: a small GPU still gets a layer" {
+    const g = std.mem.zeroes(GpuDevice);
+    var gpus = [_]GpuDevice{ g, g };
+    gpus[0].vram_free = 1 << 30;
+    gpus[1].vram_free = 48 << 30;
+    const s = try planMultiGpuSplit(std.testing.allocator, &gpus, 40);
+    defer std.testing.allocator.free(s);
+    try std.testing.expect(s[0].layer_end > s[0].layer_start);
+    try std.testing.expectEqual(@as(usize, 40), s[1].layer_end);
 }
 
 test "Multi-GPU pool: GTX 1080 (sm_61) + GTX 1070 (sm_61) split 40 Qwen4 layers evenly" {

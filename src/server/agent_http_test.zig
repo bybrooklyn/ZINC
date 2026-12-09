@@ -77,7 +77,7 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 2, .env = .{ .store = &store } };
     defer rt.reg.deinit();
     try agent_test.registry(&rt.reg);
-    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 40, .tools = &rt };
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .tools = &rt };
 
     // /v1 runs the tools only for a request that opts in
     const on = "{\"zinc_tools\":true," ++ agent_test.body[1..];

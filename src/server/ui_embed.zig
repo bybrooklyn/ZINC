@@ -131,3 +131,19 @@ test acceptsGzip {
     try std.testing.expect(!acceptsGzip("GET / HTTP/1.1\r\nAccept-Encoding: br\r\n\r\n"));
     try std.testing.expect(!acceptsGzip("GET / HTTP/1.1\r\nHost: x\r\n\r\ngzip"));
 }
+
+/// The startup line saying which web UI `zn serve` serves; the fallback one reads as a warning.
+pub fn announce(w: *std.Io.Writer, files: usize, dir: ?[]const u8, commit: []const u8) !void {
+    if (dir) |d| return w.print("zn serve: web UI from {s}\n", .{d});
+    if (files > 0) return w.print("zn serve: web UI: built in (commit {s}, {d} files)\n", .{ commit, files });
+    try w.writeAll("zn serve: web UI: fallback page, rebuild with -Dui=on\n");
+}
+
+test "announce names the UI that is served" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try announce(&aw.writer, 285, null, "abc123");
+    try announce(&aw.writer, 285, "/x/ui", "abc123");
+    try announce(&aw.writer, 0, null, "abc123");
+    try std.testing.expectEqualStrings("zn serve: web UI: built in (commit abc123, 285 files)\nzn serve: web UI from /x/ui\nzn serve: web UI: fallback page, rebuild with -Dui=on\n", aw.written());
+}

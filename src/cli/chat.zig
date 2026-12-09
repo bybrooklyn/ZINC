@@ -7,6 +7,8 @@ const bpe = @import("../tok/bpe.zig");
 const wizard = @import("wizard.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
+const ui = @import("../sys/ui.zig");
+const startup_ui = @import("startup_ui.zig");
 const serve = @import("serve.zig");
 const Mtp = @import("gen.zig").Mtp;
 const turn = @import("chat/turn.zig");
@@ -22,9 +24,9 @@ const Store = @import("../server/conv_store.zig").Store;
 pub const usage_text =
     \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
     \\               [--ctx N] [--kv-nvfp4-after N|never]
-    \\               [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
+    \\               [--mtp FILE [--spec N]] [--system TEXT] [--think auto|off|low|medium|high|xhigh|N]
     \\               [--temp T] [--top-p P] [--top-k K] [--seed N] [--max-tokens N]
-    \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only]
+    \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only] [--verbose]
     \\               [--resume [ID]]
     \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
     \\  appended to --prompt). Otherwise an interactive session: /help lists the commands.
@@ -75,6 +77,10 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             @field(o, f[1]) = true;
             hit = true;
         };
+        if (std.mem.eql(u8, a, "--verbose")) {
+            ui.verbose_flag = true;
+            hit = true;
+        }
         if (std.mem.eql(u8, a, "--no-ascii-only")) {
             o.ascii_only = false;
             hit = true;
@@ -127,7 +133,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         return @backingInt(config.ExitCode.usage);
     }
     // one-shot: only the reply on stdout; loading chatter and the status line on stderr
-    const log = if (one_shot) stderr else stdout;
+    ui.force_ascii = o.ascii_only;
+    ui.no_color = o.no_color;
+    var filt: startup_ui.Filter = undefined;
+    var filt_buf: [1024]u8 = undefined;
+    filt.init(if (one_shot) stderr else stdout, if (one_shot) 2 else 1, &filt_buf);
+    const log = filt.writer();
     var message: []const u8 = o.prompt orelse "";
     if (!in_tty) {
         var buf: [4096]u8 = undefined;
@@ -158,7 +169,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
+    filt.facts.model = load.modelName(model_dir);
+    filt.facts.model_bytes = ckpt.file_bytes;
+    filt.facts.cpu = @import("perf_env.zig").cpuName(arena, io);
     defer model.deinit();
+    defer @import("../engine/xtier.zig").stop(); // its driver ends before the unmap (after warm.stop)
     defer engine.warm.stop(); // before the mappings go
     engine.startup.mark("model");
     load.background = true;
@@ -174,7 +189,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     defer session.deinit();
     session.max_context = o.ctx;
     // a /load-ed or repeated long conversation comes back from disk; this one goes there at exit
-    session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), conv_setup.default_budget_gb);
+    session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), null);
     defer session.saveConv();
     var seed_bytes: [8]u8 = undefined;
     io.random(&seed_bytes);
@@ -186,6 +201,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     model.preload(gpu);
     const dev = gpu_opt.devstep(gpa, gpu, &model, log);
     defer if (dev) |d| d.deinit();
+    filt.finish();
     session.st.dev = dev;
     session.st.trunk = dev;
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
@@ -321,6 +337,7 @@ test {
     _ = @import("chat/wrap.zig");
     _ = @import("chat/stats.zig");
     _ = @import("chat/live.zig");
+    _ = @import("chat/diag.zig");
     _ = @import("chat/display.zig");
     _ = @import("chat/commands.zig");
     _ = @import("chat/convo.zig");

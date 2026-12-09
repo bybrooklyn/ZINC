@@ -149,7 +149,7 @@ test "q8r64 matrices go up as they are: same results as uploadQ8 of the source r
     try testing.expectEqualSlices(f32, want, got);
 }
 
-test "GPU batched multiply matches matvec per token" {
+test "GPU batched multiply matches matvec per token, bf16, f16 and f32" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -157,14 +157,19 @@ test "GPU batched multiply matches matvec per token" {
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(0x6b1);
     const rnd = prng.random();
-    for ([_]usize{ 1, 17, 64, 2048 }) |cols| {
+    for ([_]Mat.Enc{ .bf16, .f16, .f32 }) |enc| for ([_]usize{ 1, 17, 64, 2048 }) |cols| {
         for ([_]usize{ 3, 1030 }) |rows| {
             for ([_]usize{ 2, 9, 17 }) |n| {
                 const x = try a.alloc(f32, n * cols);
                 for (x) |*v| v.* = rnd.floatNorm(f32);
-                const raw = try a.alloc(u16, rows * cols);
-                for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
-                const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+                const data = try a.alloc(u8, rows * cols * @as(usize, if (enc == .f32) 4 else 2));
+                if (enc == .f32) {
+                    for (std.mem.bytesAsSlice(f32, data)) |*v| v.* = rnd.floatNorm(f32);
+                } else for (std.mem.bytesAsSlice(u16, data)) |*v| {
+                    const f = rnd.floatNorm(f32);
+                    v.* = if (enc == .bf16) safetensors.f32ToBf16(f) else @bitCast(@as(f16, @floatCast(f)));
+                }
+                const m: Mat = .{ .enc = enc, .rows = rows, .cols = cols, .data = data };
                 try gpu.upload(m);
                 const got = try a.alloc(f32, n * rows);
                 @memset(got, std.math.nan(f32));
@@ -176,7 +181,7 @@ test "GPU batched multiply matches matvec per token" {
                 }
             }
         }
-    }
+    };
 }
 
 test "tiny Qwen4 with every matrix on the GPU matches the reference" {
@@ -792,14 +797,79 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
             try testing.expectEqualSlices(f32, got[1], got[0]); // bit for bit
         }
     }
-    try testing.expect(gpu_zig.tc_calls > calls0 or !gpu.hasMma());
+    try testing.expect(gpu_zig.tc_calls > calls0 or !gpu.hasTc());
     try testing.expect(gpu_zig.tc80_calls > calls80 or gpu.mod80 == null); // m16n8k32 on cc >= 8.0
+    try testing.expect(!gpu.failed);
+}
+
+test "bf16 GEMM on the tensor cores: within 2e-3 of |w x| (2-norm) of exact, ragged shapes" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    defer gpu_zig.tc_off = false;
+    gpu.bf_tc = true; // (prefill_dev's)
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls0 = gpu_zig.bf80_calls;
+    var prng = std.Random.DefaultPrng.init(0xbf16);
+    const rnd = prng.random();
+    for ([_][2]usize{ .{ 32, 64 }, .{ 300, 2048 }, .{ 1030, 512 } }) |rc| {
+        const rows = rc[0];
+        const cols = rc[1];
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.02);
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        try gpu.upload(m);
+        for ([_]usize{ 17, 100, 513 }) |n| {
+            const x = try a.alloc(f32, n * cols);
+            // rows of very different sizes, with outliers (the F16 copy is scaled a row)
+            for (x, 0..) |*v, i| v.* = rnd.floatNorm(f32) * std.math.pow(f32, 10, @floatFromInt(@as(i32, @intCast(i / cols % 9)) - 4)) * @as(f32, if (i % 61 == 0) 40 else 1);
+            const dx = try gpu.allocF32(n * cols);
+            defer gpu.freeDev(dx);
+            const dy = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(dy);
+            try gpu.put(dx, x);
+            var got: [2][]f32 = undefined;
+            for (&got, [_]bool{ false, true }) |*g, off| { // the tensor cores, then mm_bf16
+                gpu_zig.tc_off = off;
+                try gpu.mmDev(m, n, dx, dy);
+                g.* = try a.alloc(f32, n * rows);
+                try gpu.get(g.*, dy);
+            }
+            // each output within 2e-3 of the 2-norm of its products (F16 x: ~3e-4 typical),
+            // and their RMS within 5e-4; mm_bf16's F32 sums within K 2^-24 of the 1-norm
+            var e2: f64 = 0;
+            var n2: f64 = 0;
+            for (0..n) |t| {
+                var r = t % 7; // a seventh of the rows, all tokens
+                while (r < rows) : (r += 7) {
+                    var s: f64 = 0;
+                    var mag: f64 = 0;
+                    var sq: f64 = 0;
+                    for (0..cols) |j| {
+                        const p = @as(f64, safetensors.bf16ToF32(raw[r * cols + j])) * x[t * cols + j];
+                        s += p;
+                        mag += @abs(p);
+                        sq += p * p;
+                    }
+                    const e = @abs(got[0][t * rows + r] - s);
+                    try testing.expect(e <= 2e-3 * @sqrt(sq) + 1e-30);
+                    try testing.expect(@abs(got[1][t * rows + r] - s) <= @as(f64, @floatFromInt(cols)) * 0x1p-24 * mag + 1e-30);
+                    e2 += e * e;
+                    n2 += sq;
+                }
+            }
+            try testing.expect(@sqrt(e2) <= 5e-4 * @sqrt(n2));
+        }
+    }
+    try testing.expect(gpu_zig.bf80_calls > calls0 or gpu.mod80 == null);
     try testing.expect(!gpu.failed);
 }
 
 test "mmDevEach failing part way leaves no int8 copy for the next mmDev to reuse" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
+    _ = try gpu.func("mm_q8q8"); // (not on Metal yet: it would fail before the case tested)
     gpu.act8 = true;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

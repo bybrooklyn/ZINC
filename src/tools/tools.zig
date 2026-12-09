@@ -5,6 +5,7 @@ pub const settings = @import("settings.zig");
 pub const approvals = @import("approvals.zig");
 pub const web = @import("web.zig");
 pub const files = @import("files.zig");
+pub const workspace_gc = @import("workspace_gc.zig");
 pub const extract = @import("extract.zig");
 pub const pdf = @import("pdf.zig");
 pub const html = @import("html.zig");
@@ -14,6 +15,17 @@ pub const builtins = @import("builtins.zig");
 pub const ddg = @import("ddg.zig");
 pub const bm25 = @import("bm25.zig");
 pub const domains = @import("domains.zig");
+pub const cites = @import("cites.zig");
+pub const reader = @import("reader.zig");
+pub const passages = @import("passages.zig");
+pub const tags = @import("tags.zig");
+pub const dates = @import("dates.zig");
+pub const rank = @import("rank.zig");
+pub const engines = @import("engines.zig");
+pub const webtools = @import("webtools.zig");
+pub const pacer = @import("pacer.zig");
+pub const searx_public = @import("searx_public.zig");
+pub const chain = @import("chain.zig");
 
 /// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
 pub const Runtime = struct {

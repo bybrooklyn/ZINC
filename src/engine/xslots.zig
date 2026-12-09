@@ -16,7 +16,7 @@ const busy: i32 = -2; // owner: being filled; slot_of: chosen, not landed
 
 pub const Opts = struct {
     policy: Policy = .lfu,
-    fills: usize = 3, // admissions a token (3 convert behind the lm_head)
+    fills: usize = 3, // admissions a token (3 staged behind the lm_head)
     half: f32 = 64, // lfu: tokens for a count to halve
     weighted: bool = false, // lfu: a use counts its router weight (lookupW), not 1
     res_layers: usize = 0, // xcache: the first layers are resident (no slots)
@@ -24,6 +24,7 @@ pub const Opts = struct {
     margin: f32 = 0, // lfu: a candidate must beat its layer's weakest slot by more
     min_count: f32 = 0, // lfu: ... and count at least this
     rebal: u32 = 0, // tokens between per-layer quota rebalances (shares); 0: fixed quotas
+    bits: [2]u8 = .{ 4, 4 }, // xcache: the widest gate_up and down formats (a slot's size)
 
     /// Strata's adaptation (docs/research/strata-comparison.md section 1).
     pub fn strata(fills: usize) Opts {

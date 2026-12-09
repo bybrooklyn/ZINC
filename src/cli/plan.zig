@@ -8,6 +8,7 @@ const slots = @import("../server/slots.zig");
 const load = @import("load.zig");
 const placement = engine.placement;
 const prec = engine.gpu_prec;
+const os = @import("../sys/os.zig");
 
 /// The model's sizes as the allocators count them.
 pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
@@ -22,16 +23,22 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
         .trunk = .{ int8, tier(z, prec.roomy_exact, prec.default_fine), tier(z, "all", "") },
         .mirror_tok = if (m.ok()) n_attn * m.tokBytes() else 0,
         .mirror_align = 8 * m.gsz,
-        .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size,
+        .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size + draftRows(c),
         .mtp_tok = m.tokBytes(),
         // only bitplane experts can be cached or resident
-        .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) else 0,
+        .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, @import("../engine/bpx.zig").widest(model)) else 0,
         .layers = model.layers.len,
         .experts = c.num_experts,
         .experts_file = experts_file,
         .conv_tok = slots.perConversation(model, 1) - conv,
         .conv_fixed = conv,
     };
+}
+
+/// The MTP head's own lm_head rows (its draft vocabulary as int8; none: it shares the model's).
+fn draftRows(c: anytype) u64 {
+    const n = engine.draft_vocab.wanted();
+    return if (n == 0 or n >= c.vocab_size) 0 else n * @import("../engine/mat.zig").q8RowBytes(c.hidden_size);
 }
 
 /// VRAM of the trunk with `exact` classes bf16 and `fine` ones int8 per 32 (as gpu_prec.of).
@@ -57,10 +64,23 @@ pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer)
 
 /// The plan for the real model's sizes: free figures as given, else this machine's.
 pub fn dry(io: std.Io, gpa: std.mem.Allocator, w: placement.Want, vram: ?u64, ram: ?u64, gpu: bool, out: *std.Io.Writer) !void {
+    if (os.darwin) return macDry(w.ctx, gpu, out);
     const v = vram orelse if (gpu) probeVram(gpa) else null;
     const r = ram orelse nonZero(load.availableRam(io));
     try placement.format(placement.plan(placement.qwen4, v, r, w.fromEnv()), out);
     try @import("../engine/xtier_plan.zig").table(out);
+    if (engine.ram_budget.request) |n| if (engine.ram_budget.split(placement.qwen4, n, w.ctx, .{})) |b| try engine.ram_budget.format(b, out) else |_| try engine.ram_budget.refusal(placement.qwen4, n, .{}, out);
+    try out.flush();
+}
+
+/// One pool on a Mac (placement_mac.zig): its RAM and, with gpu, Metal's working set.
+fn macDry(ctx: usize, gpu: bool, out: *std.Io.Writer) !void {
+    const hal = @import("../gpu/hal.zig");
+    const pm = @import("../engine/placement_mac.zig");
+    const ram = if (os.macMem()) |m| m.total else 0;
+    const ws = if (gpu and hal.metal and hal.Backend.init(0)) hal.Backend.info().?.vram_total else 0;
+    const m: pm.Mac = .{ .ram = ram, .working_set = ws };
+    try pm.format(pm.plan(placement.qwen4, pm.qwen4_weights, m, ctx), m, ctx, out);
     try out.flush();
 }
 
@@ -80,6 +100,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var vram: ?u64 = null;
     var ram: ?u64 = null;
     var gpu = true;
+    var ctx_set = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -94,8 +115,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (i + 1 >= args.len) return usage(out);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out) else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return usage(out) else return usage(out);
+        if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
+            w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out);
+            ctx_set = true;
+        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return usage(out) else return usage(out);
     }
+    if (os.darwin and !ctx_set) w.ctx = 8192; // 1M tokens of KV do not fit beside the model in 16-24 GB
     try dry(io, gpa, w, vram, ram, gpu, out);
     return 0;
 }
@@ -128,4 +153,9 @@ test "plan arguments" {
     var w: std.Io.Writer = .fixed(&buf);
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));
+}
+
+test "the MTP head's draft vocabulary rows count in its VRAM (66 MiB for Qwen4's 32K)" {
+    try std.testing.expectEqual(@as(u64, 32768 * 2112), draftRows(.{ .vocab_size = 248320, .hidden_size = 2048 }));
+    try std.testing.expectEqual(@as(u64, 0), draftRows(.{ .vocab_size = 320, .hidden_size = 64 }));
 }

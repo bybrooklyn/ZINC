@@ -1,12 +1,19 @@
 # Zinc (Zig INference Core)
 
+[![CI](https://github.com/bybrooklyn/Zinc/actions/workflows/ci.yml/badge.svg)](https://github.com/bybrooklyn/Zinc/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue)](LICENSE-APACHE)
+[![Zig](https://img.shields.io/badge/Zig-F7A41D?logo=zig&logoColor=white)](https://ziglang.org)
+[![CUDA](https://img.shields.io/badge/CUDA-76B900?logo=nvidia&logoColor=white)](docs/)
+[![Contributions welcome, DCO](https://img.shields.io/badge/contributions-welcome%2C%20DCO-brightgreen)](CONTRIBUTING.md)
+[![AI contributions welcome](https://img.shields.io/badge/AI%20contributions-welcome-brightgreen)](CONTRIBUTING.md)
+
 Qwen4-35B-A3B, a 35-billion-parameter model, running on a gaming PC with an 8 GB graphics card. One binary, `zn`, written in Zig, C and CUDA.
 
 ## This should not work
 
 The model download is about 104 GB. The graphics card holds 8 GB. The machine Zinc is built on has 30 GB of RAM, a Ryzen 9700X and an RTX 3070 Ti from 2021, with a desktop and a browser open the whole time.
 
-It runs at about 53 tokens a second.
+It runs at 80+ tokens a second.
 
 Only about 3B of the 35B parameters work on any one token. The model has 256 experts per layer and each token asks a few of them, so Zinc keeps what every token needs on the GPU and runs the experts on the CPU with AVX-512. That is about 13 GB of experts, squeezed to roughly 3.5 bits a weight. Another table of about 22 GB never leaves the SSD. Every token reads 16 small rows of it from disk while the rest of the model works.
 
@@ -14,38 +21,36 @@ The context window is 1M tokens by default.
 
 Zinc was started from an empty folder on 5 December 2026.
 
-## Speed today
+## Speed and quality
 
-Measured on that machine, desktop running:
+Today is measured on that machine, desktop running. Each target gets a measured number when its work lands.
 
-| | tok/s |
-|---|---|
-| Decode, short prompt | **~53** |
-| Decode, after an 8K-token prompt | **~50** |
-| Prefill, 8K tokens | **~245** |
-| Web UI, real use | 25-48 (46 avg) |
+| | today | target |
+|---|---|---|
+| Decode | 80+ tok/s | 100-140 tok/s |
+| Decode, code, with MTP | 80+ tok/s | 160-220 tok/s |
+| Prefill, 8K tokens | ~2,000 tok/s | 5,000-8,000 tok/s |
+| First token, short prompt | 0.3 s | 0.1 s |
+| Expert quality, KL vs BF16 | 0.0675 | 0.040 |
+| 16 GB RAM PC | runs, `--lite` | faster |
 
-Expert quality: KL 0.0675 against BF16 (GPTQ + rotation, ~3.5 bits). Details and history: [docs/22](docs/22-roadmap-status.md).
+<details>
+<summary>How, and this hardware's limits</summary>
 
-## Targets
+A token is the GPU reading the trunk, the CPU reading 8 experts a layer from RAM, and the handoffs between them. Every part has someone working on it, and the gains multiply.
 
-Where the work in progress should take it. Bold on purpose, with the reasons. Each row gets a measured number when its work lands.
+- **Decode** (limit ~200 tok/s). A 4-bit trunk halves the GPU's read and frees VRAM. The freed VRAM holds more experts (replays of real routing hit 69% with a 3.1 GB cache), so most expert reads move from RAM to the GPU. Tighter experts and one GPU graph a token do the rest. The limit is reading even a 4-bit trunk once a token.
+- **MTP.** Drafts get 3.3-3.5 tokens accepted a round on code and math, 1.8 on prose, and one trunk read checks all of them. The draft head costs 9.8 ms and has to get under 1 ms.
+- **Prefill** (limit ~15,000 tok/s). Chunks of up to 16K tokens, attention on the GPU, int8 tensor cores. The new kernels already do 1,900-3,100 tok/s in synthetic tests with small chunks. The limit is the tensor cores. Prefill is also the wait for the first token: a 32K prompt at 2,000 tok/s is about 16 s, and the target is 4-7 s.
+- **Quality.** GPTQ with rotation at ~3.5 bits a weight; a calibration corpus balanced across prose, code and math is next. Details and history: [docs/22](docs/22-roadmap-status.md).
+- **`--lite`** keeps the busiest experts in 8 GB of RAM and reads the rest from the SSD.
 
-A token takes about 19 ms today: about 7 ms for the GPU to read the trunk, about 7 ms for the CPU to read 8 experts a layer from RAM, and 4-5 ms of handing work between them. Every part has someone working on it, and the gains multiply.
-
-| | today | target | this hardware's limit | how |
-|---|---|---|---|---|
-| Decode | ~53 tok/s | 100-140 tok/s | ~200 tok/s | A 4-bit trunk halves the GPU's read and frees VRAM. The freed VRAM holds more experts (replays of real routing hit 69% with a 3.1 GB cache), so most expert reads move from RAM to the GPU. Tighter experts and one GPU graph a token do the rest. The limit is reading even a 4-bit trunk once a token. |
-| Decode, prose, with MTP | ~53 tok/s | 110-150 tok/s | | Prose drafts land 1.8 tokens a round. |
-| Decode, code and math, with MTP | ~53 tok/s | 160-220 tok/s | | Drafts already get 3.3-3.5 tokens accepted a round, and one trunk read checks all of them. The draft head costs 9.8 ms and has to get under 1 ms. |
-| Prefill, 8K tokens | ~245 tok/s | 5,000-8,000 tok/s | ~15,000 tok/s | Chunks of up to 16K tokens, attention on the GPU, int8 tensor cores. The new kernels already do 1,900-3,100 tok/s in synthetic tests with small chunks. The limit is the tensor cores. |
-| First token after a 32K prompt | ~2 min | 4-7 s | | The same fix. |
-| A 16 GB RAM machine | does not fit | runs, slower | | `--lite` keeps the busiest experts in 8 GB of RAM and reads the rest from the SSD. |
+</details>
 
 ## Run it
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/bybrooklyn/ZInC/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bybrooklyn/Zinc/main/install.sh | bash
 ```
 
 That installs `zn`, checks your machine (`zn doctor`) and runs `zn setup`: download (~104 GB), quantize the experts (~15 min), done. Then:
@@ -68,10 +73,14 @@ zn status     # or zn stop
 - **Quantizer** built in: GPTQ + Hadamard rotation, per-layer mixed precision (`zn quant`, `zn alloc`), quality checks (`zn kld`, `zn gate`).
 - **Speculative decoding** with the MTP head (`--mtp`), and `zn mtp-tune` to adapt the head to your model.
 
+## Support Zinc
+
+Zinc is made by two people on their own gaming PCs. Sponsoring pays for test hardware (an AMD card, a 16 GB Mac, a 50-series card to compare against), power, and GPU time for the tests: [sponsor on GitHub](https://github.com/sponsors/bybrooklyn).
+
 ## More
 
 - [docs/27](docs/27-status.md): status of every part, commands and flags.
 - [docs/](docs/): design notes.
 - `zn bench model` (`just perf`) measures speed and quality on your machine.
 
-Dual-licensed [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Contributions need a DCO sign-off ([DCO.md](DCO.md)). Bundled: Wuffs (Apache-2.0 OR MIT), the llama.cpp chat UI (MIT). The model weights are Qwen's (Apache-2.0).
+Dual-licensed [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Contributions are welcome, AI-assisted ones too, under the DCO: see [CONTRIBUTING.md](CONTRIBUTING.md). Bundled: Wuffs (Apache-2.0 OR MIT), the llama.cpp chat UI (MIT). The model weights are Qwen's (Apache-2.0).

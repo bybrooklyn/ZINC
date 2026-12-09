@@ -115,6 +115,7 @@ pub fn lookup(p: usize) ?At {
 }
 
 test "the kept descriptor closes on exec (a restart re-execs serve)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // add keeps nothing elsewhere
     const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     defer _ = std.c.close(fd);
     const page: [*]const u8 = @ptrFromInt(std.heap.pageSize());

@@ -11,6 +11,7 @@ const gdn = @import("gdn.zig");
 const Config = @import("config.zig").Config;
 const Pool = @import("pool.zig").Pool;
 const silu = @import("math.zig").silu;
+const xl = @import("xlayout.zig");
 
 /// The old path (snapshot before, restore after) instead; tests set it.
 pub var snap: ?bool = null;
@@ -56,7 +57,8 @@ pub const Round = struct {
 
     /// Made for st's layers.
     pub fn forState(gpa: std.mem.Allocator, c: *const Config, st: anytype, cap: usize) !Round {
-        var is: [256]bool = undefined;
+        if (st.layers.len > xl.max_layers) return error.TooManyLayers;
+        var is: [xl.max_layers]bool = undefined;
         for (st.layers, 0..) |ls, i| is[i] = ls.gdn != null;
         return init(gpa, c, is[0..st.layers.len], cap);
     }
@@ -147,8 +149,8 @@ pub const Round = struct {
     }
 
     /// Keep the first n rows of branch si: they go into each GDN layer's state, in place.
-    /// qkv, delta and o are gdn.core's scratch.
-    pub fn commit(r: *Round, c: *const Config, pool: ?*Pool, layers: anytype, st_layers: anytype, si: usize, n: usize, qkv: []f32, delta: []f32, o: []f32) void {
+    /// qkv and o are gdn.core's scratch.
+    pub fn commit(r: *Round, c: *const Config, pool: ?*Pool, layers: anytype, st_layers: anytype, si: usize, n: usize, qkv: []f32, o: []f32) void {
         std.debug.assert(si < r.n_segs and n <= r.seg_len[si]);
         const nv = c.num_v_heads;
         const vd = nv * c.v_head_dim;
@@ -167,7 +169,7 @@ pub const Round = struct {
                 };
                 continue;
             }
-            for (o0..o0 + n) |t| gdn.core(c, pool, &layer.gdn.?, &ls.gdn.?, x.raw[t * cd ..][0..cd], x.z[t * vd ..][0..vd], x.a[t * nv ..][0..nv], x.b[t * nv ..][0..nv], qkv[0..cd], delta, o[0..vd]);
+            for (o0..o0 + n) |t| gdn.core(c, pool, &layer.gdn.?, &ls.gdn.?, x.raw[t * cd ..][0..cd], x.z[t * vd ..][0..vd], x.a[t * nv ..][0..nv], x.b[t * nv ..][0..nv], qkv[0..cd], o[0..vd]);
         }
     }
 };
@@ -186,7 +188,7 @@ pub fn beginChain(slot: *?Round, gpa: std.mem.Allocator, m: anytype, st: anytype
 /// The chain's first n rows into st's GDN state (st's own scratch).
 pub fn commitChain(r: *Round, m: anytype, st: anytype, n: usize) void {
     const c = &m.cfg;
-    r.commit(c, st.pool, m.layers, st.layers, 0, n, st.gdn_qkv, st.gdn_delta[0..c.v_head_dim], st.gdn_o);
+    r.commit(c, st.pool, m.layers, st.layers, 0, n, st.gdn_qkv, st.gdn_o);
 }
 
 test {

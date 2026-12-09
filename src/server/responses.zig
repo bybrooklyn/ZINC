@@ -136,12 +136,18 @@ pub fn Emitter(comptime Sink: type) type {
                 defer self.alloc.free(e);
                 try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"summary_index\":0,\"text\":{s}", .{ id, self.n_items, t });
                 try self.emit("response.reasoning_summary_text.done", b.items);
+                b.clearRetainingCapacity();
+                try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"summary_index\":0,\"part\":{{\"type\":\"summary_text\",\"text\":{s}}}", .{ id, self.n_items, t });
+                try self.emit("response.reasoning_summary_part.done", b.items);
                 try item.print(self.alloc, "{{\"type\":\"reasoning\",\"id\":\"{s}\",\"summary\":[{{\"type\":\"summary_text\",\"text\":{s}}}],\"encrypted_content\":{s}}}", .{ id, t, e });
             } else {
                 try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"content_index\":0,\"text\":{s}", .{ id, self.n_items, t });
                 try self.emit("response.output_text.done", b.items);
                 const ann = try annotations(self.alloc, trimmed, self.sources);
                 defer self.alloc.free(ann);
+                b.clearRetainingCapacity();
+                try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":{s},\"annotations\":{s}}}", .{ id, self.n_items, t, ann });
+                try self.emit("response.content_part.done", b.items);
                 try item.print(self.alloc, "{{\"type\":\"message\",\"id\":\"{s}\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":{s},\"annotations\":{s}}}]}}", .{ id, t, ann });
             }
             try self.finishItem(item.items);
@@ -183,10 +189,17 @@ pub fn Emitter(comptime Sink: type) type {
             var item: std.ArrayList(u8) = .empty;
             defer item.deinit(self.alloc);
             try item.print(self.alloc, "{{\"type\":\"function_call\",\"id\":\"{s}\",\"call_id\":\"call_{x}_{d}\",\"name\":{s}{s},\"arguments\":{s},\"status\":\"completed\"}}", .{ id, self.id, self.calls, n, nsj.items, args });
-            self.calls += 1;
+            @import("reqlog.zig").tool();
             var b: std.ArrayList(u8) = .empty;
             defer b.deinit(self.alloc);
-            try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"arguments\":{s}", .{ id, self.n_items, args });
+            try b.print(self.alloc, "\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"{s}\",\"call_id\":\"call_{x}_{d}\",\"name\":{s}{s},\"arguments\":\"\",\"status\":\"in_progress\"}}", .{ self.n_items, id, self.id, self.calls, n, nsj.items });
+            try self.emit("response.output_item.added", b.items);
+            self.calls += 1;
+            b.clearRetainingCapacity();
+            try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"delta\":{s}", .{ id, self.n_items, args });
+            try self.emit("response.function_call_arguments.delta", b.items);
+            b.clearRetainingCapacity();
+            try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"name\":{s},\"arguments\":{s}", .{ id, self.n_items, n, args });
             try self.emit("response.function_call_arguments.done", b.items);
             try self.finishItem(item.items);
         }
@@ -261,7 +274,8 @@ pub fn Emitter(comptime Sink: type) type {
             try self.object(&obj, "completed", usage);
             const body = try std.mem.concat(self.alloc, u8, &.{ "\"response\":", obj.items });
             defer self.alloc.free(body);
-            try self.emit("response.completed", body);
+            const trunc = usage.truncated or self.truncated;
+            try self.emit(if (trunc) "response.incomplete" else "response.completed", body);
             return obj.toOwnedSlice(self.alloc);
         }
     };

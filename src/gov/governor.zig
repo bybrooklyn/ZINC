@@ -15,7 +15,7 @@ pub const Level = ladder.Level;
 
 /// Rungs, first given first. The prefix cache (batching branch) and the VRAM expert cache
 /// have none yet: docs/26 §2 and §5.2.
-pub const Rung = enum { ple_half, ple_min, slots };
+pub const Rung = enum { ple_half, ple_min, tier, slots };
 
 pub const Options = struct {
     caches: []const *RowCache = &.{},
@@ -23,6 +23,10 @@ pub const Options = struct {
     slots_ctx: ?*anyopaque = null,
     set_budget: ?*const fn (*anyopaque, usize) void = null,
     budget: usize = 0,
+    /// The experts' RAM tier: set its budget (between requests); `tier_budget` is the full one.
+    tier_ctx: ?*anyopaque = null,
+    set_tier: ?*const fn (*anyopaque, u64) void = null,
+    tier_budget: u64 = 0,
     /// The experts when mlocked or floored (load.zig "locked", "cgroup"): unlocked (the
     /// floor lowered) when idle under pressure.
     experts: ?[]const u8 = null,
@@ -64,7 +68,7 @@ pub const Governor = struct {
     o: Options,
     cfg: ladder.Config = .{},
     lad: ladder.Ladder,
-    rungs: [3]Rung = undefined,
+    rungs: [4]Rung = undefined,
     reader: sample.Reader,
     prev: ?sample.Reading = null,
     psi_fd: ?std.posix.fd_t = null,
@@ -87,11 +91,20 @@ pub const Governor = struct {
             g.rungs[n + 1] = .ple_min;
             n += 2;
         }
+        if (o.set_tier != null and o.tier_budget > 0) {
+            g.rungs[n] = .tier;
+            n += 1;
+        }
         if (o.set_budget != null) {
             g.rungs[n] = .slots;
             n += 1;
         }
         g.lad.rungs = n;
+        // --ram: the budget plan owns the RAM numbers; the ladder only acts on real pressure
+        if (@import("../engine/ram_budget.zig").current != null) {
+            g.cfg.target = @import("../engine/ram_budget.zig").ladder_target;
+            g.cfg.green = @import("../engine/ram_budget.zig").ladder_target;
+        }
         if (o.experts) |e| g.xl = .{ .bytes = e, .cg = o.floor_cg, .floor = o.floor };
         if (std.c.getenv("ZINC_GOV_IDLE_MIN")) |v| if (std.fmt.parseInt(u64, std.mem.span(v), 10)) |m| {
             g.cfg.idle_unlock_ms = m * 60_000;
@@ -119,7 +132,19 @@ pub const Governor = struct {
     }
 
     pub fn hook(g: *Governor) @import("../server/slots.zig").Slots.Hook {
-        return .{ .ctx = g, .enter = enterHook, .leave = leaveHook };
+        return .{ .ctx = g, .enter = enterHook, .leave = leaveHook, .spare = spareHook };
+    }
+
+    fn spareHook(p: *anyopaque) bool {
+        return spare(@ptrCast(@alignCast(p)));
+    }
+
+    /// Whether speculative work (a draft prefill) may start: pressure level ok, the
+    /// server awake (a draft never wakes a paused or released one) and no governor action.
+    pub fn spare(g: *Governor) bool {
+        if (g.level.load(.monotonic) != @backingInt(Level.ok)) return false;
+        if (g.o.idle) |i| if (i.state.load(.acquire) != .active) return false;
+        return g.gate.load(.monotonic) != gov_held;
     }
 
     fn enterHook(p: *anyopaque) void {
@@ -217,7 +242,9 @@ pub const Governor = struct {
         const s: ladder.Sample = .{ .now_ms = now, .avail = r.mem.avail -| held, .some10 = r.p.some10, .full10 = r.p.full10, .trigger = trigger, .swapin = x.swapin, .cg_high = x.cg_high, .cg_max = x.cg_max, .regrow = g.regrow() };
         const a = g.lad.step(g.cfg, s);
         g.level.store(@backingInt(g.lad.level), .monotonic);
-        if (a != .none and g.tryGate()) {
+        // released (idle, paused): the caches are at 0 and wake restores them as they were
+        const released = if (g.o.idle) |i| i.state.load(.acquire) != .active else false;
+        if (a != .none and !released and g.tryGate()) {
             g.apply(a);
             g.lad.applied(a, now);
             g.gate.store(0, .release);
@@ -244,6 +271,7 @@ pub const Governor = struct {
         return switch (g.rungs[g.lad.rung - 1]) {
             .ple_half => total / 2,
             .ple_min => total * 3 / ways,
+            .tier => g.o.tier_budget / 2, // the hottest half comes back
             .slots => 0, // slots refill as conversations come
         };
     }
@@ -255,6 +283,7 @@ pub const Governor = struct {
         switch (rung) {
             .ple_half => for (g.o.caches) |c| c.setWays(if (up) ways / 2 else ways),
             .ple_min => for (g.o.caches) |c| c.setWays(if (up) 1 else ways / 2),
+            .tier => g.o.set_tier.?(g.o.tier_ctx.?, if (up) g.o.tier_budget / 2 else g.o.tier_budget),
             .slots => g.o.set_budget.?(g.o.slots_ctx.?, if (up) 0 else g.o.budget),
         }
     }

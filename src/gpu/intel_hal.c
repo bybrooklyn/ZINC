@@ -93,10 +93,10 @@ bool zinc_intel_device_info(int ordinal, ZincIntelDev *out) {
     if (g_zeDeviceGet(drv, &n, NULL) != 0 || (uint32_t)ordinal >= n) return false;
     ze_device_handle_t devs[16];
     if (n > 16) n = 16;
-    if (g_zeDeviceGet(drv, &n, devs) != 0) return false;
+    if (g_zeDeviceGet(drv, &n, devs) != 0 || (uint32_t)ordinal >= n) return false; /* n capped */
     ze_device_properties_t props;
     memset(&props, 0, sizeof(props));
-    props.stype = 0x1; /* ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES */
+    props.stype = 0x3; /* ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES (0x1 is the driver's) */
     if (g_zeDeviceGetProperties(devs[ordinal], &props) != 0) return false;
     snprintf(out->name, sizeof(out->name), "%s", props.name);
     out->vram_total = props.maxMemAllocSize;

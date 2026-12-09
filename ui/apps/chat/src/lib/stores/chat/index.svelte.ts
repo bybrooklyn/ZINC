@@ -8,6 +8,7 @@ import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { replyDone, replyStarted } from '#lib/components/app/zinc/zinc-notify.ts';
 import { goto } from '#lib/utils/navigation.ts';
 import { RouterService } from '#lib/services/router.service.ts';
+import { ReadAhead } from '#lib/components/app/zinc/read-ahead/read-ahead.ts';
 
 type Delta = { choices?: { delta?: { content?: string; reasoning_content?: string } }[]; timings?: ChatMessageTimings; error?: { message?: string } };
 type ZincEvent =
@@ -41,6 +42,43 @@ class ChatStore {
 		this.errorDialogState = null;
 	}
 
+	/** zn reads the message box ahead (src/server/draft.zig); a chat with no conversation yet drafts as "new" */
+	private ahead = new ReadAhead((d, signal) =>
+		call(`/zinc/conversations/${encodeURIComponent(d.conversation)}/draft`, {
+			body: JSON.stringify({ content: d.content, attachments: d.attachments, settings: this.turnSettings() }),
+			headers: { 'Content-Type': 'application/json' },
+			method: 'POST',
+			signal
+		})
+	);
+
+	/** the box changed (`pasted`: a paste); nothing happens while a reply streams or with read ahead off */
+	readAhead(text: string, pasted = false, attachments: string[] = []): void {
+		if (conversationsStore.mode !== 'full' || settingsStore.config.zincReadAhead === false || this.loadingConv) return this.ahead.clear();
+		const id = conversationsStore.activeConversation?.id ?? 'new';
+		if (pasted) this.ahead.pasted(id, text, attachments);
+		else this.ahead.typed(id, text, attachments);
+	}
+
+	/** an attachment was added: upload it, then pre-read it (encode + prefill) at once */
+	async attachReadAhead(files: ChatUploadedFile[], text: string): Promise<void> {
+		if (conversationsStore.mode !== 'full' || settingsStore.config.zincReadAhead === false || this.loadingConv) return;
+		const id = conversationsStore.activeConversation?.id ?? 'new';
+		const ids: string[] = [];
+		for (const f of files) {
+			try {
+				ids.push((await upload(f)).id);
+			} catch {
+				return;
+			}
+		}
+		this.ahead.attached(id, text, ids);
+	}
+
+	clearReadAhead(): void {
+		this.ahead.clear();
+	}
+
 	/** the settings a turn runs with: thinking level and tools, from the composer */
 	private turnSettings() {
 		const c = settingsStore.config;
@@ -48,11 +86,13 @@ class ChatStore {
 		const sampling = Object.fromEntries(
 			['temperature', 'top_p', 'top_k', 'max_tokens'].flatMap((k) => (String(c[k] ?? '').trim() !== '' && Number.isFinite(Number(c[k])) ? [[k, Number(c[k])]] : []))
 		);
-		return { thinking: c.zincThinking ?? 'high', tools: c.zincTools !== false, ...sampling };
+		// ZInC: rich answers only when on, so a turn without them is sent as before
+		return { thinking: c.zincThinking ?? 'auto', tools: c.zincTools !== false, ...sampling, ...(c.zincRich === true ? { rich: true } : {}) };
 	}
 
 	async sendMessage(content: string, files: ChatUploadedFile[] = []): Promise<void> {
 		const full = conversationsStore.mode === 'full';
+		this.ahead.clear(); // the send is the real request: the draft in flight ends
 		let conv = conversationsStore.activeConversation;
 		const attachments = full ? await Promise.all(files.map(upload)) : [];
 		if (!conv) {

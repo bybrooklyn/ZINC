@@ -138,13 +138,16 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     try env.put("PATH", "/usr/bin:/bin");
     if (scope) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
         if (std.c.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
-    var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    // the filter memfd is CLOEXEC; only bwrap gets it
+    const pass: []const std.Io.File = if (filter >= 0) &.{.{ .handle = filter, .flags = .{ .nonblocking = false } }} else &.{};
+    var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .inherit_files = pass });
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var err: std.ArrayList(u8) = .empty;
     errdefer err.deinit(a);
     var truncated = false;
-    const timed_out = pump(a, io, &child, &out, &err, &truncated, t0 + o.limits.wall_ms, o.limits.output_bytes) catch |e| {
+    var quota_hit = false;
+    const timed_out = pump(a, io, &child, &out, &err, &truncated, t0 + o.limits.wall_ms, o.limits.output_bytes, work, o.limits.quota_bytes, &quota_hit) catch |e| {
         child.kill(io);
         return e;
     };
@@ -174,7 +177,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
         .timed_out = timed_out or xcpu,
         .killed_oom = oom,
         .truncated = truncated,
-        .quota_full = full,
+        .quota_full = quota_hit or full,
         .scoped = scope,
     };
 }
@@ -245,7 +248,8 @@ fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work
 }
 
 /// Reads both pipes until EOF and exit, capped, discarding the rest. True on the deadline.
-fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.ArrayList(u8), err: *std.ArrayList(u8), truncated: *bool, deadline: i64, cap: usize) !bool {
+/// Re-measures the workspace every 50 ms; past quota, kills the child (quota_hit).
+fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.ArrayList(u8), err: *std.ArrayList(u8), truncated: *bool, deadline: i64, cap: usize, work: []const u8, quota: u64, quota_hit: *bool) !bool {
     const pid = child.id.?;
     const rc = linux.pidfd_open(pid, 0);
     const pidfd: i32 = if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
@@ -259,10 +263,24 @@ fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.A
     };
     var exited = pidfd < 0;
     var buf: [65536]u8 = undefined;
+    var next_check: i64 = now(io);
     while (fds[0].fd >= 0 or fds[1].fd >= 0 or !exited) {
         const left = deadline - now(io);
         if (left <= 0) return true;
-        if (std.c.poll(&fds, fds.len, @intCast(@min(left, 1000))) < 0) continue;
+        if (std.c.poll(&fds, fds.len, @intCast(@min(left, 50))) < 0) continue;
+        // quota enforcement mid-run: walk the workspace without failing the pump on errors
+        if (now(io) >= next_check) {
+            next_check = now(io) + 50;
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var c2 = false;
+            const snap = ws.snapshotCut(arena.allocator(), io, work, &c2) catch null;
+            // a cut walk counts as full, per usage()
+            if (snap) |s| if (ws.usage(s, c2) >= quota) {
+                quota_hit.* = true;
+                return true;
+            };
+        }
         for (fds[0..2], [2]*std.ArrayList(u8){ out, err }) |*p, list| {
             if (p.fd < 0 or p.revents == 0) continue;
             const n = std.c.read(p.fd, &buf, buf.len);

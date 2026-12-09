@@ -1,0 +1,246 @@
+#version 460
+// The gated delta rule chunkwise (dk = dv = 128), WY form as in matvec.cu: prep (A and the
+// substitution, every chunk at once), state (the serial part), out (outputs, gated norm).
+// Scratch: W [nv][np][128], U [nv][np][128], L [nv][np]; np = chunks * 64.
+#include "common.glsl"
+#define GC 64
+
+float softplus(float ax) { return ax > 20.f ? ax : log(1.f + exp(ax)); }
+
+// grid (nv, chunks): A by a Gram matrix, then forward substitution, a thread a column
+#ifdef K_k_gdn_prep
+PC { ptr qkv; uint cd, key_dim; ptr a, b, a_exp, dt_bias, scr; uint rep, nv, n; } p;
+shared float sk[GC][65], sL[GC], sB[GC], sA[GC][GC];
+void main() {
+    uint h = BID.x, t0 = BID.y * GC, tid = TID.x, np = GDIM.y * GC, n = p.n, nv = p.nv, cd = p.cd;
+    uint64_t kg = p.qkv + (uint64_t(p.key_dim) + (h / p.rep) * 128) * 4;
+    uint64_t W = p.scr + uint64_t(h) * np * 128 * 4, U = p.scr + (uint64_t(nv) + h) * np * 128 * 4;
+    if (tid < GC) {
+        uint t = t0 + tid;
+        float lg = 0.f, bt = 0.f;
+        if (t < n) {
+            float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
+            lg = -F32(p.a_exp).v[h] * softplus(ax);
+            bt = sigm(F32(p.b).v[t * nv + h]);
+        }
+        sL[tid] = lg, sB[tid] = bt;
+    }
+    barrier();
+    if (tid == 0)
+        for (int i = 1; i < GC; i++) sL[i] += sL[i - 1];
+    uint ti = tid / 16, tj = tid % 16;
+    float g[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) g[r][c] = 0.f;
+    for (uint hf_ = 0; hf_ < 2; hf_++) {
+        barrier();
+        for (uint e = tid; e < GC * 16; e += 256) {
+            uint t = e / 16, d = (e % 16) * 4;
+            vec4 v = t0 + t < n ? F32x4(kg + (uint64_t(t0 + t) * cd + hf_ * 64 + d) * 4).v[0] : vec4(0.f);
+            sk[t][d] = v.x, sk[t][d + 1] = v.y, sk[t][d + 2] = v.z, sk[t][d + 3] = v.w;
+        }
+        barrier();
+        for (int d = 0; d < 64; d++) {
+            float x[4], y[4];
+            for (int r = 0; r < 4; r++) x[r] = sk[ti + 16 * r][d], y[r] = sk[tj + 16 * r][d];
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++) g[r][c] += x[r] * y[c];
+        }
+    }
+    for (uint r = 0; r < 4; r++)
+        for (uint c = 0; c < 4; c++) {
+            uint i = ti + 16 * r, j = tj + 16 * c;
+            sA[i][j] = j < i ? sB[i] * exp(sL[i] - sL[j]) * g[r][c] : 0.f;
+        }
+    barrier();
+    // (I+A) X = R, column tid of R = [diag(beta e^L) K | diag(beta) V]
+    float x[GC];
+    uint64_t src = tid < 128 ? kg + tid * 4 : p.qkv + (2 * uint64_t(p.key_dim) + h * 128 + (tid - 128)) * 4;
+    for (uint i = 0; i < GC; i++) x[i] = t0 + i < n ? F32(src + uint64_t(t0 + i) * cd * 4).v[0] * sB[i] : 0.f;
+    if (tid < 128)
+        for (int i = 0; i < GC; i++) x[i] *= exp(sL[i]);
+    for (int i = 1; i < GC; i++) {
+        float r0 = x[i], r1 = 0.f;
+        for (int j = 0; j < i; j += 4) {
+            r0 -= sA[i][j] * x[j];
+            r1 -= sA[i][j + 1] * x[j + 1];
+            r0 -= sA[i][j + 2] * x[j + 2];
+            r1 -= sA[i][j + 3] * x[j + 3];
+        }
+        x[i] = r0 + r1;
+    }
+    uint64_t dst = tid < 128 ? W + tid * 4 : U + (tid - 128) * 4;
+    for (uint i = 0; i < GC; i++) F32(dst + uint64_t(t0 + i) * 128 * 4).v[0] = x[i];
+    if (tid < GC) F32(p.scr).v[2 * nv * np * 128 + h * np + t0 + tid] = sL[tid];
+}
+#endif
+
+// grid (nv, 4): columns 32 BID.y.. of one head's state, through the chunks in order. Per
+// chunk six stages of 32 tokens (W, Q, W, Q, K, K): Delta = U - W S (into U), e^L Q S (into
+// o), then S = e^L_end S + K^T (e^(L_end-L) Delta).
+#ifdef K_k_gdn_state
+PC { ptr S_all, qkv; uint cd, key_dim; ptr scr, o_all; uint rep, nv, n; } p;
+shared float sS[128][32], sX[32][128], sL[GC], sE[GC];
+vec4 pf[4];
+// 32 rows of 128 floats (row stride `stride` floats; rows from `valid` on are 0) into pf
+void gload(uint64_t src, uint64_t stride, int valid) {
+    for (uint k = 0; k < 4; k++) {
+        uint e = TID.x + 256 * k, t = e / 32, d = (e % 32) * 4;
+        pf[k] = int(t) < valid ? F32x4(src + (t * stride + d) * 4).v[0] : vec4(0.f);
+    }
+}
+void gput() {
+    for (uint k = 0; k < 4; k++) {
+        uint e = TID.x + 256 * k, r = e / 32, c = (e % 32) * 4;
+        sX[r][c] = pf[k].x, sX[r][c + 1] = pf[k].y, sX[r][c + 2] = pf[k].z, sX[r][c + 3] = pf[k].w;
+    }
+}
+void main() {
+    uint h = BID.x, col = BID.y * 32, tid = TID.x, ln = tid & 31, w = tid >> 5, n = p.n, nv = p.nv;
+    uint nch = (n + GC - 1) / GC, np = nch * GC;
+    uint64_t W = p.scr + uint64_t(h) * np * 128 * 4, U = p.scr + (uint64_t(nv) + h) * np * 128 * 4;
+    F32 Lg = F32(p.scr + (uint64_t(2) * nv * np * 128 + uint64_t(h) * np) * 4);
+    F32 S = F32(p.S_all + (uint64_t(h) * 128 * 128 + col) * 4);
+    uint64_t qg = p.qkv + uint64_t(h / p.rep) * 128 * 4, kg = qg + uint64_t(p.key_dim) * 4;
+    for (uint e = tid; e < 128 * 32; e += 256) sS[e / 32][e % 32] = S.v[(e / 32) * 128 + e % 32];
+    gload(W, 128, 32);
+    float s[16];
+    for (uint ch = 0; ch < nch; ch++) {
+        uint t0 = ch * GC;
+        barrier();
+        if (tid < GC) sL[tid] = Lg.v[t0 + tid];
+        barrier();
+        if (tid < GC) sE[tid] = exp(sL[GC - 1] - sL[tid]);
+        for (uint st = 0; st < 6; st++) {
+            barrier();
+            gput();
+            barrier();
+            uint sn = st + 1, tn = t0;
+            if (st == 5) sn = 0, tn = t0 + GC;
+            if (st < 5 || ch + 1 < nch) {
+                uint tb = tn + (sn == 2 || sn == 3 || sn == 5 ? 32 : 0);
+                if (sn == 0 || sn == 2) gload(W + uint64_t(tb) * 128 * 4, 128, 32);
+                else gload((sn < 4 ? qg : kg) + uint64_t(tb) * p.cd * 4, p.cd, int(n) - int(tb));
+            }
+            if (st < 4) { // W or Q times S: a thread 4 tokens of column ln
+                uint tc0 = (st / 2) * 32 + w * 4;
+                float u[4], acc[4];
+                for (uint r = 0; r < 4; r++) {
+                    acc[r] = 0.f;
+                    if (st % 2 == 0) u[r] = F32(U + (uint64_t(t0 + tc0 + r) * 128 + col + ln) * 4).v[0];
+                }
+                for (uint d = 0; d < 128; d += 4) {
+                    float s0 = sS[d][ln], s1 = sS[d + 1][ln], s2 = sS[d + 2][ln], s3 = sS[d + 3][ln];
+                    for (uint r = 0; r < 4; r++) {
+                        acc[r] += sX[w * 4 + r][d] * s0;
+                        acc[r] += sX[w * 4 + r][d + 1] * s1;
+                        acc[r] += sX[w * 4 + r][d + 2] * s2;
+                        acc[r] += sX[w * 4 + r][d + 3] * s3;
+                    }
+                }
+                for (uint r = 0; r < 4; r++) {
+                    uint tc = tc0 + r, t = t0 + tc;
+                    if (st % 2 == 0) F32(U + (uint64_t(t) * 128 + col + ln) * 4).v[0] = u[r] - acc[r];
+                    else if (t < n) F32(p.o_all + (uint64_t(t) * nv * 128 + h * 128 + col + ln) * 4).v[0] = exp(sL[tc]) * acc[r];
+                }
+                memoryBarrierBuffer(); // U is read back below
+            } else { // the state update: a thread rows w*16.. of column ln
+                uint hf_ = st - 4;
+                if (hf_ == 0) {
+                    float ge = exp(sL[GC - 1]);
+                    for (uint r = 0; r < 16; r++) s[r] = ge * sS[w * 16 + r][ln];
+                }
+                F32 Ut = F32(U + (uint64_t(t0 + hf_ * 32) * 128 + col + ln) * 4);
+                for (uint t = 0; t < 32; t++) {
+                    float dl = Ut.v[t * 128] * sE[hf_ * 32 + t];
+                    for (uint q = 0; q < 16; q++) s[q] += sX[t][w * 16 + q] * dl;
+                }
+            }
+        }
+        barrier();
+        for (uint r = 0; r < 16; r++) sS[w * 16 + r][ln] = s[r];
+    }
+    barrier();
+    for (uint e = tid; e < 128 * 32; e += 256) S.v[(e / 32) * 128 + e % 32] = sS[e / 32][e % 32];
+}
+#endif
+
+// grid (nv, chunks): o = (e^L Q S0, from o) + masked decayed (Q K^T) Delta, then the gated norm
+#ifdef K_k_gdn_out
+PC { ptr qkv; uint cd, key_dim; ptr z, normw, scr, o_all; uint rep, nv; float eps; uint gate_silu, n; } p;
+shared float sb[GC * 66], sPT[GC][GC], sL[GC];
+#define SQ(t, d) sb[(t) * 33 + (d)]
+#define SK(t, d) sb[GC * 33 + (t) * 33 + (d)]
+#define SD(j, c) sb[(j) * 64 + (c)]
+void main() {
+    uint h = BID.x, t0 = BID.y * GC, tid = TID.x, np = GDIM.y * GC, n = p.n, nv = p.nv, cd = p.cd;
+    uint64_t U = p.scr + (uint64_t(nv) + h) * np * 128 * 4, qg = p.qkv + uint64_t(h / p.rep) * 128 * 4, kg = qg + uint64_t(p.key_dim) * 4;
+    if (tid < GC) sL[tid] = F32(p.scr).v[2 * nv * np * 128 + h * np + t0 + tid];
+    uint ti = tid / 16, tj = tid % 16;
+    float g[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) g[r][c] = 0.f;
+    for (uint qd = 0; qd < 4; qd++) {
+        barrier();
+        for (uint e = tid; e < GC * 8; e += 256) {
+            uint t = e / 8, d = (e % 8) * 4;
+            bool in_ = t0 + t < n;
+            vec4 u = in_ ? F32x4(qg + (uint64_t(t0 + t) * cd + qd * 32 + d) * 4).v[0] : vec4(0.f);
+            vec4 v = in_ ? F32x4(kg + (uint64_t(t0 + t) * cd + qd * 32 + d) * 4).v[0] : vec4(0.f);
+            SQ(t, d) = u.x, SQ(t, d + 1) = u.y, SQ(t, d + 2) = u.z, SQ(t, d + 3) = u.w;
+            SK(t, d) = v.x, SK(t, d + 1) = v.y, SK(t, d + 2) = v.z, SK(t, d + 3) = v.w;
+        }
+        barrier();
+        for (uint d = 0; d < 32; d++) {
+            float x[4], y[4];
+            for (uint r = 0; r < 4; r++) x[r] = SQ(ti + 16 * r, d), y[r] = SK(tj + 16 * r, d);
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++) g[r][c] += x[r] * y[c];
+        }
+    }
+    for (uint r = 0; r < 4; r++)
+        for (uint c = 0; c < 4; c++) {
+            uint i = ti + 16 * r, j = tj + 16 * c;
+            sPT[j][i] = j <= i ? exp(sL[i] - sL[j]) * g[r][c] : 0.f;
+        }
+    // P Delta: a warp 8 tokens, a lane columns ln + 32m
+    uint ln = tid & 31, w = tid >> 5;
+    float o[8][4];
+    for (int r = 0; r < 8; r++)
+        for (int m = 0; m < 4; m++) o[r][m] = 0.f;
+    for (uint hf_ = 0; hf_ < 2; hf_++) {
+        barrier();
+        for (uint e = tid; e < GC * 16; e += 256) {
+            uint j = e / 16, c = (e % 16) * 4;
+            vec4 v = F32x4(U + (uint64_t(t0 + j) * 128 + hf_ * 64 + c) * 4).v[0];
+            SD(j, c) = v.x, SD(j, c + 1) = v.y, SD(j, c + 2) = v.z, SD(j, c + 3) = v.w;
+        }
+        barrier();
+        for (uint j = 0; j < w * 8 + 8; j++) {
+            float d0 = SD(j, ln), d1 = SD(j, ln + 32);
+            for (uint r = 0; r < 8; r++) {
+                float pr = sPT[j][w * 8 + r];
+                o[r][hf_ * 2] += pr * d0;
+                o[r][hf_ * 2 + 1] += pr * d1;
+            }
+        }
+    }
+    for (uint r = 0; r < 8; r++) {
+        uint t = t0 + w * 8 + r;
+        if (t >= n) break;
+        F32 orow = F32(p.o_all + (uint64_t(t) * nv * 128 + h * 128) * 4), zr = F32(p.z + (uint64_t(t) * nv * 128 + h * 128) * 4);
+        float ss = 0.f;
+        for (uint m = 0; m < 4; m++) {
+            o[r][m] += orow.v[ln + 32 * m];
+            ss += o[r][m] * o[r][m];
+        }
+        ss = warpSum(ss);
+        float inv = inversesqrt(ss / 128.f + p.eps);
+        for (uint m = 0; m < 4; m++) {
+            uint c = ln + 32 * m;
+            float gate = p.gate_silu != 0 ? siluf(zr.v[c]) : sigm(zr.v[c]);
+            orow.v[c] = F32(p.normw).v[c] * (o[r][m] * inv) * gate;
+        }
+    }
+}
+#endif

@@ -3,7 +3,7 @@
 	// manual mode), the answer, and the numbered sources under it.
 	import ChatMessageReasoningBlock from '../../ChatMessageReasoningBlock.svelte';
 	import ChatMessageAssistantProcessingInfo from './ChatMessageAssistantProcessingInfo.svelte';
-	import { ChatMessageSources, ChatMessageToolSteps, MarkdownContent } from '#lib/components/app/index.ts';
+	import { ChatMessageSources, ChatMessageToolSteps, RichContent } from '#lib/components/app/index.ts';
 	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessage } from '#lib/types/index.ts';
@@ -44,7 +44,7 @@
 
 	{#if message.content}
 		<div class="assistant-response-text">
-			<MarkdownContent attachments={message.extra} content={message.content} />
+			<RichContent attachments={message.extra} content={message.content} />
 		</div>
 	{/if}
 

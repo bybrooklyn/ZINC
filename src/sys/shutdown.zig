@@ -58,8 +58,18 @@ fn monoMs() i64 {
 }
 
 /// A stop came and less than `margin_ms` is left before the watchdog's forced exit.
+/// since is stored just after the count goes up: 0 there is a stop that just came.
 pub fn overdue() bool {
-    return requested() and monoMs() - since.load(.acquire) >= @as(i64, watchdog_ms) - margin_ms;
+    const s = since.load(.acquire);
+    return requested() and s != 0 and monoMs() - s >= @as(i64, watchdog_ms) - margin_ms;
+}
+
+test "a stop whose time is not stored yet is not overdue" {
+    defer reset();
+    defer since.store(0, .release);
+    since.store(0, .release);
+    count.store(1, .release); // a signal between its two stores
+    try std.testing.expect(!overdue());
 }
 
 /// Catch SIGINT and SIGTERM from here on (idempotent).

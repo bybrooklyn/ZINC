@@ -22,24 +22,28 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     const gu = try gpa.alloc(f32, K * 2 * I);
     const y = try gpa.alloc(f32, K * H);
     const Cfg = struct { threads: usize, parts: usize, read: bool, pin: bool = false, first: bool = false };
+    // 8 and 16 on the Linux box; a Mac's performance cores, and all its cores
+    const os = @import("../sys/os.zig");
+    const lo: usize = if (os.darwin) os.defaultThreads() else 8;
+    const hi: usize = if (os.darwin) std.Thread.getCpuCount() catch lo else 16;
     const cfgs = [_]Cfg{
-        .{ .threads = 8, .parts = 2, .read = true },
-        .{ .threads = 8, .parts = 1, .read = false },
-        .{ .threads = 8, .parts = 2, .read = false },
-        .{ .threads = 8, .parts = 4, .read = false },
-        .{ .threads = 16, .parts = 2, .read = true },
-        .{ .threads = 16, .parts = 2, .read = false },
-        .{ .threads = 16, .parts = 4, .read = false },
+        .{ .threads = lo, .parts = 2, .read = true },
+        .{ .threads = lo, .parts = 1, .read = false },
+        .{ .threads = lo, .parts = 2, .read = false },
+        .{ .threads = lo, .parts = 4, .read = false },
+        .{ .threads = hi, .parts = 2, .read = true },
+        .{ .threads = hi, .parts = 2, .read = false },
+        .{ .threads = hi, .parts = 4, .read = false },
         // ZINC_PIN A/B: workers 1-7 on cores 1-7 (both siblings), the caller free
-        .{ .threads = 8, .parts = 2, .read = false, .pin = true },
+        .{ .threads = lo, .parts = 2, .read = false, .pin = true },
         // ZINC_PIN=cpu: the first sibling only (SMT siblings left to the OS)
-        .{ .threads = 8, .parts = 2, .read = false, .pin = true, .first = true },
+        .{ .threads = lo, .parts = 2, .read = false, .pin = true, .first = true },
     };
     var us: [cfgs.len][rounds]f64 = undefined;
-    const pools: [4]*Pool = .{ try Pool.createPinned(gpa, io, 8, .off, false), try Pool.createPinned(gpa, io, 16, .off, false), try Pool.createPinned(gpa, io, 8, .core, false), try Pool.createPinned(gpa, io, 8, .cpu, false) };
+    const pools: [4]*Pool = .{ try Pool.createPinned(gpa, io, lo, .off, false), try Pool.createPinned(gpa, io, hi, .off, false), try Pool.createPinned(gpa, io, lo, .core, false), try Pool.createPinned(gpa, io, lo, .cpu, false) };
     defer for (pools) |p| p.destroy();
     for (0..rounds) |r| for (cfgs, 0..) |c, ci| {
-        const pool = pools[if (c.first) 3 else if (c.pin) 2 else @intFromBool(c.threads == 16)];
+        const pool = pools[if (c.first) 3 else if (c.pin) 2 else @intFromBool(c.threads == hi and c.threads != lo)];
         var sel: [K]u32 = undefined;
         var t0: u64 = 0;
         var w: Walk = .init(rnd, ls[0].gu.len);

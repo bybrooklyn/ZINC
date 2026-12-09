@@ -59,6 +59,7 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
 test "specialized matvecs match the generic ones at the model's widths" {
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
+    if (@import("../gpu/hal.zig").vulkan()) return error.SkipZigTest; // (mv_spec.cuh: CUDA's only)
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x5bec);

@@ -17,6 +17,7 @@ pub const Renderer = struct {
 
     u: [4]u8 = undefined,
     un: usize = 0,
+    c2: bool = false, // without color: a chunk ended in 0xC2
     head: [64]u8 = undefined,
     hn: usize = 0,
     line_start: bool = true,
@@ -37,12 +38,28 @@ pub const Renderer = struct {
 
     pub fn feed(r: *Renderer, bytes: []const u8) !void {
         if (!r.color) {
-            if (bytes.len > 0) r.line_start = bytes[bytes.len - 1] == '\n';
+            if (bytes.len == 0) return;
+            r.line_start = bytes[bytes.len - 1] == '\n';
             var from: usize = 0;
-            for (bytes, 0..) |b, i| if (control(b)) {
+            var i: usize = 0;
+            if (r.c2) { // a C1 lead byte held from the last chunk
+                r.c2 = false;
+                if (text.c1(bytes[0])) {
+                    from = 1;
+                    i = 1;
+                } else try r.out.writeAll("\xc2");
+            }
+            while (i < bytes.len) : (i += 1) {
+                if (bytes[i] == 0xc2 and i + 1 == bytes.len) {
+                    try r.out.writeAll(bytes[from..i]);
+                    r.c2 = true;
+                    return;
+                }
+                const n: usize = if (control(bytes[i])) 1 else if (bytes[i] == 0xc2 and text.c1(bytes[i + 1])) 2 else continue;
                 try r.out.writeAll(bytes[from..i]);
+                i += n - 1;
                 from = i + 1;
-            };
+            }
             return r.out.writeAll(bytes[from..]);
         }
         for (bytes) |b| {
@@ -57,6 +74,7 @@ pub const Renderer = struct {
             if (r.un >= text.seqLen(r.u[0])) {
                 const n = r.un;
                 r.un = 0;
+                if (n == 2 and r.u[0] == 0xc2 and text.c1(r.u[1])) continue;
                 try r.cp(r.u[0..n]);
             }
         }
@@ -71,6 +89,7 @@ pub const Renderer = struct {
     /// End of the stream: flush what is held, reset styles, end the line.
     pub fn finish(r: *Renderer) !void {
         if (!r.color) {
+            r.c2 = false; // a lone lead byte: dropped
             if (!r.line_start) try r.out.writeAll("\n");
             r.line_start = true;
             return;
@@ -80,6 +99,10 @@ pub const Renderer = struct {
     }
 
     fn cp(r: *Renderer, s: []const u8) !void {
+        // control bytes (an ESC from the model, \r) never reach the terminal: no stray
+        // styles or cursor moves, and the columns stay counted
+        if (s.len == 1 and ((s[0] < 0x20 and s[0] != '\n' and s[0] != '\t') or s[0] == 0x7f)) return;
+        if (s.len == 2 and s[0] == 0xc2 and s[1] < 0xa0) return; // C1 controls
         if (r.line_start) {
             if (s[0] == '\n') {
                 if (r.hn > 0) try r.decide(true);
@@ -389,4 +412,63 @@ test "terminal controls in model text are dropped, with color or without" {
         try std.testing.expect(std.mem.indexOfAny(u8, out, "\x07\r\x7f") == null);
         if (!color) try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
     }
+}
+
+test "C1 controls in UTF-8 (OSC, CSI as U+009D, U+009B) are dropped, at any split" {
+    const a = std.testing.allocator;
+    const src = "x\xc2\x9d52;c;ZXZpbA==\xc2\x9c y\xc2\x9b2J \xc3\xa9\xc2\xa0z\n";
+    for ([_]bool{ true, false }) |color| for ([_]usize{ 1, 2, 3, 64 }) |chunk| {
+        const out = try renderChunks(a, src, chunk, color);
+        defer a.free(out);
+        for ([_][]const u8{ "\xc2\x9d", "\xc2\x9c", "\xc2\x9b" }) |c| try std.testing.expect(std.mem.indexOf(u8, out, c) == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "52;c;") != null and std.mem.indexOf(u8, out, "2J") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\xc3\xa9\xc2\xa0z") != null); // é and NBSP stay
+    };
+}
+
+fn renderAt(a: std.mem.Allocator, src: []const u8, width: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    var r: Renderer = .{ .out = &out.writer, .width = width, .markdown = false, .base = "\x1b[2;3m" };
+    for (src) |b| try r.feed(&.{b});
+    try r.finish();
+    return out.toOwnedSlice();
+}
+
+test "thinking wraps at word boundaries; wide characters and escapes keep the columns" {
+    const a = std.testing.allocator;
+    const src = "思考は日本語で続きます、とても長い文です。 then English words 🙂🙂 mixed in, " ++
+        "an escape \x1b[31mred\x1b[0m and a\rcarriage return, e\u{301}tude.";
+    for ([_]usize{ 12, 17, 30 }) |w| {
+        const out = try renderAt(a, src, w);
+        defer a.free(out);
+        // only the renderer's own styles: the model's ESC was dropped
+        try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[31m") == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, out, '\r') == null);
+        const vis = try visible(a, out);
+        defer a.free(vis);
+        try std.testing.expect(std.mem.indexOf(u8, vis, "red") != null);
+        var lines = std.mem.splitScalar(u8, vis, '\n');
+        while (lines.next()) |l| {
+            try std.testing.expect(text.width(l) <= w);
+            try std.testing.expect(!std.mem.startsWith(u8, l, " ")); // breaks eat the space
+        }
+    }
+}
+
+test "a narrower width takes effect mid-stream" {
+    const a = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var r: Renderer = .{ .out = &out.writer, .width = 60, .markdown = false };
+    try r.feed("one two three four five six seven eight nine ten\n");
+    r.width = 12;
+    try r.feed("one two three four five six seven eight nine ten");
+    try r.finish();
+    const vis = try visible(a, out.written());
+    defer a.free(vis);
+    var lines = std.mem.splitScalar(u8, vis, '\n');
+    var n: usize = 0;
+    while (lines.next()) |l| : (n += 1) if (n >= 1) try std.testing.expect(text.width(l) <= 12);
+    try std.testing.expect(n >= 6);
 }

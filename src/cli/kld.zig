@@ -7,7 +7,7 @@ const bpe = @import("../tok/bpe.zig");
 
 const usage =
     \\usage: zn kld --model DIR --text FILE --save REF [--experts FILE] [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
-    \\       zn kld --model DIR --experts FILE --ref REF [--json OUT] [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zn kld --model DIR --experts FILE --ref REF [--json OUT] [--batch N] [--threads N] [--gpu auto|off|N] [--prefill N]
     \\       zn kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model DIR --experts FILE.q4zb --ref REF --xsens OUT [--xsens-layers A-B] [--batch N] [--threads N]
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
@@ -22,6 +22,8 @@ const usage =
     \\  its first --tokens tokens in windows, the reference as top-k logits (~0.5 KB a token),
     \\  one resumable file a window. Reports KL (a lower bound), top-1 and perplexity per domain
     \\  with 95% intervals; --baseline: exit 3 when KL rises above the baseline's upper bound.
+    \\  --prefill N: the first N tokens go in as a prompt (the GPU-resident prefill), the rest are
+    \\  scored step by step from the last of them: the KL the prefill path leaves.
     \\
 ;
 
@@ -173,6 +175,9 @@ pub fn compare(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
     return compareBatched(gpa, model, st, ref, fp, progress, 1);
 }
 
+/// --prefill N (0: off).
+var prefill_n: usize = 0;
+
 pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?Progress, batch: usize) !Result {
     const V = model.cfg.vocab_size;
     const ids = refIds(ref, V, fp) orelse return error.BadRef;
@@ -184,6 +189,20 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
     defer gpa.free(want);
     var chunks = try Chunks.init(gpa, ids, batch, V);
     defer gpa.free(chunks.logits);
+    if (prefill_n > 0 and prefill_n < ids.len) { // as a session: prefill on the host state, then push
+        const pre = try gpa.alloc(u32, prefill_n);
+        defer gpa.free(pre);
+        for (pre, ids[0..prefill_n]) |*d, id| d.* = id;
+        const dev = st.dev;
+        st.dev = null;
+        const lg = (try model.prefill(st, pre, true, null)).?;
+        st.dev = dev;
+        if (dev) |d| try d.push(st);
+        const t = prefill_n - 1;
+        @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
+        try r.add(gpa, want, lg, ids[t + 1]);
+        chunks.pos = prefill_n;
+    }
     const started = startTime(progress);
     while (try chunks.next(model, st)) |rows| {
         try shutdown.check();
@@ -299,6 +318,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             dom.k = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--window")) {
             dom.window = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--prefill")) {
+            prefill_n = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--xsens")) {
             o.xsens = v;
         } else if (std.mem.eql(u8, a, "--xsens-layers")) {
@@ -331,6 +352,16 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         try out.print("zn kld: the reference needs BF16 PLE rows (unset ZINC_PLE_CODEC)\n", .{});
         return fail(out);
     }
+    // and the BF16 trunk, however little VRAM is free (the tier would pick int8)
+    const want = engine.placement.want;
+    defer engine.placement.want = want;
+    if (saving) {
+        if (std.c.getenv("ZINC_GPU_WEIGHTS")) |v| if (!std.mem.eql(u8, std.mem.span(v), "bf16")) {
+            try out.print("zn kld: the reference needs the BF16 trunk (unset ZINC_GPU_WEIGHTS)\n", .{});
+            return fail(out);
+        };
+        engine.placement.want.trunk = .bf16;
+    }
 
     var ref: []const u8 = &.{};
     var positions: usize = 0;
@@ -355,6 +386,10 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
 
     var st = try engine.State.init(gpa, &model);
     defer st.deinit();
+    if (saving and st.kv_codec != .bf16) {
+        try out.print("zn kld: the reference needs the BF16 KV cache (unset ZINC_KV)\n", .{});
+        return fail(out);
+    }
     const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     st.pool = pool;
@@ -362,11 +397,20 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
+    if (saving) {
+        const w = if (gpu == null) "bf16 (CPU)" else @import("gate.zig").gpuWeights(gpu);
+        try out.print("zn kld: reference: trunk {s}, experts {s}, PLE rows bf16, KV bf16\n", .{ w, o.experts orelse "bf16" });
+        if (std.mem.eql(u8, w, "int8")) {
+            try out.print("zn kld: an int8 trunk is not a reference (free the GPU or use --gpu off)\n", .{});
+            return fail(out);
+        }
+    }
     if (o.xsens) |p| return @import("kld_xsens.zig").run(io, gpa, arena, &model, &st, ref, xbytes orelse return bad(out), fp, batch, p, xlayers, out);
     // measure what decode runs: the GPU-resident trunk when it is available
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     st.dev = dev;
+    if (prefill_n > 0) st.trunk = dev; // the prompt through prefill_dev, as a session's
     if (std.c.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
     if (std.c.getenv("ZINC_ROUTE_HIST") != null) {
         const h = try arena.alloc(u32, model.cfg.numLayers() * model.cfg.num_experts);

@@ -1,0 +1,95 @@
+// Skinny multiplies (rounds, a few rows of X), included by matvec.comp: mmw_* (T 32, a warp
+// a row) and mmb_* (T 256, a workgroup a row), SK rows of X a workgroup; each row's sum is
+// mv_warp's / mv_block's, same ops in the same order.
+#define SK 8
+#ifdef QQ
+PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
+#else
+PC { ptr w, x, y; uint rows, cols, n, gl; } p;
+#endif
+shared float sk_part[SK][T / 32];
+void main() {
+    uint row = T == 32 ? GIDX / 32 : BID.x, t = TID.x % T, t0 = BID.y * SK, cols = p.cols;
+    if (T == 32 && row >= p.rows) return;
+    uint nt = min(SK, p.n - t0);
+    float acc[SK];
+    for (uint i = 0; i < SK; i++) acc[i] = 0.f;
+#if defined(QQ)
+    uint64_t r = p.w + uint64_t(row) * q8gRowBytes(cols, 6);
+    I32x4 rv = I32x4(r);
+    F16 sc = F16(r + cols);
+    for (uint j = t; j < cols / 16; j += T) {
+        ivec4 v = rv.v[j];
+        float s = float(sc.v[j / 4]);
+        for (uint i = 0; i < SK; i++)
+            if (i < nt) {
+                ivec4 a = I32x4(p.xq + uint64_t(t0 + i) * cols).v[j];
+                int d = dp4a(v.x, a.x, 0);
+                d = dp4a(v.y, a.y, d);
+                d = dp4a(v.z, a.z, d);
+                d = dp4a(v.w, a.w, d);
+                acc[i] += s * F32(p.xs + uint64_t(t0 + i) * (cols / 64) * 4).v[j / 4] * float(d);
+            }
+    }
+#elif defined(Q8)
+    uint gl = p.gl;
+    uint64_t r = p.w + uint64_t(row) * q8gRowBytes(cols, gl);
+    I32x4 rv = I32x4(r);
+    F16 sc = F16(r + cols);
+    for (uint j = t; j < cols / 16; j += T) {
+        ivec4 v = rv.v[j];
+        float s = float(sc.v[(j << 4) >> gl]);
+        for (uint i = 0; i < SK; i++)
+            if (i < nt) {
+                F32x4 xx = F32x4(p.x + uint64_t(t0 + i) * cols * 4);
+                acc[i] += s * (dot4i8(v.x, xx.v[4 * j]) + dot4i8(v.y, xx.v[4 * j + 1]) + dot4i8(v.z, xx.v[4 * j + 2]) + dot4i8(v.w, xx.v[4 * j + 3]));
+            }
+    }
+#else
+    uint64_t base = uint64_t(row) * cols;
+#if E != 2
+    if ((cols & 7) == 0) {
+        U32x4 rr = U32x4(p.w + base * 2);
+        for (uint j = t; j < cols / 8; j += T) {
+            uvec4 v = rr.v[j];
+            for (uint i = 0; i < SK; i++)
+                if (i < nt) {
+                    F32x4 xr = F32x4(p.x + uint64_t(t0 + i) * cols * 4);
+                    vec4 a = xr.v[2 * j], b = xr.v[2 * j + 1];
+                    acc[i] += half2dot(v.x, a.x, a.y) + half2dot(v.y, a.z, a.w) + half2dot(v.z, b.x, b.y) + half2dot(v.w, b.z, b.w);
+                }
+        }
+    } else
+#else
+    if ((cols & 3) == 0) {
+        F32x4 rr = F32x4(p.w + base * 4);
+        for (uint j = t; j < cols / 4; j += T) {
+            vec4 v = rr.v[j];
+            for (uint i = 0; i < SK; i++)
+                if (i < nt) acc[i] += dot(v, F32x4(p.x + uint64_t(t0 + i) * cols * 4).v[j]);
+        }
+    } else
+#endif
+    {
+        for (uint j = t; j < cols; j += T) {
+            float wv = elem(p.w, base + j);
+            for (uint i = 0; i < SK; i++)
+                if (i < nt) acc[i] += wv * F32(p.x + uint64_t(t0 + i) * cols * 4).v[j];
+        }
+    }
+#endif
+    for (uint i = 0; i < SK; i++)
+        if (i < nt) {
+            float s = warpSum(acc[i]);
+            if (T == 32 && (TID.x & 31) == 0) F32(p.y + (uint64_t(t0 + i) * p.rows + row) * 4).v[0] = s;
+            if (T > 32 && (TID.x & 31) == 0) sk_part[i][TID.x / 32] = s;
+        }
+    if (T == 32) return;
+    barrier();
+    if (TID.x < 32)
+        for (uint i = 0; i < SK; i++)
+            if (i < nt) {
+                float s = warpSum(TID.x < T / 32 ? sk_part[i][TID.x] : 0.f);
+                if (TID.x == 0) F32(p.y + (uint64_t(t0 + i) * p.rows + row) * 4).v[0] = s;
+            }
+}

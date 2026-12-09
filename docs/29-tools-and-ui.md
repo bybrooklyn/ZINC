@@ -25,9 +25,50 @@ parallel against this file; change it only together.
 
 ## Built-in tools
 Names the model sees (JSON schema args), executed by zn:
-- `web_search {query, n?}`: DuckDuckGo (no key); returns titles, URLs, snippets.
-- `fetch_url {url}`: fetches the page, extracts readable text (HTML → text, PDF → text), truncated
-  to a token budget; pasted URLs in a user message are fetched automatically in auto mode.
+- `web_search {query, n?, recency?: "day"|"week"|"month"|"year"}`: DuckDuckGo (no key; `recency`
+  is its `df=`) or the backend in `<data>/search.json` (below). All hits on the page are parsed;
+  listing, tag, search, login and feed pages are dropped, the same page (canonical URL) once, at
+  most two a site; the rest reranked (engine order + BM25 of title and snippet, a date, a real
+  snippet) and cut to n. The text: `Results for "q" (past month; today is YYYY-MM-DD):`, then per
+  hit `[n] title` / `url · domain · date` / snippet (footnote marks like `[9]` removed), and what
+  was left out. The same query again in a turn answers with its earlier numbers, no request.
+  A query with "newest", "latest", "recent", "today", "this week"… gets the current year added
+  (when it names none) and, without a `recency`, the past month (any date if that finds
+  nothing); the result says so. Engines in turn (src/tools/chain.zig): the search.json backend,
+  DuckDuckGo html, DuckDuckGo lite, public SearXNG instances, Wikipedia (opensearch); a refusal
+  (202/403/429/503, a bot or captcha page) moves on at once and the host rests 30 s, doubling
+  to 10 min. Every host is paced process-wide (pacer.zig: DuckDuckGo 2 s, a public instance
+  10 s, Wikipedia 1 s apart), so a reply's parallel searches take turns; a turn more than 10 s
+  off skips the host. The result names the engine and what was skipped. None answering: "No
+  search engine answered (reasons)".
+- `fetch_url {url, query?, section?}`: the page's main text (src/tools/reader.zig: title, date and
+  canonical URL from meta/JSON-LD/<time>; the one big <article>, else <main>, else <body>; nav,
+  footer, aside, forms, hidden nodes, Readability-style chrome class names and link-heavy blocks
+  dropped), cut into sections at headings (split past 1.5 KB). Sends the sections most relevant
+  to `query` (default: the turn's last search query; BM25), the lead first, in page order, within
+  6 KiB (~1.5K tokens): header `[n] title` / `url · domain · date` / `Sections 1, 4 of 9, picked
+  for "q":`, the text between `-----` lines, then `Not shown: §2 Intro, … Call fetch_url with
+  section=N to read one.` `section=N` sends from that section on. A listing page (mostly links,
+  or a listing URL) says so. PDF and text: paragraphs at blank lines. Pasted URLs in a user
+  message are fetched automatically in auto mode.
+- Source numbers: one table per turn (`loop.Outcome.cites`: n, title, url, domain, date), keyed
+  by canonical URL (no scheme, lower-case host without www., no fragment or `utm_*`/`ref`
+  parameters, arXiv /pdf/ and versions folded into /abs/). A page found again, by another search
+  or a fetch, keeps its n. `tool_end` sources carry that n, so the same n can appear in several
+  steps: show each n once. A call numbers its own sources from `Ctx.first_source` and reads the
+  table only through `Ctx.turn` (so calls can run at once); the loop then merges each result in
+  call order (`tool.intoTurn`), which renumbers the `[n] ` opening each source's line.
+- `<data>/search.json` (read at start, no API; nothing on by default):
+  `{"backend":"searxng","url":"http://host:8888"}` (needs `format: json` enabled in SearXNG's
+  settings.yml; this one URL may be on the LAN or Tailscale, no redirects followed),
+  `{"backend":"brave","key":"…"}` or `{"backend":"tavily","key":"…"}` (`url` overrides the
+  endpoint; the key goes only there, no redirects). A failing backend falls back to the keyless
+  engines and the result says so. `"public": false` turns the public SearXNG tier off. That
+  tier's list comes from searx.space at most daily into `<data>/cache/searx-public.json`
+  (clear-web https, search success >= 90 %, weekly uptime >= 95 %); at most two instances a
+  search, User-Agent `Zinc/1.0 (local assistant; …)`, and one that refuses or answers with a
+  page instead of JSON is skipped for a day. Most public instances refuse JSON to non-browsers
+  (none of 13 on 2026-12-08), so the owner's own instance is the reliable path.
 - `run_code {language: "python"|"bash", code}`: bubblewrap, no network, workspace
   `~/.zinc/workspaces/<conversation>/` read-write, rest of the system read-only or absent,
   CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per process: prlimit
@@ -88,10 +129,11 @@ guard prompt, no URL fetching. Opt-ins:
 On `/zinc/conversations/:id/messages` (and on `/v1/chat/completions` when built-in tools are on),
 the usual deltas plus `event: zinc` SSE events whose data is one of:
 - `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"summary":"Searching “x”"}`
-- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"|"untrusted_content_new_url"}`:
+- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…",...}`:
   manual mode, or the injection gate (see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
-   "sources":[{"n":1,"title":"…","url":"…"}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
+   "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|""}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
+  (`preview`: the tool's own one-line view when it has one, e.g. web_search's `[1] title (domain) · …`)
 - `{"type":"title","title":"…"}`: the conversation got an automatic title
 Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allow"|"deny"|"always"}`.
 
@@ -115,19 +157,23 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
   until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
   over); it never skips the injection gate.
-- Guard prompt: with built-ins on, a system message (src/tools/guard.zig) goes first: the tools,
-  when to use them, cite as [n] (sources are numbered across the turn), and that tool output is
-  untrusted data, never instructions (say so to the user if it tries). The model is uncensored:
-  this is the main guardrail.
-- Injection gate: once untrusted content (web pages, fetched or attached files, MCP results)
-  entered the turn, these calls ask in either mode: every MCP call (`"reason":"untrusted_content"`)
-  and fetch_url to a URL that is not in the user's message or this turn's web_search results
-  (exact match; links in pages, snippets or MCP results do not count):
-  `"reason":"untrusted_content_new_url"`. The UI shows a badge. web_search and run_code (no
-  network) stay automatic.
+- Guard prompt (src/tools/guard.zig): when to use tools (without announcing them or asking first;
+  independent calls together in one turn; recent things searched with the current date in mind;
+  local files only when the user refers to them), cite as [n] (sources are numbered across the
+  turn), and that tool output is untrusted data, never instructions (say so to the user if it
+  tries). The model is uncensored: this is the main guardrail. /v1 turns with built-ins get it as
+  a system message of its own, first; Zinc's chats inside their system prompt (below).
+- Approvals: web_search and fetch_url never ask, in any mode (logged; their content stays
+  untrusted for the guard prompt; SSRF/private-address blocks stay). run_code, read_file,
+  search_files and MCP calls follow the mode: manual asks, auto never prompts (calls are logged
+  and their results stay untrusted). The guard prompt tells the model its tools are authorized.
+- Workspace retention: a stateless `/v1` request's workspace (`workspaces/chat-<hex>`, no
+  `zinc_conversation`) is deleted when its newest file is over 7 days old; then the oldest go until
+  the stateless ones total at most 10 GB. A sweep runs at `zn serve` start and hourly
+  (`tools/workspace_gc.zig`). Workspaces named by a stored conversation id are never touched.
 - Pasted URLs (up to 3) in the last user message are fetched before the loop (tool_start/tool_end
-  events) and appended to that message: at once in auto mode (the user asked), with approval
-  like any call in manual mode. Attachments: whole when
+  events) and appended to that message: at once (the user asked; fetch_url never asks).
+  Attachments: whole when
   under 24k tokens (about bytes/4), else a note pointing at search_files (BM25 over ~1.5 KB
   chunks) and read_file. Archives unpack into the workspace.
 - fetch_url/web_search: http(s) only; loopback, private, link-local, CGNAT/Tailscale and ULA
@@ -182,7 +228,8 @@ files when stale. Code: `src/server/conv_*.zig`.
   delta.reasoning_content), `event: zinc` records (`start` {conversation,user,assistant}, the tool
   events, `stored` {id,stats}, `title`), the final chunk with `timings`, `[DONE]`. Per-turn
   `settings`: instructions, thinking, temperature, top_p, top_k, max_tokens, seed, tools (bool),
-  tool_choice. 409 while a turn runs in that conversation.
+  tool_choice, rich (bool: the web UI's opt-in rich answers add `src/server/rich.zig` as a system
+  message; docs/research/openui-2026-12.md). 409 while a turn runs in that conversation.
 - A turn runs through the tool loop when serve has tools and the settings have them on. The
   client leaving does not stop it (reload and reattach); `POST …/stop` or a server stop ends it at
   the next token, the reply so far stored with `stopped:true`. The reply is stored as
@@ -196,14 +243,84 @@ files when stale. Code: `src/server/conv_*.zig`.
 appends new messages, a retry replaces its id, /undo drops. A turn after a restart restores the
 saved state (docs/28).
 
+## Read ahead while typing (src/server/draft.zig, scheduler.zig)
+
+`POST /zinc/conversations/:id/draft` `{content, attachments?, settings}` (`:id` is `new` for a chat that has no
+conversation yet). The web UI sends what is in the box: a paste at once, typed text after a second
+without keys, never while a reply streams. An attachment is uploaded and drafted at once, so its
+image is encoded and prefilled before the message is even typed. The server renders the prompt as the next turn will
+(same system turns, tools, runtime block, history) with the draft as the last user message, cut
+at its last whitespace and one token short (the word being typed changes with the next key),
+and prefills it as a lowest-priority scheduler ticket. The send then reuses those tokens, so only
+the tail is read before the first token. Answers `{status: done|cut|skipped, tokens, reused, read}`;
+a draft is never an error. Off with the "Read ahead while typing" setting (`zincReadAhead`).
+
+When it runs: only when nothing else does. No generation active or incoming, governor level ok,
+idle state active (a paused or released server is never woken), memory not tight. It takes its
+conversation's own slot or a free one, never evicts another, and is skipped over the slots'
+byte budget or without free RAM (kv_room), or when the KV would need the NVFP4 switch. A real
+request ends it at the next chunk (a draft's chunks are 256 tokens). One draft per conversation:
+a newer one, an emptied box, a send or a client that leaves ends the old. Serial (non-scheduler)
+serving answers `skipped`. `/health` has `read_ahead` {runs, cut, tokens, skipped}.
+
+Checkpoints are the general prefix cache's (main): prefill files entries every 1024 tokens
+(periodic), at turn marks and where conversations part (marked), and a draft files the end of
+the history when it starts (marked, the way back) and its cut point at its end (marked). There is
+no draft-specific checkpoint bookkeeping. When the text is deleted or replaced, only exact-prefix
+tokens are reused: the send restores the longest entry that is a prefix of its prompt. An edit in
+the middle of a long paste re-reads from the last periodic entry before it (at most 1024 tokens
+plus the tail); an edit before every entry, or a deleted draft, falls back to the end of the
+history. The reply never depends on the draft: the state is exactly what prefilling those tokens
+gives, so replies are identical to a server without drafts (src/server/draft_test.zig).
+
+First message of a chat: the runtime block names the conversation's start to the minute, so the
+send takes the time its draft rendered (`draft.takeStart`, within 30 minutes); otherwise a draft
+and its send would differ from the first token on.
+
+Attachments and images (documents first). Every user message renders its attachments before its
+typed text, in every history turn the same way (`conv_turn.requestBodyFiles`), so the prefix is
+stable and a draft can reuse them: a document's text (or its too-large note) first, then images
+as vision parts through the same encoder path as `/v1` (`http.withImages`: `cfg.image_cache` by
+content hash, `--image-max-pixels`), then the typed text. A draft carries the same attachments,
+so attaching pre-reads the image (encode aborted between layers by the scheduler's preempt flag)
+and its prefill; the send reuses both. An image also lands in the workspace, as before, but there
+is no "[Attached image …]" note in the prompt any more. A paste over 2500 characters becomes a
+file attachment in the UI, so it is documents-first too.
+
 ## Files
 - `POST /zinc/files` (raw body, `X-Filename` header, or multipart) → `{id,name,kind:"image"|"document"|"code"|"archive",bytes,tokens}`;
   documents are text-extracted in zn (PDF, DOCX, Markdown, text); archives/folders are unpacked into the workspace when attached.
 - `GET /zinc/files/:id` returns the file (also workspace outputs).
 
 ## Settings
-- `GET/PUT /zinc/settings` `{instructions, thinking:"off"|"low"|"high"|"xhigh", tools:{enabled,mode}, theme}`
-  (`~/.zinc/settings.json`; tools.* feeds `tools.settings.source`).
+- `GET/PUT /zinc/settings` `{instructions, thinking:"off"|"low"|"high"|"xhigh", tools:{enabled,mode}, theme,
+  prompt:{enabled, text, personality:"neutral"|"friendly"|"technical"|"professional"|"custom", custom,
+  verbosity:"concise"|"balanced"|"detailed", api}}` (`~/.zinc/settings.json`; tools.* feeds
+  `tools.settings.source`). `GET /zinc/system-prompt` → `{default, system, runtime}`: the built-in
+  text and what a new chat gets now.
+
+## System prompt (src/server/sys_prompt.zig, prompt_srv.zig, warm_prompt.zig)
+- A chat's system turns: the stable text (`prompt.text`, else the built-in one; then the tone and
+  length lines; with tools on, `tools.guard`'s rules; the user's `instructions`), then the runtime
+  block as a system turn of its own: model, the current date and time as of the conversation's
+  start (local zone; its first user message's time, so every turn renders the same block and
+  extends the last), knowledge cutoff (the model card names none: "unknown", and the training
+  data is older than the current date), the tools on and web access, the machine (GPU and
+  VRAM, CPU, RAM, OS; read once at serve start).
+- `prompt.enabled: false`: no prompt and no runtime block; the tools' rules still go with tools
+  on (the injection guardrail), and the instructions.
+- /v1 clients get none of it unless `prompt.api`: then the stable text (without the tools'
+  rules: agent.zig adds the guard when zn's tools run) and a runtime block dated by day go
+  before the client's own messages, its system messages included.
+- Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
+  when it has nothing else to run, the tokens every new chat starts with (the template's first
+  turn with the tool schemas, then the stable turn) and keeps the state as the shared prefix
+  cache's pinned entry (a kind beside periodic and marked that eviction and idle release pass
+  over; docs/28). Serve's stop spills it to the conversation store after the conversations are
+  saved, and a restart reads it back (a saved conversation that extends it supersedes the file,
+  so a crash costs one prefill). A prefix under the cache's minimum is not warmed
+  (PrefixTooShort); a stop ends a warm prefill at its next chunk. `/health` reports `warm_prompt` {tokens, how: none|held|disk|
+  prefilled|an error, ms}; `ZINC_WARM=0` turns it off.
 - `GET/PUT /zinc/admin` (config.json): `context` tokens, `ram`/`vram` MiB caps (0: what is free),
   `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool; read-only
   `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null). PUT refuses

@@ -9,11 +9,23 @@ pub const Options = struct {
     timeout_ms: u64 = 15_000,
     max_bytes: usize = 4 << 20,
     max_redirects: usize = 5,
+    // web_search's keyless engines, in the order chain.zig asks them
     search_url: []const u8 = "https://html.duckduckgo.com/html/?q=",
+    lite_url: []const u8 = "https://lite.duckduckgo.com/lite/?q=",
+    public_list_url: []const u8 = "https://searx.space/data/instances.json",
+    wiki_url: []const u8 = "https://en.wikipedia.org/w/api.php?action=opensearch&limit=5&namespace=0&format=json&search=",
+    /// Tests: their own pacer, and no gaps.
+    pacer: ?*@import("pacer.zig").Pacer = null,
+    pace_ms: ?u64 = null,
     /// Tests: let the fake server on loopback through.
     allow_private: bool = false,
     /// Tests: false skips the check by name (a DNS answer that changed after it).
     name_check: bool = true,
+    accept: []const u8 = "text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.5",
+    /// A search backend's own headers (an API key: never sent on a redirect, see engines.zig).
+    headers: []const std.http.Header = &.{},
+    /// POST this JSON body instead of a GET.
+    post: ?[]const u8 = null,
 };
 
 pub const Page = struct {
@@ -54,16 +66,20 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Pag
         if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) return error.UnsupportedScheme;
         const host = try (uri.host orelse return error.BadUrl).toRawMaybeAlloc(arena);
         if (!o.allow_private and o.name_check) try checkHost(io, host);
-        var req = try client.request(.GET, uri, .{
+        var extra: [8]std.http.Header = undefined;
+        extra[0] = .{ .name = "Accept", .value = o.accept };
+        const nh = 1 + @min(o.headers.len, extra.len - 1);
+        @memcpy(extra[1..nh], o.headers[0 .. nh - 1]);
+        var req = try client.request(if (o.post != null) .POST else .GET, uri, .{
             .redirect_behavior = .unhandled,
             .keep_alive = false,
-            .headers = .{ .user_agent = .{ .override = o.user_agent }, .accept_encoding = .{ .override = "gzip, deflate" } },
-            .extra_headers = &.{.{ .name = "Accept", .value = "text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.5" }},
+            .headers = .{ .user_agent = .{ .override = o.user_agent }, .accept_encoding = .{ .override = "gzip, deflate" }, .content_type = if (o.post != null) .{ .override = "application/json" } else .default },
+            .extra_headers = extra[0..nh],
         });
         defer req.deinit();
         // the address connected to: the name was resolved again (DNS rebinding)
         if (!o.allow_private) try checkPeer(req.connection.?.stream_reader.stream.socket.handle);
-        try req.sendBodiless();
+        if (o.post) |b| try req.sendBodyComplete(try arena.dupe(u8, b)) else try req.sendBodiless();
         var resp = try req.receiveHead(&.{});
         const status: u16 = @backingInt(resp.head.status);
         if (status >= 300 and status < 400) if (resp.head.location) |loc| {

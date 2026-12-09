@@ -16,6 +16,9 @@ pub const Segment = struct { text: []const u8, special: bool };
 pub const Options = struct {
     /// Reduce message text to printable ASCII and basic whitespace.
     ascii_only: bool = false,
+    /// The system turn's effort line says high whatever the effort (xhigh excepted): the
+    /// level is a token budget then (think_level.zig), and changing it keeps the prefix.
+    stable_effort: bool = false,
 };
 
 pub const Prompt = struct {
@@ -246,7 +249,8 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
 
     var b: Builder = .{ .a = arena, .opts = opts };
     try b.sp("<|im_start|>system\n");
-    try b.dt(switch (effort) {
+    const line: Effort = if (opts.stable_effort and effort != .xhigh) .high else effort;
+    try b.dt(switch (line) {
         .xhigh => "Reasoning effort is set to xhigh.",
         .high => "Reasoning effort is set to high.",
         .low => "Reasoning effort is set to low.",

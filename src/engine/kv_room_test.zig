@@ -226,3 +226,29 @@ test "kv room: a 1M cap allocates nothing for it" {
     try testing.expectEqual(held[0], held[1]);
     try testing.expect(rss() -| r0 < 64 << 20); // loose: RSS also counts the test allocator
 }
+
+test "kv room: a switch that runs out of memory starts the conversation over" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const m = &t.model;
+    const f = Fake.set(20);
+    defer f.restore();
+    var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = 3 }); // outlives its pages
+    var s = try model_zig.Session.init(gpa, m, null);
+    defer s.deinit();
+    var p: [30]u32 = undefined;
+    for (&p, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
+    gpa.free(try s.generate(gpa, &p, 2, null, .{}));
+    const nv = kv_room.tokenBytes(m, .nvfp4);
+    const key = kv_room.groupBytes(m) / m.cfg.idx_group;
+    fake = (60 - s.st.pos) * (nv + key); // the next tokens fit as NVFP4 only
+    const keep = s.st.allocator;
+    s.st.allocator = fa.allocator();
+    const r = s.room(60, 0);
+    s.st.allocator = keep;
+    try testing.expectError(error.OutOfMemory, r);
+    // half-converted KV under a BF16 codec would be read as empty: none is left
+    try testing.expect(s.st.kv_codec == .nvfp4 or (s.st.pos == 0 and s.history.items.len == 0));
+}

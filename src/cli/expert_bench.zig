@@ -153,7 +153,8 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, ou
         try out.print(" {d}: {d:.0}/{d:.0}", .{ nt, us[0], us[1] });
     }
     try out.print("\n", .{});
-    for ([_]usize{ 8, 16 }) |threads| {
+    const os = @import("../sys/os.zig"); // a Mac: its performance cores, and all its cores
+    for ([_]usize{ if (os.darwin) os.defaultThreads() else 8, if (os.darwin) std.Thread.getCpuCount() catch 8 else 16 }) |threads| {
         const pool = try Pool.create(gpa, io, threads);
         defer pool.destroy();
         for ([_]usize{ bpx.max_tokens + 1, 2, 4, 8 }) |gmin| {

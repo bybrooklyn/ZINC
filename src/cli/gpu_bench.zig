@@ -12,7 +12,8 @@ const shapes = [_][2]usize{
 
 pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const gpu = engine.Gpu.init(gpa, 0) catch {
-        try out.writeAll("zn bench gpu: no CUDA GPU\n");
+        try out.print("zn bench gpu: no GPU ({s})\n", .{engine.diag.last});
+        try out.flush();
         return 1;
     };
     defer gpu.deinit();
@@ -56,19 +57,25 @@ pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         const bytes: f64 = @floatFromInt(rows * (cols + cols / 64 * 2));
         // prefill: the same weights times a chunk of 32 tokens (float activations)
         const nt: usize = if (std.c.getenv("ZINC_BENCH_TOKENS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 32 else 32;
-        const xb = try gpu.allocF32(nt * cols);
-        defer gpu.freeDev(xb);
-        const yb = try gpu.allocF32(nt * rows);
-        defer gpu.freeDev(yb);
-        try gpu.mmDev(ms[0], nt, xb, yb);
-        try gpu.get(&y, yb);
-        const reps_b = 20;
-        const t1 = engine.Gpu.now();
-        for (0..reps_b) |i| try gpu.mmDev(ms[i % copies], nt, xb, yb);
-        try gpu.get(&y, yb);
-        const us_b = @as(f64, @floatFromInt(engine.Gpu.now() - t1)) / 1e3 / reps_b;
+        const us_b = batched(gpu, ms, copies, nt, rows, cols) catch |e| if (e == error.PtxFuncNotFound) std.math.nan(f64) else return e; // (Metal: no int8 GEMM yet)
         try out.print("  {d:>5} x {d:<5} {d:>7.1} us  {d:>5.0} GB/s   {d} tokens: {d:>8.1} us ({d:.2} us a token)\n", .{ rows, cols, us, bytes / us / 1e3, nt, us_b, us_b / @as(f64, @floatFromInt(nt)) });
         try out.flush();
     }
     return 0;
+}
+
+/// us a call of the same weights times a chunk of nt tokens (float activations).
+fn batched(gpu: *engine.Gpu, ms: []const Mat, copies: usize, nt: usize, rows: usize, cols: usize) !f64 {
+    var y: [1]f32 = undefined;
+    const xb = try gpu.allocF32(nt * cols);
+    defer gpu.freeDev(xb);
+    const yb = try gpu.allocF32(nt * rows);
+    defer gpu.freeDev(yb);
+    try gpu.mmDev(ms[0], nt, xb, yb);
+    try gpu.get(&y, yb);
+    const reps_b = 20;
+    const t1 = engine.Gpu.now();
+    for (0..reps_b) |i| try gpu.mmDev(ms[i % copies], nt, xb, yb);
+    try gpu.get(&y, yb);
+    return @as(f64, @floatFromInt(engine.Gpu.now() - t1)) / 1e3 / reps_b;
 }

@@ -229,3 +229,50 @@ test "tiny model with q8/q4 PLE tables stays close to BF16" {
     try testing.expect(kl[0] < 1e-4 and kl[1] < 3e-2); // ~2x measured (random weights)
     try testing.expect(kl[2] > 0 and kl[2] < kl[0]);
 }
+
+test "coreChunk equals core token by token, bit for bit: chunks past the ring, a warm ring, a pool" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const c = &model.cfg;
+    const p = pleLayer(&model);
+    const H = c.hidden_size;
+    const H4 = H * c.hc_count;
+    const frames = (p.kernel - 1) * p.dilation;
+    const pool = try model_zig.Pool.create(gpa, testing.io, 3);
+    defer pool.destroy();
+    var prng = std.Random.DefaultPrng.init(0x91e);
+    const rnd = prng.random();
+    for ([_]usize{ 1, frames - 1, frames, frames + 3, 3 * frames + 2 }) |n| {
+        for ([_]bool{ false, true }) |use_pool| {
+            const ring = try gpa.alloc(f32, frames * H4);
+            defer gpa.free(ring);
+            for (ring) |*v| v.* = rnd.floatNorm(f32);
+            const ring2 = try gpa.dupe(f32, ring);
+            defer gpa.free(ring2);
+            const next0 = rnd.uintLessThan(usize, frames);
+            var a: ple.PleState = .{ .hist = &.{}, .ring = ring, .next = next0 };
+            var b: ple.PleState = .{ .hist = &.{}, .ring = ring2, .next = next0 };
+            const bufs = try gpa.alloc(f32, 2 * n * H4 + n * H);
+            defer gpa.free(bufs);
+            for (bufs) |*v| v.* = rnd.floatNorm(f32);
+            const sz = [_]usize{ n * H4, n * H4, n * H }; // streams, key, value
+            const half = sz[0] + sz[1] + sz[2];
+            const oa = bufs[0..half];
+            const ob = try gpa.dupe(f32, oa);
+            defer gpa.free(ob);
+            const scratch = try gpa.alloc(f32, H4);
+            defer gpa.free(scratch);
+            for (0..n) |t| ple.core(c, p, &a, oa[t * H4 ..][0..H4], oa[sz[0] + t * H4 ..][0..H4], oa[sz[0] + sz[1] + t * H ..][0..H], scratch);
+            const cin = try gpa.alloc(f32, n * H4);
+            defer gpa.free(cin);
+            ple.coreChunk(c, p, &b, if (use_pool) pool else null, ob[0..sz[0]], ob[sz[0]..][0..sz[1]], ob[sz[0] + sz[1] ..][0..sz[2]], n, cin);
+            try testing.expectEqualSlices(u32, @ptrCast(oa[0..sz[0]]), @ptrCast(ob[0..sz[0]]));
+            try testing.expectEqualSlices(u32, @ptrCast(ring), @ptrCast(ring2));
+            try testing.expectEqual(a.next, b.next);
+        }
+    }
+}

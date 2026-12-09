@@ -38,6 +38,14 @@ pub fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![
     };
     var reply: std.ArrayList(u8) = .empty;
     errdefer reply.deinit(std.testing.allocator);
+    // a socket pair holds 8 KiB on macOS (~200 on Linux): make room, or the write blocks
+    var have: c_int = 0;
+    var sz: std.c.socklen_t = @sizeOf(c_int);
+    _ = std.c.getsockopt(fds[1], std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&have), &sz);
+    const want: c_int = @intCast(@min(in.len + 65536, 8 << 20));
+    if (want > have) for ([2]u32{ std.c.SO.SNDBUF, std.c.SO.RCVBUF }, [2]std.c.fd_t{ fds[1], fds[0] }) |o, fd| {
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, o, std.mem.asBytes(&want), @sizeOf(c_int));
+    };
     const t = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &reply });
     var off: usize = 0;
     while (off < in.len) { // the socket buffer holds any fuzz input whole
