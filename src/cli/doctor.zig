@@ -130,18 +130,24 @@ fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
     if (have and built) {
         try r.line(.ok, "kernels", "AVX-512 with VNNI and GFNI: the expert kernels run at full speed", .{});
     } else if (have) {
-        try r.line(.warn, "kernels", "the CPU has AVX-512 VNNI and GFNI but this build does not use them (AVX2 path)", .{});
+        try r.line(.warn, "kernels", "the CPU has AVX-512 VNNI and GFNI but this build does not use them", .{});
         try r.fix("rebuild: zig build -Dcpu=native --release=fast, or install the avx512 release", .{});
+    } else if (chk.hasFlag(info, "avx2") and chk.hasFlag(info, "f16c")) {
+        try r.line(.info, "kernels", "AVX2 + F16C (no AVX-512): the AVX2 expert kernels run; expect them slower than AVX-512, and DRAM-bound decode closer than the gap suggests", .{});
+        try r.fix("ZINC_ISA=avx2 forces these kernels on any x86-64 v3 CPU", .{});
     } else {
-        try r.line(.warn, "kernels", "no AVX-512 VNNI + GFNI (needs Zen 4+, Ice Lake+): the experts run on the AVX2 path, several times slower", .{});
+        try r.line(.warn, "kernels", "no AVX2 + F16C: the experts run on the scalar kernels, much slower", .{});
     }
 }
 
 fn memory(r: *Report, pf: *const preflight.Result) !void {
     const total = gib(pf.ram_total);
     const avail = gib(pf.ram_avail);
-    if (total < 20) {
-        try r.line(.block, "RAM", "{d:.1} GiB total: the experts alone take 13 GiB; 24+ GiB needed", .{total});
+    if (total < 16) {
+        try r.line(.block, "RAM", "{d:.1} GiB total: the experts alone take 13 GiB; 16 GiB runs in --lite (hottest experts resident, the rest stream from disk)", .{total});
+    } else if (total < 20) {
+        try r.line(.warn, "RAM", "{d:.1} GiB total, {d:.1} GiB available: --lite is the right mode (a resident budget with the hottest experts in RAM); zn takes it automatically", .{ total, avail });
+        try r.fix("16 GiB total: close heavy apps and use `zn serve --lite` (or --ram 12); `zn plan` shows the split", .{});
     } else try r.line(if (avail < 16) .warn else .ok, "RAM", "{d:.1} GiB total, {d:.1} GiB available{s}", .{ total, avail, if (avail < 16) " (close heavy apps: 16+ GiB free runs best)" else "" });
     if (pf.swap_used > 1 << 30) try r.line(.warn, "swap", "{d:.1} GiB in use: model pages may be swapped out", .{gib(pf.swap_used)});
 }

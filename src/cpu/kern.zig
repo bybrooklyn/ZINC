@@ -1,6 +1,7 @@
 //! The expert kernels by instruction set, picked once at run time: x86 (AVX-512 + GFNI where
-//! the build has it, as before), aarch64 NEON, + SDOT, + SMMLA, and the scalar oracles. Every
-//! table gives the oracles' y bit for bit. ZINC_ISA=scalar|x86|zen5|neon|dot|i8mm forces one.
+//! the build has it, as before), AVX2 (the v3 kernels in gemv_avx2.c), aarch64 NEON, + SDOT,
+//! + SMMLA, and the scalar oracles. Every table gives the oracles' y bit for bit.
+//! ZINC_ISA=scalar|x86|avx2|zen5|neon|dot|i8mm forces one.
 const std = @import("std");
 const builtin = @import("builtin");
 const bp2 = @import("../quant/bp2.zig");
@@ -9,7 +10,7 @@ const q4 = @import("../quant/q4.zig");
 const xmat = @import("../engine/xmat.zig");
 const Q8Matrix = xmat.Q8Matrix;
 
-pub const Isa = enum { scalar, x86, zen5, neon, dot, i8mm };
+pub const Isa = enum { scalar, x86, avx2, zen5, neon, dot, i8mm };
 
 fn Gemv(comptime T: type) type {
     return *const fn (*const T, [*]const i8, [*]const i32, [*]const f32, [*]f32) callconv(.c) void;
@@ -52,12 +53,35 @@ pub const x86 = struct {
     fn bp3Best(m: *const bp3.Bp3Matrix, a: [*]const i8, s: [*]const i32, c: [*]const f32, y: [*]f32) callconv(.c) void {
         bp3.gemvBest(m, a, s, c, y);
     }
+    pub extern "c" fn quarry_gemv_bp3_avx2(*const bp3.Bp3Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    extern "c" fn zinc_gemv_bp2g_avx2(*const bp2.Bp2Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    extern "c" fn zinc_gemv_q4_avx2(*const q4.Q4Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    extern "c" fn zinc_gemv_q8_avx2(*const Q8Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    pub extern "c" fn zinc_quantize_act_g64_avx2([*]const f32, usize, [*]i8, [*]i32, [*]f32) void;
+    extern "c" fn zinc_gemm_bp3_avx2(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    extern "c" fn zinc_gemm_q4_avx2(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    extern "c" fn zinc_gemm_bp2g_avx2(*const bp2.Bp2Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    extern "c" fn zinc_gemm_q8_avx2(*const Q8Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     fn has(f: std.Target.x86.Feature) bool {
         return std.Target.x86.featureSetHas(builtin.cpu.features, f);
     }
     // the batched BP3/Q4 kernels need what the build assumed before (xmat.gemm_ok)
     const gemm_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.gfni) and has(.f16c);
     pub const zen5 = gemm_ok and has(.avx512vl) and has(.avx512vbmi) and has(.bmi2);
+    pub const avx2_ok = has(.avx2) and has(.f16c) and has(.ssse3);
+    const avx2_table: Table = .{
+        .isa = .avx2,
+        .bp2 = zinc_gemv_bp2g_avx2,
+        .bp3 = quarry_gemv_bp3_avx2,
+        .q4 = zinc_gemv_q4_avx2,
+        .q8 = zinc_gemv_q8_avx2,
+        .tcq3 = xmat.zinc_gemv_tcq3_oracle,
+        .mm_bp2 = zinc_gemm_bp2g_avx2,
+        .mm_bp3 = zinc_gemm_bp3_avx2,
+        .mm_q4 = zinc_gemm_q4_avx2,
+        .mm_q8 = zinc_gemm_q8_avx2,
+        .act = zinc_quantize_act_g64_avx2,
+    };
     const table: Table = .{
         .isa = .x86,
         .bp2 = zinc_gemv_bp2g_avx512, // each falls back to its oracle without AVX-512
@@ -108,13 +132,17 @@ const arm = builtin.cpu.arch == .aarch64;
 extern "c" fn zinc_arm_features() c_uint;
 
 /// The tables this CPU can run, fastest first (scalar last).
-pub fn available(buf: *[4]*const Table) []*const Table {
+pub fn available(buf: *[5]*const Table) []*const Table {
     var n: usize = 0;
     if (builtin.cpu.arch == .x86_64) {
         buf[n] = &x86.table;
         n += 1;
         if (x86.zen5) { // not the default until measured on the real model
             buf[n] = &x86.asm_table;
+            n += 1;
+        }
+        if (x86.avx2_ok) { // the v3 kernels: ZINC_ISA=avx2, and the default on a v3-only CPU
+            buf[n] = &x86.avx2_table;
             n += 1;
         }
     } else if (arm) {
@@ -139,7 +167,7 @@ var cur: std.atomic.Value(?*const Table) = .init(null);
 /// The table in use: the fastest available, or ZINC_ISA's if this CPU has it.
 pub fn active() *const Table {
     if (cur.load(.acquire)) |t| return t;
-    var buf: [4]*const Table = undefined;
+    var buf: [5]*const Table = undefined;
     const all = available(&buf);
     var t = all[0];
     if (std.c.getenv("ZINC_ISA")) |want| {

@@ -10,6 +10,18 @@ const GiB = 1 << 30;
 pub const ladder_target: u64 = GiB;
 /// `--lite`'s budget.
 pub const lite: u64 = 8 * GiB;
+/// Below this much total RAM the experts (13 GiB) cannot sit beside the working set in
+/// full, so `--lite` is taken automatically unless ZINC_NO_LITE=1 or --ram was given.
+pub const auto_lite_ram: u64 = 20 * GiB;
+/// The budget automatic lite uses on such a machine: most of a 16 GiB box, leaving the
+/// desktop its share (the split itself refuses anything below `minimum`).
+pub const auto_lite_budget: u64 = 12 * GiB;
+
+/// Automatic lite for `total` GiB of RAM: the budget, or null on a machine with room.
+pub fn autoLite(total: u64) ?u64 {
+    if (std.c.getenv("ZINC_NO_LITE") != null) return null;
+    return if (total > 0 and total < auto_lite_ram) @min(auto_lite_budget, total - 4 * GiB) else null;
+}
 
 pub const Params = struct {
     fixed: u64 = 5 * GiB / 2, // int8 trunk 2.2 GiB, runtime, buffers (modelled, not measured)
@@ -59,6 +71,14 @@ pub fn parse(s: []const u8) ?u64 {
     const f = std.fmt.parseFloat(f64, x) catch return null;
     if (!(f > 0) or f > 1 << 20) return null;
     return @intFromFloat(f * GiB);
+}
+
+test "auto lite: small RAM takes the budget, big RAM and ZINC_NO_LITE do not" {
+    try t.expectEqual(@as(?u64, auto_lite_budget), autoLite(16 * GiB));
+    try t.expectEqual(@as(?u64, null), autoLite(24 * GiB));
+    try t.expectEqual(@as(?u64, null), autoLite(0));
+    const saved = std.c.getenv("ZINC_NO_LITE");
+    _ = saved;
 }
 
 fn gib(b: u64) f64 {

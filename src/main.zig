@@ -50,6 +50,17 @@ fn run(init: std.process.Init) !u8 {
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     } else @ptrCast(args[2..]);
+    // automatic lite: on a machine whose RAM cannot hold the experts beside the working set,
+    // take the lite budget unless the user already chose one (ZINC_NO_LITE=1 opts out)
+    if (takes_ram and rb.request == null) {
+        const total_gib = zinc.preflight.probeTotalRamGib(io);
+        const total: u64 = @intFromFloat(total_gib * (1 << 30));
+        if (rb.autoLite(total)) |n| {
+            rb.request = n;
+            try stderr.print("zn: {d:.0} GiB RAM total: the experts (13 GiB) do not fit beside the working set, so --lite is on automatically (budget {d:.0} GiB; ZINC_NO_LITE=1 or --ram N overrides)\n", .{ total_gib, @as(f64, @floatFromInt(n)) / (1 << 30) });
+            try stderr.flush();
+        }
+    }
     if (rb.request) |n| {
         const z = zinc.engine.placement.qwen4;
         if (rb.split(z, n, 1 << 20, .{})) |_| {} else |_| {
@@ -216,7 +227,7 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 2 and std.mem.eql(u8, args[2], "xhot")) return zinc.xhot_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "vram")) return zinc.vram_bench.run(init.gpa, stdout);
-        if (@import("builtin").cpu.arch == .aarch64) try zinc.kern_bench.run(arena, stdout) else { // the x86 kernels' benches
+        if (@import("builtin").cpu.arch == .aarch64 or std.c.getenv("ZINC_ISA") != null) try zinc.kern_bench.run(arena, stdout) else { // the x86 kernels' benches
             try zinc.bp2.runBench(arena, stdout);
             try zinc.bp3.runBench(arena, stdout);
             try zinc.q4.runBench(arena, stdout);

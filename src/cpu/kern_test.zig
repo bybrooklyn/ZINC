@@ -12,7 +12,7 @@ fn same(want: []const f32, got: []const f32) !void {
 test "activation quantization: every table gives the scalar bytes" {
     var prng = std.Random.DefaultPrng.init(31);
     const rnd = prng.random();
-    var buf: [4]*const kern.Table = undefined;
+    var buf: [5]*const kern.Table = undefined;
     for ([_]usize{ 128, 200, 512, 2048 }) |cols| {
         var x: [2048]f32 = undefined;
         for (x[0..cols]) |*v| v.* = rnd.floatNorm(f32) * 3;
@@ -80,7 +80,7 @@ test "gemv and gemm of every table and format equal the oracle bit for bit" {
         sp[i] = sum[i * na ..].ptr;
         cp[i] = sc[i * na ..].ptr;
     }
-    var buf: [4]*const kern.Table = undefined;
+    var buf: [5]*const kern.Table = undefined;
     const tables = kern.available(&buf);
     for ([_][2]usize{ .{ 37, 256 }, .{ 16, 2048 }, .{ 24, max_cols } }) |shape| {
         const rows, const cols = shape;
@@ -122,7 +122,7 @@ test "gemv and gemm of every table and format equal the oracle bit for bit" {
 }
 
 test "the active table is one this CPU has" {
-    var buf: [4]*const kern.Table = undefined;
+    var buf: [5]*const kern.Table = undefined;
     const all = kern.available(&buf);
     try t.expect(all[all.len - 1].isa == .scalar);
     if (std.c.getenv("ZINC_KERN_LIST") != null) for (all) |x| std.debug.print("kern: {s}\n", .{@tagName(x.isa)});
