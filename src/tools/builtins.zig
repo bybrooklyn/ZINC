@@ -111,19 +111,22 @@ fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
 }
 
 /// Register the manager's tools, already named mcp__<server>__<tool> (manual mode asks). Names and schemas live in `arena`.
-/// A server whose `exposure` is `deferred` registers as stubs plus the one
-/// fixed `tool_search` tool (its description never changes, so the prompt
-/// head stays byte-stable); if the whole catalog is small, everything
-/// registers direct, as before. Call `addToolSearch` with the manager to add
-/// the search tool explicitly (addMcpLazy does).
+/// When it defers any tool (a catalog over the lazy threshold, per server
+/// exposure) it also registers the fixed `tool_search` tool, so the model
+/// always has a way to load a stub's full schema; small catalogs register
+/// direct, as before, with no search tool. This resolves the catalog, so
+/// it starts every enabled server (see `Manager.init` on lazy start).
 pub fn addMcp(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !void {
     const defs = try m.listTools();
     const defer_all = mcp.manager.shouldDefer(defs);
+    var any_deferred = false;
     for (defs) |d| {
         const def = m.exposureOf(d.name) == .deferred and defer_all;
+        any_deferred = any_deferred or def;
         const full = if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}";
         try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, if (def) try mcp.manager.oneLine(arena, d.description) else d.description), .schema = try arena.dupe(u8, if (def) tool.stub_schema else full), .full_schema = try arena.dupe(u8, full), .verb = "Calling", .untrusted = true, .deferred = def, .ctx = m, .call = mcpCall });
     }
+    if (any_deferred) try addToolSearch(reg, arena, m);
 }
 
 fn mcpCall(t: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
@@ -140,18 +143,26 @@ fn capText(c: *Ctx, full: []const u8) ![]const u8 {
     if (full.len <= max) return c.arena.dupe(u8, full);
     const name = "mcp-output.txt";
     if (c.env.store) |store| store.writeWorkspace(c.arena, c.conversation, name, full) catch {};
-    const head_n = max * 3 / 4;
+    const note = try std.fmt.allocPrint(c.arena, "\n[... truncated: {d} of {d} bytes shown; full output saved to {s} - read it with read_file]\n", .{ max, full.len, name });
+    const budget = max -| note.len;
+    const head_n = budget * 3 / 4;
     var h = head_n;
     while (h > 0 and (full[h] & 0xC0) == 0x80) h -= 1;
-    const tail_n = max - head_n;
+    const tail_n = budget - h;
     var t0 = full.len - tail_n;
     while (t0 < full.len and (full[t0] & 0xC0) == 0x80) t0 += 1;
-    const note = try std.fmt.allocPrint(c.arena, "\n[... truncated: {d} of {d} bytes shown; full output saved to {s} - read it with read_file]", .{ max, full.len, name });
-    return std.fmt.allocPrint(c.arena, "{s}\n{s}\n{s}", .{ full[0..h], note, full[t0..] });
+    if (t0 < h) t0 = h; // a tiny cap: head already covers the tail window
+    return std.fmt.allocPrint(c.arena, "{s}{s}{s}", .{ full[0..h], note, full[t0..] });
+}
+
+/// Ports of `capText` for tests (mcp_lazy_test.zig): same path the call takes.
+pub fn capTextForTest(c: *Ctx, full: []const u8) ![]const u8 {
+    return capText(c, full);
 }
 
 /// `tool_search {query, limit}`: load deferred tools. Fixed name, description
 /// and schema, so the head's bytes never change as servers connect.
+/// `addMcp` calls this when it deferred anything; kept public for tests.
 pub fn addToolSearch(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !void {
     try reg.add(.{ .name = mcp.manager.search_tool, .description = mcp.manager.search_description, .schema = mcp.manager.search_schema, .verb = "Searching tools for", .subject = "query", .ctx = m, .call = toolSearch });
     _ = arena;
@@ -173,9 +184,10 @@ fn toolSearch(t: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     for (hits) |h| try w.writer.print("\n{s} - {s}\n{s}", .{ h.name, h.description, h.schema_json });
     if (hits.len == 0) {
         try w.writer.writeAll("No matching tools found. Try a broader query.");
-        if (m.loadedNames().len > 0) {
+        const loaded = m.loadedNames(c.arena) catch &.{};
+        if (loaded.len > 0) {
             try w.writer.writeAll(" Tools already loaded:");
-            for (m.loadedNames()) |n| try w.writer.print(" {s}", .{n});
+            for (loaded) |n| try w.writer.print(" {s}", .{n});
         }
         try w.writer.writeAll("\n");
     }

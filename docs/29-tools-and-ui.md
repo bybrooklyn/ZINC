@@ -202,7 +202,10 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
 - `GET /zinc/mcp/tools` → `[{server, name, description, schema}]`, from the registered
   `mcp__<server>__<tool>` entries (filled once mcp.zig registers its servers).
 - run_code is `src/tools/sandbox.zig` (bwrap); `builtins.addMcp(reg, arena, manager)` registers
-  an `mcp.Manager`'s tools as `mcp__<server>__<tool>` (a dead server restarts on its next call).
+  an `mcp.Manager`'s tools as `mcp__<server>__<tool>`; when any tool is deferred it also
+  registers the fixed `tool_search` tool (small catalogs stay direct, with no search tool).
+  `Manager.init` starts no server, but `addMcp` resolves the catalog at registration, so
+  `startMcp` at serve boot starts every enabled server (a dead one restarts on its next call).
 
 ## Conversations (stored in zn)
 `~/.zinc/conversations/<id>.jsonl`, one record a line, appended with fsync:

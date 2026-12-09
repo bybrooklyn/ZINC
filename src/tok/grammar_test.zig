@@ -151,6 +151,24 @@ test "tool calls: names, parameters, typed values, raw text" {
     try testing.expect(!accepts(&only, grammar.callsRoot(), "hi" ++ call));
     try testing.expect(!accepts(&only, grammar.callsRoot(), "<tool_call>\n<function=free>\n</function>\n</tool_call>"));
     try testing.expectError(error.NoSuchTool, schema.fromTools(a, tools.array.items, "nope"));
+    // over the 64-tool cap: an error, whatever the choice (grammar_req maps it
+    // to unconstrained for auto, a 400 for required) - never a silent subset
+    {
+        var many: std.ArrayList(std.json.Value) = .empty;
+        for (0..65) |i| {
+            const nm = try std.fmt.allocPrint(a, "t{d}", .{i});
+            var f: std.json.ObjectMap = .empty;
+            try f.put(a, "name", .{ .string = nm });
+            try f.put(a, "parameters", .{ .object = .empty });
+            var o: std.json.ObjectMap = .empty;
+            try o.put(a, "type", .{ .string = "function" });
+            try o.put(a, "function", .{ .object = f });
+            try many.append(a, .{ .object = o });
+        }
+        try testing.expectError(error.TooManyTools, schema.fromTools(a, many.items, null));
+        const ok64 = try schema.fromTools(a, many.items[0..64], null);
+        try testing.expectEqual(@as(usize, 64), ok64.tools.items.len);
+    }
 
     // a JSON format beside tools (tool_choice auto): the value, or calls instead
     const both = try schema.fromSchemaAndTools(a, try parse(a, "{\"type\":\"integer\"}"), tools.array.items);

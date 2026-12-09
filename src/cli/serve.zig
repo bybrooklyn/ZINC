@@ -344,7 +344,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search } };
     defer rt.reg.deinit();
     try tools.builtins.addAll(&rt.reg);
-    // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp), started now
+    // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp): init starts none;
+    // startMcp's catalog scan (addMcp) starts every enabled one now
     var mcps: ?tools.builtins.mcp.Manager = null;
     defer if (mcps) |*m| m.deinit();
     if (tools_on) try startMcp(arena, gpa, io, data, &rt.reg, &mcps, out);

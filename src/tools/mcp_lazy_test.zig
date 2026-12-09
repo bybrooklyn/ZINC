@@ -34,18 +34,16 @@ test "lazy: 40 tools render as stubs plus tool_search; searching loads; head byt
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try builtins.addMcp(&reg, a, &m);
-    try testing.expectEqual(@as(usize, 40), reg.list.items.len);
-    for (reg.list.items) |t| try testing.expect(t.deferred);
+    // addMcp registers tool_search itself whenever anything is deferred
+    try testing.expectEqual(@as(usize, 41), reg.list.items.len);
+    for (reg.list.items) |t| try testing.expect(t.deferred or std.mem.eql(u8, t.name, "tool_search"));
     const head1 = try render(a, &reg);
     try testing.expect(std.mem.indexOf(u8, head1, "\"q39\"") == null);
     try testing.expect(std.mem.indexOf(u8, head1, "\"zebra39\"") == null);
     try testing.expect(std.mem.indexOf(u8, head1, "\"description\":\"Does thing 39") != null);
     try testing.expect(std.mem.indexOf(u8, head1, "Longer notes") == null);
-    try testing.expect(std.mem.indexOf(u8, head1, "tool_search") == null);
-
-    try builtins.addToolSearch(&reg, a, &m);
-    const head2 = try render(a, &reg);
-    try testing.expect(std.mem.startsWith(u8, head2, head1[0 .. head1.len - 2]));
+    try testing.expect(std.mem.indexOf(u8, head1, "\"name\":\"tool_search\"") != null);
+    const head2 = head1;
     try testing.expect(std.mem.indexOf(u8, head2, "\"name\":\"tool_search\"") != null);
 
     // search for a distinctive tool: loads it, head unchanged, tail appended
@@ -88,6 +86,7 @@ test "lazy: a small catalog registers direct (no stubs, no search needed)" {
     defer reg.deinit();
     try builtins.addMcp(&reg, a, &m);
     for (reg.list.items) |t| try testing.expect(!t.deferred);
+    try testing.expect(reg.find("tool_search") == null); // nothing deferred: no search tool
     const h = try render(a, &reg);
     try testing.expect(std.mem.indexOf(u8, h, "\"q1\"") != null);
 }
@@ -130,4 +129,32 @@ test "lazy: an explicit direct server is not deferred even with many tools" {
     defer reg.deinit();
     try builtins.addMcp(&reg, a, &m);
     for (reg.list.items) |t| try testing.expect(!t.deferred);
+    try testing.expect(reg.find("tool_search") == null); // explicit direct: never deferred
+}
+
+test "lazy: an MCP result over the cap is capped within it, note included" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // a one-tool fake manager whose call returns 5000 bytes, through mcpCall/capText
+    const Host = struct {
+        var full: []const u8 = "";
+        fn call(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+            return .{ .text = try @import("builtins.zig").capTextForTest(c, full), .summary = "Done" };
+        }
+    };
+    const full = try a.alloc(u8, 5000);
+    @memset(full, 'x');
+    @memcpy(full[4995..], "TAIL!");
+    Host.full = full;
+    var env: tool.Env = .{ .io = testing.io, .max_result = 512 };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "mcp__big__tool0", .description = "d", .schema = "{}", .call = Host.call });
+    var c: tool.Ctx = .{ .arena = a, .env = &env, .conversation = "c1", .reg = &reg };
+    const t = reg.find("mcp__big__tool0").?;
+    const r = try t.call(t, &c, .empty);
+    try testing.expect(r.text.len <= 512);
+    try testing.expect(std.mem.indexOf(u8, r.text, "truncated") != null);
+    try testing.expect(std.mem.endsWith(u8, r.text, "TAIL!"));
 }

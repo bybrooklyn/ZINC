@@ -1,8 +1,9 @@
-//! The configured MCP servers: started lazily (on first use — the prompt head
-//! or a call/search), restarted fast when dead, tools named `mcp__<server>__<tool>`.
-//! Calls to one server are serialized; servers run in parallel. Unique to the
-//! manager: the catalog of every enabled server's tools (resolved once) and
-//! the append-only list of tools the model has loaded (searched or called).
+//! The configured MCP servers: `init` starts none; the first catalog scan
+//! (`catalogAll`, via `listTools`/`addMcp` at serve boot) starts every enabled
+//! server, and dead ones restart on the next call/search. Tools are named
+//! `mcp__<server>__<tool>`. Calls to one server are serialized; servers run
+//! in parallel. Unique to the manager: the catalog (resolved once) and the
+//! append-only list of tools the model has loaded (searched or called).
 const std = @import("std");
 const mcp = @import("mcp.zig");
 const rpc = @import("mcp_rpc.zig");
@@ -65,8 +66,7 @@ pub const Manager = struct {
     loaded_seq: u64 = 0,
     lock: std.Io.Mutex = .init,
 
-    /// Configures the servers without starting any (lazy: an unused or hung
-    /// server cannot delay serve).
+    /// Configures the servers without starting any of them.
     pub fn init(a: std.mem.Allocator, io: std.Io, cfgs: []const mcp.Config) !Manager {
         const es = try a.alloc(Entry, cfgs.len);
         for (es, cfgs) |*e, c| e.* = .{ .cfg = c, .err = if (validName(c.name)) null else error.BadServerName };
@@ -158,11 +158,13 @@ pub const Manager = struct {
         return false;
     }
 
-    /// Names loaded so far, in first-loaded order (manager-owned strings).
-    pub fn loadedNames(m: *Manager) [][]const u8 {
+    /// Names loaded so far, in first-loaded order, copied into `a`.
+    pub fn loadedNames(m: *Manager, a: std.mem.Allocator) ![][]const u8 {
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
-        return m.loaded.items;
+        const out = try a.alloc([]const u8, m.loaded.items.len);
+        for (out, m.loaded.items) |*o, n| o.* = try a.dupe(u8, n);
+        return out;
     }
 
     /// Bump for every tool newly loaded (rendering watches it).

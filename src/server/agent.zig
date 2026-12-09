@@ -133,7 +133,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
-    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg };
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg };
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
     try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv }, sink);
@@ -200,6 +200,9 @@ const Gen = struct {
     gp: http.ReqGenParams,
     fd: ?std.c.fd_t,
     reg: ?*const tools.tool.Registry = null,
+    /// How many of `tools` are the head; the rest is the loaded tail, rebuilt
+    /// (not re-appended) each step so steps never duplicate it.
+    head_tools: usize = 0,
     thinking: bool,
     seed: u64,
     n: u64 = 0,
@@ -210,13 +213,7 @@ const Gen = struct {
         // Refresh the offered tools from their registry: loading a deferred
         // tool appends its full schema after the head (the head itself is
         // unchanged), so the grammar and the parser see the real schema.
-        if (g.reg) |reg| {
-            const tail = reg.tail(a) catch &.{};
-            var offered: std.ArrayList(Value) = .empty;
-            offered.appendSlice(a, g.tools) catch {};
-            for (tail) |tv| offered.append(a, tv) catch {};
-            g.tools = offered.items;
-        }
+        if (g.reg) |reg| g.tools = refreshTools(a, g.tools, g.head_tools, reg);
         const lm = try http.sessionFor(g.cfg, prompt, g.images);
         defer http.doneWith(g.cfg);
         defer lm.images = &.{};
@@ -546,4 +543,31 @@ test "search_only opt-in (web_fetch entry) adds web_search + fetch_url only; raw
         try std.testing.expect(seen_search);
     }
     // .all still adds everything (bodyOptIn path, existing test above covers web_search entry)
+}
+
+fn refreshTools(a: std.mem.Allocator, offered_in: []const Value, head_n: usize, reg: *const tools.tool.Registry) []const Value {
+    const tail = reg.tail(a) catch return offered_in;
+    var offered: std.ArrayList(Value) = .empty;
+    offered.appendSlice(a, offered_in[0..@min(head_n, offered_in.len)]) catch return offered_in;
+    for (tail) |tv| offered.append(a, tv) catch {};
+    return offered.items;
+}
+
+test "Gen.step: the loaded tail is rebuilt, not re-appended each step" {
+    // the refresh alone: head + tail, applied any number of times, never grows
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: tools.tool.Registry = .{ .gpa = a };
+    defer r.deinit();
+    const Echo2 = struct {
+        fn call(_: *const tools.tool.Tool, _: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+            return .{ .text = "x" };
+        }
+    };
+    try r.add(.{ .name = "mcp__s__t", .description = "d", .schema = tools.tool.stub_schema, .full_schema = "{}", .deferred = true, .loaded = true, .call = Echo2.call });
+    const head = try r.values(a);
+    var offered: []const Value = head;
+    for (0..3) |_| offered = refreshTools(a, offered, head.len, &r);
+    try std.testing.expectEqual(head.len + 1, offered.len);
 }
