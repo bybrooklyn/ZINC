@@ -11,7 +11,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 repo; actions/checkout cannot fetch it)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
       - name: Zig
         run: |
           f="zig-x86_64-linux-$ZIG_VER.tar.xz"
@@ -31,7 +36,12 @@ jobs:
       matrix:
         target: [aarch64-macos, aarch64-linux]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 repo; actions/checkout cannot fetch it)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
       - name: Zig
         run: |
           f="zig-x86_64-linux-$ZIG_VER.tar.xz"
