@@ -398,6 +398,43 @@ test "a prompt fed in slices keeps attention's device K/V; rows changed under it
     try testing.expect(!gpu.failed);
 }
 
+test "prefill with int8 KV on GPU trunk: no device gather, logits match CPU int8" {
+    // local guard for the stacked pf gather: int8 prefill must stay CPU-attention
+    // (as.k empty) and produce the CPU int8 logits, never read BF16 rows.
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 400);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    cpu.kv_codec = .int8;
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    var g = try mz.State.init(gpa, &model);
+    defer g.deinit();
+    g.kv_codec = .int8;
+    g.gpu = gpu;
+    g.trunk = dev;
+    g.prefill_chunk = 100;
+    const got = (try model.prefill(&g, toks, true, null)).?;
+    try testing.expect(dev.pfa == null);
+    for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    try testing.expect(!gpu.failed);
+}
+
 test "qprep: q's norm and rope on the GPU equal attn.prep's to the bit, gates copied" {
     const gpa = testing.allocator;
     const math = @import("math.zig");

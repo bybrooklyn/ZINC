@@ -170,7 +170,8 @@ test "decode with int8 KV on the GPU matches the CPU int8 step on the tiny model
     defer cpu.deinit();
     var gst = try t.run(.int8, true, got);
     defer gst.deinit();
-    if (t.dev.ad == null or t.dev.ad.?.cap == 0 or !t.dev.ad.?.i8) return error.SkipZigTest; // no mirror: CPU twin below still ran
+    // CUDA with a GPU: the mirror must be there (missing PTX was hidden as a skip)
+    try testing.expect(t.dev.ad != null and t.dev.ad.?.cap > 0 and t.dev.ad.?.i8);
     const worst = worstRel(want, got);
     std.debug.print("tiny decode, int8 KV, GPU attention vs CPU: worst logit error {e:.2}\n", .{worst});
     try testing.expect(worst < 5e-4);

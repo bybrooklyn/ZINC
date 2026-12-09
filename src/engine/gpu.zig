@@ -745,8 +745,6 @@ pub const Gpu = struct {
         const f = B.getFunc(self.mod, name) catch |e| {
             // ZINC_METAL=1 tests: a kernel not ported to MSL yet (docs/32 §3) skips, as no GPU does
             if (hal.metal and @import("builtin").is_test and e == error.PtxFuncNotFound) return error.SkipZigTest;
-            // CUDA-only kernels (the int8 mirror's): callers fall back cleanly
-            if (e == error.PtxFuncNotFound and (std.mem.eql(u8, std.mem.span(name), "k_attn_attend8") or std.mem.eql(u8, std.mem.span(name), "k_i8_rows"))) return error.SkipZigTest;
             return e;
         };
         prof.name(f, name);

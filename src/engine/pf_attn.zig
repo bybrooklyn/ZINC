@@ -14,6 +14,7 @@ const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
 const Config = @import("config.zig").Config;
 const AttnState = @import("attn.zig").AttnState;
+const State = @import("state.zig").State;
 const Rows = @import("../kv/pages.zig").Rows;
 const diag = @import("diag.zig");
 const Ptr = hal.DevPtr;
@@ -282,6 +283,11 @@ pub const PfAttn = struct {
     /// slot's copy if it is st's and holds what it needs, else a new one (or null, as init).
     /// Rows past p0, or whose last row changed (a rewind), go up again.
     pub fn take(slot: *?*PfAttn, gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, st: *const anyopaque, layers: anytype, p0: usize, cap: usize, n: usize, leave: u64) !?*PfAttn {
+        // this path gathers BF16 rows (kvUp as.k/as.v, kept by check); coded KV
+        // (int8/NVFP4, stacked prefill) must go through the CPU core instead.
+        // st is the caller's *State (prefill_dev passes it).
+        const sstate: *const State = @ptrCast(@alignCast(st));
+        if (sstate.kv_f32 or sstate.kv_codec != .bf16) return null;
         if (slot.*) |x| {
             if (x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu) {
                 x.check(layers, p0);

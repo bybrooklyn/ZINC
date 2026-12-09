@@ -540,6 +540,11 @@ fn countMcp(reg: *const tools.tool.Registry) usize {
 
 /// The memory governor over the PLE row caches, the slots and the experts if locked or floored.
 /// The adapter over the device step's expert cache (null: no cache, or it failed).
+/// Borrowing is opt-in (placement.fromEnv: any ZINC_MIRROR_BORROW but "0").
+fn mirrorBorrow() bool {
+    return engine.placement.want.fromEnv().borrow;
+}
+
 fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const engine.Model) ?*engine.xadapt.Adapt {
     const x = (dev orelse return null).xc orelse return null;
     var nres: usize = 0;
@@ -550,7 +555,8 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     engine.xadapt.active = a;
     hal.oom_hook = engine.xadapt.oomHook;
     @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;
-    if (engine.placement.want.fromEnv().borrow or std.c.getenv("ZINC_MIRROR_BORROW") != null) {
+    // borrowing is opt-in: ZINC_MIRROR_BORROW=1 only (=0 is off, placement.fromEnv)
+    if (mirrorBorrow()) {
         engine.xadapt.borrow = true;
         @import("../engine/attn_dev.zig").grant = engine.xadapt.mirrorGrant;
     }
@@ -603,6 +609,26 @@ test {
     _ = @import("serve_stop_test.zig");
     _ = @import("serve_conv_test.zig");
     _ = @import("serve_prefix_test.zig");
+}
+
+test "mirror borrowing is opt-in: =0 off, =1 on, unset off" {
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const prev = std.c.getenv("ZINC_MIRROR_BORROW");
+    var prev_buf: [9]u8 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const prev_s: ?[]const u8 = if (prev) |p| std.mem.span(p)[0..@min(8, std.mem.span(p).len)] else null;
+    if (prev_s) |s| @memcpy(prev_buf[0..s.len], s);
+    defer _ = blk: {
+        if (prev_s != null) break :blk c_env.setenv("ZINC_MIRROR_BORROW", @as([*:0]const u8, @ptrCast(&prev_buf)), 1) else break :blk c_env.unsetenv("ZINC_MIRROR_BORROW");
+    };
+    _ = c_env.setenv("ZINC_MIRROR_BORROW", "0", 1);
+    try std.testing.expect(!mirrorBorrow());
+    _ = c_env.setenv("ZINC_MIRROR_BORROW", "1", 1);
+    try std.testing.expect(mirrorBorrow());
+    _ = c_env.unsetenv("ZINC_MIRROR_BORROW");
+    try std.testing.expect(!mirrorBorrow());
 }
 
 test "a bad flag is named, not a silent exit" {

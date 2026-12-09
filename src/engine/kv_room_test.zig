@@ -79,6 +79,22 @@ test "kv room: keep, switch past the threshold, or refuse" {
     try testing.expectEqual(@as(?usize, null), kv_room.parseAfter("x"));
 }
 
+test "kv room: an int8 state is costed at int8 bytes, not NVFP4" {
+    // int8 a token (hd 256) is 1152 vs NVFP4 592 and BF16 2048 (kv_test); faking
+    // NVFP4 cost for an int8 state admits a request that does not fit.
+    var n: kv_room.Need = .{ .held = 0, .total = 1000, .codec = .int8, .bf16_tok = 2048, .nv_tok = 592, .i8_tok = 1152, .key_tok = 0, .avail = 1000 * 1152, .after = 500, .margin = 0 };
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.decide(n));
+    n.avail = 1000 * 1152 - 1; // fits only at the (wrong, smaller) NVFP4 cost
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.decide(n));
+    // untracked (i8_tok = 0) keeps the old NVFP4 fallback for old callers
+    n.i8_tok = 0;
+    n.avail = 1000 * 592;
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.decide(n));
+    // --kv f32 is refused, not silently BF16
+    try testing.expectEqual(@as(?KvCodec, null), kv_room.codecOf("f32"));
+    try testing.expectEqual(@as(?KvCodec, .int8), kv_room.codecOf("int8"));
+}
+
 test "kv room: BF16 KV re-encoded mid-conversation keeps logits close" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;

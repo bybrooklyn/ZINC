@@ -31,12 +31,12 @@ pub fn parseAfter(v: []const u8) ?usize {
     return std.fmt.parseInt(usize, v, 10) catch null;
 }
 
-/// --kv int8 (ZINC_KV=int8): start in int8 KV. --kv bf16|nvfp4|f32 switch too.
+/// --kv int8 (ZINC_KV=int8): start in int8 KV; bf16|nvfp4 too. Anything else (incl.
+/// f32: no caller sets kv_f32 from --kv) is refused by returning null.
 pub fn codecOf(v: []const u8) ?KvCodec {
     if (std.mem.eql(u8, v, "int8")) return .int8;
     if (std.mem.eql(u8, v, "nvfp4")) return .nvfp4;
     if (std.mem.eql(u8, v, "bf16")) return .bf16;
-    if (std.mem.eql(u8, v, "f32")) return .bf16; // kv_f32 is set by callers that need it
     return null;
 }
 
@@ -63,6 +63,7 @@ pub const Need = struct {
     codec: KvCodec,
     bf16_tok: usize,
     nv_tok: usize,
+    i8_tok: usize = 0, // int8 bytes a token (0: untracked, costed as NVFP4)
     key_tok: usize, // index keys a token (codec-free)
     avail: ?u64,
     after: usize = 131072,
@@ -105,7 +106,11 @@ fn refuse(n: Need, tok: usize, freed: u64) error{ContextTooLargeForMemory} {
 
 pub fn decide(n: Need) error{ContextTooLargeForMemory}!Choice {
     last_fit = null;
-    const cur = if (n.codec == .bf16) n.bf16_tok else n.nv_tok;
+    const cur = switch (n.codec) {
+        .bf16 => n.bf16_tok,
+        .nvfp4 => n.nv_tok,
+        .int8 => if (n.i8_tok > 0) n.i8_tok else n.nv_tok,
+    };
     const freed: u64 = if (n.codec == .bf16) @as(u64, n.held) * (n.bf16_tok -| n.nv_tok) else 0;
     // BF16 first: a request that fits in BF16 stays exact, past `after` or not
     // (NVFP4 loses the GPU prefill-attention path, prefill_dev.zig). Once BF16
@@ -147,6 +152,7 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
         .codec = st.kv_codec,
         .bf16_tok = tokenBytes(model, .bf16),
         .nv_tok = tokenBytes(model, .nvfp4),
+        .i8_tok = if (model.cfg.head_dim % int8kv.blk == 0) tokenBytes(model, .int8) else 0,
         .key_tok = groupBytes(model) / @max(1, model.cfg.idx_group),
         .avail = free,
         .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),

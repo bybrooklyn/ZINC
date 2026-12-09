@@ -174,7 +174,10 @@ pub const AttnDev = struct {
         errdefer a.free();
         a.layers = try gpa.alloc(?Layer, n_layers);
         @memset(a.layers, null);
-        for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine", "k_attn_prepq", "k_attn_score8", "k_attn_attend4", "k_attn_key8", "k_attn_attend8" }) |*f, n| f.* = gpu.func(n) catch if (std.mem.eql(u8, std.mem.span(n), "k_attn_attend8")) null else return error.PtxFuncNotFound;
+        // k_attn_attend8 is CUDA-only (no Vulkan twin): null elsewhere; int8 readiness
+        // already refuses those backends, so it is never launched there.
+        const i8_ok = !hal.vulkan() and !hal.metal;
+        for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine", "k_attn_prepq", "k_attn_score8", "k_attn_attend4", "k_attn_key8", "k_attn_attend8" }) |*f, n| f.* = gpu.func(n) catch |e| if (!i8_ok and std.mem.eql(u8, std.mem.span(n), "k_attn_attend8")) null else return e;
         a.combine_q = try gpu.func("k_attn_combine_q");
         for (&a.g2, [_][*:0]const u8{ "k_attn_score2", "k_attn_score2_8", "k_attn_topl", "k_attn_topf" }) |*f, n| f.* = gpu.func(n) catch null;
         a.meta = try gpu.allocF32(4 + 2 * m.rot);
@@ -281,7 +284,7 @@ pub const AttnDev = struct {
         const nv4 = st.kv_codec == .nvfp4;
         const is_i8 = st.kv_codec == .int8;
         if (nv4 and a.m.hd % nvfp4.blk != 0) return false;
-        if (is_i8 and (a.m.hd % int8kv.blk != 0 or hal.vulkan() or hal.metal)) return false;
+        if (is_i8 and (a.m.hd % int8kv.blk != 0 or hal.vulkan() or hal.metal or a.f[9] == null)) return false;
         if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap and a.nv4 == nv4 and a.i8 == is_i8 and !a.needLong(st.pos + n)) return true;
         // an int8 mirror on a backend without the kernels: the CPU core, cleanly
         if (is_i8 and (hal.vulkan() or hal.metal)) return false;

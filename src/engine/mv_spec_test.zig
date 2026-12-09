@@ -6,6 +6,15 @@ const spec = @import("mv_spec.zig");
 const descr = @import("descr.zig");
 const sf = @import("../pack/safetensors.zig");
 
+test "int8 mirror kernels are in both PTX builds" {
+    // the branch claimed regenerated PTX while these were absent (null launched)
+    inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
+        for ([_][]const u8{ ".entry k_attn_attend8(", ".entry k_i8_rows(", ".entry k_attn_prepq(" }) |name| {
+            try testing.expect(std.mem.indexOf(u8, ptx, name) != null);
+        }
+    }
+}
+
 test "every descriptor width has its kernels in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
         inline for (descr.all) |d| inline for (comptime d.widths()) |w| {
