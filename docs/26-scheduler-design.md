@@ -355,7 +355,23 @@ B's trunk, then B's while the GPU runs A's next layer. Same per-row math as a ba
 tests match each stream alone. A PLE layer or the CPU attention core waits for the queue (no
 overlap in that layer); deferral rounds run batched. `zn bench step streams` (synthetic,
 loaded box): two streams 1.68-1.77 ms a token ping-ponged against 2.37-2.50 batched (+40%),
-1.78-2.00 for one stream alone. The real model is not measured yet.
+1.78-2.00 for one stream alone.
+
+*Measured 2026-12-08, real model* (`tools/loadgen.py` against `zn serve --sessions 8`, 128 tokens
+each, greedy, lookup drafts, no MTP; 2 servers x 2 reps per cell; box shared, load 4-10, so one
+stream alone swung 61-94 tok/s between runs). Aggregate tok/s, median of 4:
+
+| Streams | Lockstep | Ping-pong |
+|---|---|---|
+| 1 | 69 | 78 |
+| 2 | 69 | 82 |
+| 4 | 76 | 85 |
+| 8 | 79 | 88 |
+
+Lockstep batching does not scale: expert bytes grow n-fold (8 streams x 8 experts of 256 overlap
+~11%), so the CPU's DRAM reads (~54 GB/s, 8 ms a token) set the ceiling near 125 tok/s total,
+and the runs reach ~65-70% of it. Ping-pong adds +10-20% at n >= 2 (it hides the GPU half, not
+the DRAM reads); hundreds of tok/s total need fewer expert bytes a token, not more overlap.
 
 ### 6.1.1 What overlaps inside one token, exactly
 
