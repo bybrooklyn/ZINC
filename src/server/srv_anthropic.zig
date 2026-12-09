@@ -102,6 +102,13 @@ pub const Out = struct {
 
     const Cite = struct { type: []const u8 = "web_search_result_location", url: []const u8, title: []const u8, encrypted_index: []const u8, cited_text: []const u8 };
 
+    /// The longest prefix of `s` of at most `max` bytes that ends on a UTF-8 character boundary.
+    fn utf8Prefix(s: []const u8, max: usize) usize {
+        var n = @min(s.len, max);
+        while (n > 0 and n < s.len and (s[n] & 0xC0) == 0x80) n -= 1;
+        return n;
+    }
+
     /// The search results the text cites as [n].
     fn citations(o: *Out, t: []const u8) ![]const Cite {
         var out: std.ArrayList(Cite) = .empty;
@@ -115,7 +122,7 @@ pub const Out = struct {
             for (o.sources.items) |s| if (s.n == n) {
                 try seen.append(o.a(), n);
                 const idx = try srv.seal(o.a(), t[i..e]);
-                try out.append(o.a(), .{ .url = s.url, .title = s.title, .encrypted_index = idx, .cited_text = s.title[0..@min(s.title.len, 150)] });
+                try out.append(o.a(), .{ .url = s.url, .title = s.title, .encrypted_index = idx, .cited_text = s.title[0..utf8Prefix(s.title, 150)] });
                 break;
             };
         }
@@ -270,4 +277,23 @@ test "citations name the cited search results; a fetch result carries the page a
     try std.testing.expect(std.mem.indexOf(u8, r, "\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_t9\",\"content\":{\"type\":\"web_fetch_result\",\"url\":\"https://a.org/\",\"content\":{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"[3] Page\\n\\nbody\"},\"title\":\"Page\"},\"retrieved_at\":\"20") != null);
     const e = try o.result(.{ .id = "t8", .name = "fetch_url", .args = .null, .ok = false, .summary = "url_not_allowed", .ms = 0, .preview = "" });
     try std.testing.expect(std.mem.indexOf(u8, e, "\"error_code\":\"url_not_allowed\"") != null);
+}
+
+test "citations: a long title is cut on a UTF-8 boundary" {
+    var o = Out.init(std.testing.allocator, -1, false);
+    defer o.deinit();
+    // 149 ASCII bytes, then "é" (2 bytes: 0xC3 0xA9) spanning bytes 149..150, then more text.
+    var buf: [200]u8 = undefined;
+    const tail = " and more text after the accent";
+    @memset(buf[0..149], 'a');
+    @memcpy(buf[149..151], "é");
+    @memcpy(buf[151 .. 151 + tail.len], tail);
+    const title = buf[0 .. 151 + tail.len];
+    try std.testing.expect(title.len > 150);
+    try o.sources.append(o.a(), .{ .n = 1, .title = title, .url = "https://example.org/" });
+    const cites = try o.citations("x [1]");
+    try std.testing.expectEqual(@as(usize, 1), cites.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cites[0].cited_text));
+    try std.testing.expect(cites[0].cited_text.len <= 150);
+    try std.testing.expect(std.mem.startsWith(u8, title, cites[0].cited_text));
 }
