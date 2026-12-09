@@ -27,18 +27,26 @@ Expert quality: KL 0.0675 against BF16 (GPTQ + rotation, ~3.5 bits). Details and
 
 ## Targets
 
-Where the work in progress should take it. Bold on purpose, with the reasons. Each row gets a measured number when its work lands.
+Where the work in progress should take it. Each row gets a measured number when its work lands.
 
-A token takes about 19 ms today: about 7 ms for the GPU to read the trunk, about 7 ms for the CPU to read 8 experts a layer from RAM, and 4-5 ms of handing work between them. Every part has someone working on it, and the gains multiply.
+| | today | target |
+|---|---|---|
+| Decode | 80+ tok/s | 100-140 tok/s |
+| Decode, code, with MTP | 80+ tok/s | 160-220 tok/s |
+| Prefill, 8K tokens | ~2,000 tok/s | 5,000-8,000 tok/s |
+| 16 GB RAM PC | runs, `--lite` | faster |
 
-| | today | target | this hardware's limit | how |
-|---|---|---|---|---|
-| Decode | 80+ tok/s | 100-140 tok/s | ~200 tok/s | A 4-bit trunk halves the GPU's read and frees VRAM. The freed VRAM holds more experts (replays of real routing hit 69% with a 3.1 GB cache), so most expert reads move from RAM to the GPU. Tighter experts and one GPU graph a token do the rest. The limit is reading even a 4-bit trunk once a token. |
-| Decode, prose, with MTP | 80+ tok/s | 110-150 tok/s | | Prose drafts land 1.8 tokens a round. |
-| Decode, code and math, with MTP | 80+ tok/s | 160-220 tok/s | | Drafts already get 3.3-3.5 tokens accepted a round, and one trunk read checks all of them. The draft head costs 9.8 ms and has to get under 1 ms. |
-| Prefill, 8K tokens | ~2,000 tok/s | 5,000-8,000 tok/s | ~15,000 tok/s | Chunks of up to 16K tokens, attention on the GPU, int8 tensor cores. The new kernels already do 1,900-3,100 tok/s in synthetic tests with small chunks. The limit is the tensor cores. |
-| First token after a 32K prompt | ~2 min | 4-7 s | | The same fix. |
-| A 16 GB RAM machine | does not fit | runs, slower | | `--lite` keeps the busiest experts in 8 GB of RAM and reads the rest from the SSD. |
+<details>
+<summary>How, and this hardware's limits</summary>
+
+A token is the GPU reading the trunk, the CPU reading 8 experts a layer from RAM, and the handoffs between them. Every part has someone working on it, and the gains multiply.
+
+- **Decode** (limit ~200 tok/s). A 4-bit trunk halves the GPU's read and frees VRAM. The freed VRAM holds more experts (replays of real routing hit 69% with a 3.1 GB cache), so most expert reads move from RAM to the GPU. Tighter experts and one GPU graph a token do the rest. The limit is reading even a 4-bit trunk once a token.
+- **MTP.** Drafts get 3.3-3.5 tokens accepted a round on code and math, 1.8 on prose, and one trunk read checks all of them. The draft head costs 9.8 ms and has to get under 1 ms.
+- **Prefill** (limit ~15,000 tok/s). Chunks of up to 16K tokens, attention on the GPU, int8 tensor cores. The new kernels already do 1,900-3,100 tok/s in synthetic tests with small chunks. The limit is the tensor cores. Prefill is also the wait for the first token: a 32K prompt at 2,000 tok/s is about 16 s, and the target is 4-7 s.
+- **`--lite`** keeps the busiest experts in 8 GB of RAM and reads the rest from the SSD.
+
+</details>
 
 ## Run it
 
