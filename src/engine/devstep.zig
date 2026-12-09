@@ -355,7 +355,7 @@ pub const Dev = struct {
     pub fn push(d: *Dev, st: *const State) !void {
         // the PLE rings stay host-authoritative until a GPU PLE step uploads them: another
         // state's resident rings come back first, this state's go stale-by-design (dropped)
-        if (d.ple_state) |old| if (old != st) try d.plePull(old);
+        if (d.ple_state) |old| if (!pleIs(old, @constCast(st))) try d.plePull(old);
         d.pleInvalidate(@constCast(st));
         if (d.ad) |a| {
             a.stale = true;
@@ -383,8 +383,19 @@ pub const Dev = struct {
     /// The resident PLE rings (ple_state's) back to their host buffers; a no-op for any
     /// other state (its host rings are current). Call before anything reads a host ring:
     /// snapshots, multi-row rounds, prefills and host steps (ple.zig step, prefill uses).
+    /// a and b are the same state (a State copied by value keeps its ring buffers).
+    fn pleIs(a: *State, b: *State) bool {
+        if (a == b) return true;
+        if (a.layers.len != b.layers.len) return false;
+        for (a.layers, b.layers) |*la, *lb| {
+            if (la.ple) |pa| if (lb.ple) |pb| return pa.ring.ptr == pb.ring.ptr;
+        }
+        return false;
+    }
+
     pub fn plePull(d: *Dev, st: *State) !void {
-        if (d.ple_state != st) return;
+        const cur = d.ple_state orelse return;
+        if (!pleIs(cur, st)) return;
         d.ple_state = null; // the host is authoritative again, even if a copy below fails
         for (st.layers, d.pledev) |*ls, pd| {
             if (ls.ple) |*ps| if (pd) |p| try d.gpu.get(ps.ring, p.ring);
@@ -394,7 +405,9 @@ pub const Dev = struct {
     /// Drop st's claim on the resident rings without copying: the host was just rewritten
     /// (a reset, a snapshot restore), so the device rings are stale.
     pub fn pleInvalidate(d: *Dev, st: *State) void {
-        if (d.ple_state == st) d.ple_state = null;
+        if (d.ple_state) |cur| if (pleIs(cur, st)) {
+            d.ple_state = null;
+        };
     }
 
     /// Layer li's PLE buffers, made once (weights up, ring zeroed: the copy in on sync-in).
@@ -453,7 +466,7 @@ pub const Dev = struct {
             d.ple_off = true;
             return false;
         };
-        if (d.ple_state != st) { // sync this state's rings in (another's come back first)
+        if (d.ple_state == null or !pleIs(d.ple_state.?, st)) { // sync this state's rings in
             if (d.ple_state) |old| try d.plePull(old);
             try gpu.put(pd.ring, ps.ring);
             d.ple_state = st;

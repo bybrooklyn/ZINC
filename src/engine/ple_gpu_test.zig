@@ -6,6 +6,10 @@ const testing = std.testing;
 const Gpu = @import("gpu.zig").Gpu;
 const ple = @import("ple.zig");
 const Config = @import("config.zig").Config;
+const model_zig = @import("model.zig");
+const offload = @import("offload.zig");
+const tiny = @import("testdata.zig");
+const devstep = @import("devstep.zig");
 
 const H = 2048;
 const hc = 4;
@@ -126,4 +130,101 @@ test "ple_core on the GPU matches the CPU core over 12 tokens" {
         try testing.expect(err_r < tol);
     }
     std.debug.print("ple_core worst max rel err over {d} tokens: {e:.3}\n", .{ n_tokens, worst });
+}
+
+/// The tiny model, its weights in VRAM and the device trunk (as attn_dev_test's Tiny).
+const Tiny = struct {
+    ckpt: model_zig.Checkpoint,
+    model: model_zig.Model,
+    gpu: *Gpu,
+    dev: *devstep.Dev,
+
+    fn init(t: *Tiny) !void {
+        const gpa = testing.allocator;
+        t.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+        errdefer t.gpu.deinit();
+        t.ckpt = model_zig.Checkpoint.init(gpa);
+        errdefer t.ckpt.deinit();
+        try t.ckpt.addSafetensors(tiny.model);
+        t.model = try model_zig.Model.init(gpa, &t.ckpt, tiny.config);
+        errdefer t.model.deinit();
+        _ = try offload.upload(t.gpu, &t.model, .{ .reserve = 0 });
+        t.dev = try devstep.Dev.init(gpa, t.gpu, &t.model);
+    }
+
+    fn deinit(t: *Tiny) void {
+        t.dev.deinit();
+        t.model.deinit();
+        t.ckpt.deinit();
+        t.gpu.deinit();
+    }
+
+    /// 16 autoregressive steps on a fresh state (each token the argmax of the last logits),
+    /// with the GPU PLE path on or off; chosen tokens and logits out. st stays at the
+    /// caller's address (a returned copy would dangle the trunk's resident-state pointer).
+    fn run(t: *Tiny, on: bool, toks: []u32, logits: []f32, st: *model_zig.State) !void {
+        st.* = try model_zig.State.init(testing.allocator, &t.model);
+        errdefer st.deinit();
+        st.gpu = t.gpu;
+        devstep.ple_gpu = on;
+        try t.dev.push(st);
+        st.dev = t.dev;
+        const V = t.model.cfg.vocab_size;
+        var tok: u32 = 3;
+        for (0..16) |i| {
+            const lg = (try t.model.step(st, tok, true)).?[0..V];
+            @memcpy(logits[i * V ..][0..V], lg);
+            var best: usize = 0;
+            for (lg, 0..) |v, j| if (v > lg[best]) {
+                best = j;
+            };
+            tok = @intCast(best);
+            toks[i] = tok;
+        }
+    }
+};
+
+test "decode on the GPU with the PLE core there matches the CPU round trip over 16 tokens" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer devstep.ple_gpu = false;
+    const V = t.model.cfg.vocab_size;
+    const want_toks = try gpa.alloc(u32, 16);
+    defer gpa.free(want_toks);
+    const got_toks = try gpa.alloc(u32, 16);
+    defer gpa.free(got_toks);
+    const want = try gpa.alloc(f32, 16 * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, 16 * V);
+    defer gpa.free(got);
+    var cpu: model_zig.State = undefined;
+    try t.run(false, want_toks, want, &cpu);
+    defer cpu.deinit();
+    var gst: model_zig.State = undefined;
+    try t.run(true, got_toks, got, &gst);
+    defer gst.deinit();
+    // the GPU PLE path ran (its buffers were made) and the rings came back with pull
+    var saw_ple = false;
+    for (t.model.layers, t.dev.pledev) |*l, pd| if (l.ple != null) {
+        saw_ple = true;
+        try testing.expect(pd != null);
+    };
+    try testing.expect(saw_ple);
+    try t.dev.pull(&gst);
+    try testing.expectEqualSlices(u32, want_toks, got_toks);
+    var worst: f32 = 0;
+    for (want, got) |w, g| worst = @max(worst, @abs(g - w) / (1 + @abs(w)));
+    std.debug.print("ple_gpu decode: worst logit rel err {e:.3}, tokens {any}\n", .{ worst, got_toks });
+    try testing.expect(worst < 1e-4);
+    for (cpu.layers, gst.layers) |*la, *lb| {
+        const pa = la.ple orelse continue;
+        const pb = lb.ple.?;
+        try testing.expectEqualSlices(u32, pa.hist, pb.hist);
+        try testing.expectEqual(pa.next, pb.next);
+        var w: f32 = 0;
+        for (pa.ring, pb.ring) |x, y| w = @max(w, @abs(y - x) / (1 + @abs(x)));
+        try testing.expect(w < 1e-4);
+    }
 }
