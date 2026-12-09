@@ -165,9 +165,12 @@ test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU pre
     const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
     defer gpa.free(want);
     defer PfAttn.max_slots = null;
+    const pd = @import("prefill_dev.zig");
+    defer pd.pin = null;
     const refills0 = PfAttn.refills;
     for ([_]usize{ 1024, 2048, 4096, 1024 }, 0..) |chunk, i| {
         PfAttn.max_slots = if (i == 3) 1 else null; // last: one K/V slot, the layers take turns
+        pd.pin = chunk;
         var g = try mz.State.init(gpa, &model);
         defer g.deinit();
         g.gpu = gpu;

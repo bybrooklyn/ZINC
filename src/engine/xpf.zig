@@ -556,7 +556,7 @@ pub const XPf = struct {
     }
 
     /// The cost model's rates, the CPU's scaled by its measured time.
-    fn rates(x: *const XPf) xcost.Cost {
+    pub fn rates(x: *const XPf) xcost.Cost {
         var c = x.cost;
         c.slot_us *= x.cpu_k;
         c.read_us *= x.cpu_k;

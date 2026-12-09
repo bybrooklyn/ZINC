@@ -15,6 +15,7 @@ const hyper = @import("hyper.zig");
 const attn = @import("attn.zig");
 const moe = @import("moe.zig");
 const xpf = @import("xpf.zig");
+const xc = @import("xpf_cost.zig");
 const PfAttn = @import("pf_attn.zig").PfAttn;
 const ttft = @import("ttft.zig");
 const pp = @import("pf_prof.zig");
@@ -175,7 +176,21 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
     if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
     const b = &d.pf;
-    var per = chunkFor(m, st, d, tokens.len, @max(1, per_in));
+    const plan = chunkPlan(m, st, d, tokens.len, @max(1, per_in), gpu.lendable(m.lm_head));
+    var per = plan.per;
+    // the lm_head's VRAM to the expert ring for the prompt (its bytes wait on the host; back
+    // before the logits, at the same address): a longer chunk fits beside the trunk
+    const t_lend = ttft.now();
+    var lent: ?@import("gpu.zig").Gpu.Lent = if (plan.lend) gpu.lend(m.lm_head) catch null else null;
+    const lend_ns = ttft.now() - t_lend;
+    if (lent) |l| xpf.lent = .{ .dev = l.dev, .bytes = l.host.len };
+    defer if (lent) |l| { // (an error: the streamer released first, below)
+        xpf.lent = null;
+        gpu.restore(l) catch {
+            gpu.failed = true;
+            std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
+        };
+    };
     // the chunk's VRAM before any chunk runs (so none fails halfway, its state half-advanced),
     // halved while short (another process, the desktop); none at all: the caller's host path
     while (true) {
@@ -212,7 +227,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // attention first: it takes more off the CPU than the streamed experts
     const ahead = st.pf_ahead;
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
-    const leave = if (xpf.Opts.fromEnv()) |o| (if (@min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamBytes(c, @min(tokens.len, per)) else 0) else 0;
+    const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0) else 0) else 0;
     // decode's expert cache (serve) gives back what attention's K/V and the ring want
     if (hal.oom_hook) |h| if (tokens.len >= 1024) {
         var n_attn: usize = 0;
@@ -229,7 +244,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const stage = if (pfa) |x| x.staged() else null; // pinned: attention in two parts (attnParts)
     const psel = stage orelse try arena.allocator().alloc(u32, @min(tokens.len, per) * kb);
     const tab = try arena.allocator().alloc(f32, @min(tokens.len, per) * c.rotary_dim); // qprep's rope
-    const xp = streamer(m, st, d, @min(tokens.len, per));
+    const xp = if (plan.stream) streamer(m, st, d, @min(tokens.len, per)) else null;
     defer if (xp) |x| x.release(); // its VRAM back to decode
     var warm: @import("ple_warm.zig").Warm = undefined;
     const warming = warm.begin(m, st, tokens, per);
@@ -237,7 +252,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var done: usize = 0;
     ttft.add(.setup, t_setup);
     ttft.note(0, 0, (tokens.len + per - 1) / per, if (xp != null and tokens.len >= xp.?.min_tokens) "GPU trunk, streamed experts" else "GPU trunk, CPU experts");
-    if (ttft.on()) std.debug.print("prefill: {d} tokens in chunks of {d} (asked {d}), VRAM free {d} MB, attention {s}, streamer {d} slots\n", .{ tokens.len, per, per_in, gpu.freeVram() >> 20, if (pfa != null) "GPU" else "CPU", if (xp) |x| x.R else 0 });
+    if (ttft.on()) std.debug.print("prefill: {d} tokens in chunks of {d} (asked {d}), VRAM free {d} MB, attention {s}, experts {s}, streamer {d} slots{s}, lm_head lent {d} MB ({d} ms down)\n", .{ tokens.len, per, per_in, gpu.freeVram() >> 20, if (pfa != null) "GPU" else "CPU", if (plan.stream) "streamed" else "on the CPU (planned)", if (xp) |x| x.R else 0, if (xp) |x| (if (x.carve) " in the lm_head's VRAM" else "") else "", if (lent) |l| l.host.len >> 20 else 0, lend_ns / 1_000_000 });
     while (done < tokens.len) {
         if (warming) warm.advance(done);
         const t_chunk = ttft.now();
@@ -252,7 +267,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
-        const on_gpu = if (xp) |x| n >= x.min_tokens and try x.begin(n) else false;
+        // (a short tail whose copy would cost more than the CPU's experts: on the CPU)
+        const on_gpu = if (xp) |x| n >= x.min_tokens and streamPays(d, c, n) and try x.begin(n) else false;
         if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d}\n", .{ done, n, if (on_gpu) xp.?.eg else 0, E });
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
@@ -354,6 +370,14 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     }
     const t_fin = ttft.now();
     defer ttft.add(.finish, t_fin);
+    if (lent) |l| { // the streamer's writes done first (release syncs its streams)
+        if (xp) |x| x.release();
+        lent = null;
+        xpf.lent = null;
+        const t0 = ttft.now();
+        try gpu.restore(l);
+        if (ttft.on()) std.debug.print("prefill: lm_head back in VRAM in {d} ms\n", .{(ttft.now() - t0) / 1_000_000});
+    }
     try d.pull(st);
 }
 
@@ -411,6 +435,8 @@ fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize,
     }
 }
 
+/// Tests: tokens a chunk, as ZINC_PREFILL_CHUNK.
+pub var pin: ?usize = null;
 /// ZINC_PF_SPLIT=0: attention's groups and GPU work in one part (A/B).
 var split_off = false;
 /// ZINC_PF_GSEL=0: attention's groups picked on the CPU (A/B).
@@ -504,17 +530,65 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     pp.mark(.xsum);
 }
 
-/// Tokens a chunk: ZINC_PREFILL_CHUNK, else the caller's, raised (768 to 4096) for a long
-/// prompt whose experts stream to the GPU when VRAM holds the bigger buffers beside a
-/// layer's ring and attention's K/V. A layer's expert copy (~13 ms) costs the same whatever
-/// the chunk's length, so bigger chunks pay it fewer times (zn bench prefill: CPU experts
-/// also drop from 24 to 17 us a token at 512 -> 2048). Beside a bf16 trunk on 8 GB
-/// (~1.3 GB left) that fits ~1024 with a layer of ring; 2 layers and 600 MB fit none.
-/// Attention is counted at one K/V slot: a longer chunk saves more than re-sent K/V costs.
-fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize) usize {
-    if (std.c.getenv("ZINC_PREFILL_CHUNK")) |v| return @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch per);
-    if (per < 256 or n_tok <= per or d.xpf_off or st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts) return per;
-    if (xpf.Opts.fromEnv() == null) return per;
+/// A prompt's chunks: tokens each, whether the routed experts may stream to the GPU, and
+/// whether the lm_head's VRAM is lent to the streamer meanwhile.
+pub const Plan = struct { per: usize, stream: bool = true, lend: bool = false };
+
+/// Modelled ms of a layer of a chunk of n (xpf_cost.zig at the streamer's rates, its CPU's
+/// calibrated by the shares it ran): the experts streamed at the GPU share it would pick, or
+/// all on the CPU; routing uniform (the plan comes before any chunk's).
+fn layerMs(d: *const Dev, c: anytype, n: usize, stream: bool) f64 {
+    const E = c.num_experts;
+    if (E > 1024 or n == 0) return 0;
+    const k = if (d.xpf) |x| x.rates() else xc.Cost.fromEnv();
+    const s = xc.Shape.of(E, c.top_k, c.hidden_size, c.moe_inter, expertBytes(c));
+    var u: [1024]f32 = undefined;
+    var id: [1024]u16 = undefined;
+    @memset(u[0..E], 1 / @as(f32, @floatFromInt(E)));
+    for (id[0..E], 0..) |*v, e| v.* = @intCast(e);
+    if (!stream) return xc.layerMs(k, s, u[0..E], n, 0, 0);
+    const pe = @max(1, @min(E, if (xpf.Opts.fromEnv()) |o| o.piece else 32));
+    const eg = xc.pick(k, s, u[0..E], id[0..E], n, pe, .id);
+    return xc.layerMs(k, s, u[0..E], n, eg, xc.runsOf(id[0..E], eg, pe));
+}
+
+/// Modelled ms of a prompt of n_tok in chunks of per, every layer.
+fn promptMs(d: *const Dev, c: anytype, n_tok: usize, per: usize, layers: usize, stream: bool) f64 {
+    var ms = @as(f64, @floatFromInt(n_tok / per)) * layerMs(d, c, per, stream);
+    if (n_tok % per > 0) ms += layerMs(d, c, n_tok % per, stream);
+    return ms * @as(f64, @floatFromInt(layers));
+}
+
+/// Whether a chunk of n streams its experts at less modelled time than the CPU takes them.
+fn streamPays(d: *const Dev, c: anytype, n: usize) bool {
+    return layerMs(d, c, n, true) < layerMs(d, c, n, false);
+}
+
+/// Bytes of a routed expert in the streamed formats (BP3 gate_up, Q4 down, their scales).
+fn expertBytes(c: anytype) usize {
+    const H = c.hidden_size;
+    const I = c.moe_inter;
+    return 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
+}
+
+/// Modelled ms of lending the lm_head (down and back up, pageable, ~10 GB/s each way).
+const lend_ms_per_gb: f64 = 200;
+
+/// The chunk plan: ZINC_PREFILL_CHUNK pins the tokens a chunk; else the caller's, raised
+/// (768 to 4096) when VRAM holds the bigger buffers beside attention's K/V (one slot: layers
+/// take turns) and the streamer's least (a layer of ring and its work buffers). Each way to
+/// run the prompt (experts streamed or on the CPU, the lm_head lent to the ring or not) gets
+/// its largest chunk; the least modelled time wins. ZINC_PF_LEND=0|1 and ZINC_XPF=0 pin
+/// those choices. `head`: bytes the lm_head would lend (0: none).
+fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize, head: usize) Plan {
+    const lend_env: ?bool = if (std.c.getenv("ZINC_PF_LEND")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else null;
+    const can_lend = head > 0 and (lend_env orelse true) and n_tok >= 1024;
+    const pinned: ?usize = if (std.c.getenv("ZINC_PREFILL_CHUNK")) |v| @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch per) else pin;
+    const hooks = st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts;
+    const opts = xpf.Opts.fromEnv();
+    const can_stream = !d.xpf_off and !hooks and opts != null;
+    if (pinned) |pc| return .{ .per = pc, .lend = can_stream and can_lend and (lend_env orelse (n_tok > pc)) };
+    if (per < 256 or n_tok <= per or hooks) return .{ .per = per };
     const c = &m.cfg;
     const H = c.hidden_size;
     var buf: usize = 0;
@@ -527,21 +601,50 @@ fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize
     // (with decode's expert cache: what it gives back on a refusal, hal.oom_hook)
     const cache = if (hal.oom_hook != null) if (@import("xadapt.zig").active) |a| a.x.heldBytes() else 0 else 0;
     const free = d.gpu.freeVram() + d.pf.cap * buf + held + cache;
-    for ([_]usize{ 4096, 3072, 2048, 1536, 1024, 768 }) |cand| {
-        // attention at its least (a slot of K/V: layers take turns sending theirs up)
-        const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
-        // (the streamer and attention each leave 300 MB free; 50 MB of slack)
-        if (cand > per and cand * tok + streamBytes(c, cand) + kv + (350 << 20) <= free) return @min(cand, n_tok);
+    const layers = m.layers.len;
+    // (none fits: the caller's chunk, the streamer and attention asking for themselves)
+    var best: Plan = .{ .per = per, .stream = can_stream };
+    var best_ms = std.math.inf(f64);
+    const cands = [_]usize{ 4096, 3072, 2048, 1536, 1024, 768 };
+    for ([_]bool{ true, false }) |stream| {
+        if (stream and !can_stream) continue;
+        for ([_]bool{ false, true }) |lend| {
+            if (lend and !(stream and can_lend)) continue;
+            const lent: usize = if (lend) head else 0;
+            for (0..cands.len + 1) |i| {
+                const cand = if (i < cands.len) cands[i] else per; // (the caller's last)
+                if (i < cands.len and cand <= per) continue;
+                // attention at its least (a slot of K/V: layers take turns sending theirs up)
+                const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
+                const xp = if (stream and cand >= opts.?.min_tokens) streamDriverBytes(c, cand, lent) else 0;
+                // (attention leaves 300 MB free; 50 MB of slack)
+                if (cand * tok + xp + kv + (350 << 20) > free) continue;
+                const n = @min(cand, n_tok);
+                var ms = promptMs(d, c, n_tok, n, layers, stream);
+                if (lend) ms += lend_ms_per_gb * @as(f64, @floatFromInt(head)) / 1e9;
+                if (ms < best_ms) {
+                    best_ms = ms;
+                    best = .{ .per = n, .stream = stream, .lend = lend };
+                }
+                break; // (the largest that fits)
+            }
+        }
     }
-    return per;
+    if (lend_env) |v| best.lend = v and best.stream and can_lend;
+    return best;
 }
 
-/// The expert streamer's least for chunks of n: a layer of ring and its work buffers.
-fn streamBytes(c: anytype, n: usize) u64 {
+/// VRAM the expert streamer asks the driver for, at chunks of n with `lent` bytes lent
+/// (xpf.acquire's carving: ring and work buffers there if they fit, else the ring alone):
+/// a layer of ring, its work buffers, and the 300 MB it leaves free.
+fn streamDriverBytes(c: anytype, n: usize, lent: usize) u64 {
     const H = c.hidden_size;
     const I = c.moe_inter;
-    const expert = 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
-    return c.num_experts * expert + n * (H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16));
+    const ring = c.num_experts * expertBytes(c);
+    const act = n * (H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16));
+    if (ring + act + 8 * 256 <= lent) return 0;
+    if (ring <= lent) return act + (300 << 20);
+    return ring + act + (300 << 20);
 }
 
 /// The expert streamer for chunks of up to `cap` tokens (made on first use), or null: the
