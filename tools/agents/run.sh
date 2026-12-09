@@ -103,7 +103,7 @@ run() {
     else
         echo "nothing committed (no message at $logs/$job.commit, or no change)"
     fi
-    git -C "$wt" diff origin/main --stat >"$traces/diffstat.txt" 2>/dev/null || true
+    git -C "$wt" diff origin/main...HEAD --stat >"$traces/diffstat.txt" 2>/dev/null || true
 }
 if [ "$fg" = 1 ]; then
     run 2>&1 | tee "$traces/run.log"
