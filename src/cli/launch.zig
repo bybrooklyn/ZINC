@@ -7,8 +7,9 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn setsid() c_int;
-extern "c" fn chdir(path: [*:0]const u8) c_int;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+extern "c" fn strerror(errnum: c_int) [*:0]const u8;
+extern "c" fn dprintf(fd: c_int, format: [*:0]const u8, ...) c_int;
 
 pub const zinc_model = http.model_id;
 pub const pi_model = "zinc/" ++ http.model_id;
@@ -81,7 +82,9 @@ pub const ServeSpawn = struct {
 /// Linux only when `systemd_run` is on PATH; plain otherwise (macOS included).
 pub fn serveSpawnArgv(a: std.mem.Allocator, exe: []const u8, port: u16, serve_args: []const []const u8, use_systemd: bool) ![]const []const u8 {
     var v: std.ArrayList([]const u8) = .empty;
-    if (use_systemd) try v.appendSlice(a, &.{ "systemd-run", "--user", "--scope", "-p", "MemoryMax=22G", "-p", "MemorySwapMax=0", "--" });
+    // --quiet: systemd-run's "Running as unit" line otherwise garbles the
+    // serve log (two writers, independent offsets).
+    if (use_systemd) try v.appendSlice(a, &.{ "systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=22G", "-p", "MemorySwapMax=0", "--" });
     try v.append(a, exe);
     try v.append(a, "serve");
     try v.append(a, "--port");
@@ -105,13 +108,22 @@ fn onPath(io: std.Io, a: std.mem.Allocator, name: []const u8) bool {
 pub fn systemdWanted(io: std.Io, a: std.mem.Allocator) bool {
     if (@import("builtin").os.tag != .linux) return false;
     if (std.c.getenv("ZINC_NO_SCOPE") != null) return false;
+    // systemd-run --user needs the user bus; without XDG_RUNTIME_DIR /
+    // DBUS_SESSION_BUS_ADDRESS it dies instantly ("Failed to connect to user
+    // scope bus ..."). Say so by going plain instead of failing.
+    if (std.c.getenv("XDG_RUNTIME_DIR") == null and std.c.getenv("DBUS_SESSION_BUS_ADDRESS") == null) return false;
     return onPath(io, a, "systemd-run");
 }
 
 /// The detached `zn serve` to start (log at ~/.zinc/serve.log).
 pub fn serveSpawn(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u16, serve_args: []const []const u8) !ServeSpawn {
+    // selfExe points into this stack buffer: dupe it, or the returned argv
+    // holds poisoned bytes and execvp fails before the child writes a byte.
     var eb: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = os_mod.selfExe(&eb) orelse "zn";
+    const exe = dupeExe: {
+        const got = os_mod.selfExe(&eb) orelse break :dupeExe try a.dupe(u8, "zn");
+        break :dupeExe try a.dupe(u8, got);
+    };
     const scoped = systemdWanted(io, a);
     return .{
         .argv = try serveSpawnArgv(a, exe, port, serve_args, scoped),
@@ -144,11 +156,20 @@ fn logTail(io: std.Io, a: std.mem.Allocator, path: []const u8, max: usize) []con
 fn spawnDetached(a: std.mem.Allocator, argv: []const []const u8, log_path: []const u8) !std.c.pid_t {
     const forked = std.c.fork();
     if (forked != 0) return if (forked > 0) forked else error.SpawnFailed;
-    // child: new session, log as stdout+stderr, detached from the terminal
+    // child: new session, log as stdout+stderr from the first byte, detached
+    // from the terminal. No chdir: the owner's cwd may hold relative paths in
+    // --serve-args (e.g. --model ./m) and selfExe is absolute anyway.
     _ = setsid();
-    _ = chdir("/");
-    const logp = a.dupeSentinel(u8, log_path, 0) catch std.c._exit(127);
-    const log = std.c.open(logp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true });
+    // Post-fork in a possibly multithreaded parent (the test runner, or zn
+    // after its io pool starts): the caller's allocator may hold a lock taken
+    // at fork, so allocate with the lock-free page allocator instead.
+    const pa = std.heap.page_allocator;
+    const logp = pa.dupeSentinel(u8, log_path, 0) catch std.c._exit(127);
+    // mode matters: O_CREAT without one made a 000 file the owner cannot read
+    // back, hiding every failure (the original empty-log bug). APPEND: under
+    // `systemd-run --scope` the grandchild writes through a fresh file
+    // description at offset 0, which would overwrite earlier lines.
+    const log = std.c.open(logp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
     if (log < 0) std.c._exit(127);
     _ = std.c.dup2(log, 1);
     _ = std.c.dup2(log, 2);
@@ -159,57 +180,109 @@ fn spawnDetached(a: std.mem.Allocator, argv: []const []const u8, log_path: []con
     }
     if (log > 2) _ = std.c.close(log);
     _ = unsetenv("ZINC_PARENT_PID");
-    const zargs = a.alloc([*:0]u8, argv.len + 1) catch std.c._exit(127);
-    for (argv, 0..) |x, i| zargs[i] = (a.dupeSentinel(u8, x, 0) catch std.c._exit(127)).ptr;
-    zargs[argv.len] = @constCast((try a.dupeSentinel(u8, "", 0)).ptr);
-    _ = execvp(zargs[0], @ptrCast(zargs.ptr));
+    const zargs = pa.alloc(?[*:0]u8, argv.len + 1) catch std.c._exit(127);
+    for (argv, 0..) |x, i| zargs[i] = (pa.dupeSentinel(u8, x, 0) catch std.c._exit(127)).ptr;
+    // must be NULL: pointing at "" adds a phantom empty argument that
+    // zn serve rejects as an unknown flag (the second launcher bug)
+    zargs[argv.len] = null;
+    _ = a; // the child uses the page allocator (see above); a is the parent's
+    _ = dprintf(2, "zn-serve: starting %s", zargs[0].?);
+    for (zargs[0..argv.len]) |z| _ = dprintf(2, " [%s]", z.?);
+    _ = dprintf(2, "\n");
+    _ = execvp(zargs[0].?, @ptrCast(zargs.ptr));
+    _ = dprintf(2, "zn-serve: execvp %s failed: %s\n", zargs[0].?, strerror(std.c._errno().*));
     std.c._exit(127);
     unreachable;
 }
 
-fn childExited(pid: std.c.pid_t) bool {
-    if (pid <= 0) return false;
+const ChildEnd = union(enum) { running, exited: u8, signaled: u8 };
+
+/// Reaps once and reports how the child ended (null while running).
+fn pollChild(pid: std.c.pid_t) ?ChildEnd {
+    if (pid <= 0) return ChildEnd{ .exited = 127 };
     var status: c_int = 0;
-    return std.c.waitpid(pid, &status, std.c.W.NOHANG) == pid;
+    if (std.c.waitpid(pid, &status, std.c.W.NOHANG) != pid) return null;
+    const s: u32 = @bitCast(status);
+    if (std.c.W.IFEXITED(s)) return .{ .exited = @intCast(std.c.W.EXITSTATUS(s)) };
+    if (std.c.W.IFSIGNALED(s)) return .{ .signaled = @intCast(s & 0x7f) }; // TERMSIG is a SIG enum here
+    return .{ .exited = 127 };
 }
 
-/// Start `zn serve` detached and wait for /health. False (with the log tail on
-/// `out`) when it never comes up: the caller must not exec the agent.
+fn childEndText(end: ChildEnd) []const u8 {
+    return switch (end) {
+        .running => "still running",
+        .exited => |c| if (c == 127) "exited 127 (exec failed, see log)" else "exited nonzero (see log)",
+        .signaled => |s| if (s == 9) "killed by SIGKILL (OOM?)" else "killed by a signal (see log)",
+    };
+}
+
+/// A scoped start that died on the user bus: the one retry-without-scope case.
+fn scopeBusFailure(tail: []const u8) bool {
+    return std.mem.indexOf(u8, tail, "Failed to connect to user") != null or
+        std.mem.indexOf(u8, tail, "Failed to connect to bus") != null or
+        std.mem.indexOf(u8, tail, "not defined (consider") != null;
+}
+
+/// Start `zn serve` detached and wait for /health. False (with the reason and
+/// the log tail on `out`) when it never comes up: the caller must not exec
+/// the agent. A systemd scope that dies on the user bus is retried plain
+/// once (no 22G cap then; said out loud).
 pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u16, serve_args: []const []const u8, out: *std.Io.Writer) !bool {
     if (serverAlive(a, port)) return true;
-    const ss = try serveSpawn(io, a, home, port, serve_args);
-    const dir = std.fs.path.dirname(ss.log_path) orelse ".zinc";
-    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-    try out.print("zn: starting Zinc", .{});
-    try out.flush();
-    const pid = spawnDetached(a, ss.argv, ss.log_path) catch {
-        try out.print("\nzn: could not start `zn serve` (see {s})\n", .{ss.log_path});
+    const dir0 = try std.fmt.allocPrint(a, "{s}/.zinc", .{home});
+    std.Io.Dir.cwd().createDirPath(io, dir0) catch {};
+    var attempt: u8 = 0;
+    while (attempt < 2) : (attempt += 1) {
+        // attempt 0: as decided (scoped when usable); attempt 1: plain retry
+        var eb: [std.fs.max_path_bytes]u8 = undefined;
+        const exe = exe_blk: {
+            const got = os_mod.selfExe(&eb) orelse break :exe_blk try a.dupe(u8, "zn");
+            break :exe_blk try a.dupe(u8, got);
+        };
+        const scoped = attempt == 0 and systemdWanted(io, a);
+        const argv = try serveSpawnArgv(a, exe, port, serve_args, scoped);
+        const log_path = try std.fmt.allocPrint(a, "{s}/.zinc/serve.log", .{home});
+        if (attempt > 0) try out.print("\nzn: systemd scope unusable; retrying plain (no 22G cap)\n", .{});
+        try out.print("zn: starting Zinc", .{});
         try out.flush();
-        return false;
-    };
-    const t0 = std.Io.Clock.awake.now(io);
-    var next_report: u64 = 5;
-    while (true) {
-        if (serverAlive(a, port)) {
-            const secs: u64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
-            try out.print(" ready in {d} s\n", .{secs});
+        const pid = spawnDetached(a, argv, log_path) catch {
+            try out.print("\nzn: could not start `zn serve` (see {s})\n", .{log_path});
             try out.flush();
-            return true;
-        }
-        const elapsed_s: u64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
-        if (childExited(pid) or elapsed_s >= start_timeout_s) {
-            try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d}. Last lines of {s}:\n{s}\n", .{ port, ss.log_path, logTail(io, a, ss.log_path, 2048) });
-            try out.flush();
-            if (!childExited(pid)) _ = kill(pid, 15);
             return false;
+        };
+        const t0 = std.Io.Clock.awake.now(io);
+        var next_report: u64 = 5;
+        while (true) {
+            if (serverAlive(a, port)) {
+                const secs: u64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
+                try out.print(" ready in {d} s\n", .{secs});
+                try out.flush();
+                return true;
+            }
+            const elapsed_s: u64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
+            if (pollChild(pid)) |end| {
+                const tail = logTail(io, a, log_path, 2048);
+                if (scoped and scopeBusFailure(tail)) break; // -> plain retry
+                try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} ({s}). Last lines of {s}:\n{s}\n", .{ port, childEndText(end), log_path, tail });
+                try out.flush();
+                return false;
+            }
+            if (elapsed_s >= start_timeout_s) {
+                _ = pollChild(pid); // reap state is final now either way
+                try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (still running; killing it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, start_timeout_s, log_path, logTail(io, a, log_path, 2048), port });
+                try out.flush();
+                _ = kill(pid, 15);
+                return false;
+            }
+            if (elapsed_s >= next_report) {
+                next_report = elapsed_s + 5;
+                try out.print("\rzn: starting Zinc… {d} s (log {s})\x1b[K", .{ elapsed_s, log_path });
+                try out.flush();
+            }
+            std.Io.sleep(io, .fromMilliseconds(250), .awake) catch {};
         }
-        if (elapsed_s >= next_report) {
-            next_report = elapsed_s + 5;
-            try out.print("\rzn: starting Zinc… {d} s (log {s})\x1b[K", .{ elapsed_s, ss.log_path });
-            try out.flush();
-        }
-        std.Io.sleep(io, .fromMilliseconds(250), .awake) catch {};
     }
+    return false;
 }
 
 pub fn splitServeArgs(args: []const []const u8) struct { rest: []const []const u8, serve: []const []const u8 } {
@@ -468,6 +541,57 @@ test "the opencode config is valid JSON with a zinc provider as the model" {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, cfg, .{});
     try std.testing.expectEqualStrings("zinc/" ++ http.model_id, v.object.get("model").?.string);
     try std.testing.expect(v.object.get("provider").?.object.get("zinc") != null);
+}
+
+test "spawnDetached: child stderr lands in a readable log from byte one; bad exe says why" {
+    if (os_mod.darwin) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    // a good child: its marker must be in the log, file mode readable
+    const log1 = try std.fmt.allocPrint(a, "{s}/ok.log", .{root});
+    const pid1 = try spawnDetached(a, &.{ "/bin/sh", "-c", "echo marker-out; echo marker-err >&2; exit 3" }, log1);
+    var end1: ?ChildEnd = null;
+    for (0..200) |_| {
+        if (pollChild(pid1)) |e| {
+            end1 = e;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    switch (end1 orelse return error.ChildStillRunning) {
+        .exited => |c| try std.testing.expectEqual(@as(u8, 3), c),
+        else => return error.TestUnexpectedResult,
+    }
+    const got1 = try std.Io.Dir.cwd().readFileAlloc(io, log1, a, .limited(1 << 16));
+    try std.testing.expect(std.mem.indexOf(u8, got1, "marker-err") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got1, "starting /bin/sh") != null);
+    // readability is proven by the read above (the old 000 log failed here)
+    try std.testing.expect(got1.len > 0);
+    // a missing exe: 127, and the log names the exec failure (was: silent)
+    const log2 = try std.fmt.allocPrint(a, "{s}/bad.log", .{root});
+    const pid2 = try spawnDetached(a, &.{"/nonexistent/zn-serve"}, log2);
+    var end2: ?ChildEnd = null;
+    for (0..200) |_| {
+        if (pollChild(pid2)) |e| {
+            end2 = e;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    switch (end2 orelse return error.ChildStillRunning) {
+        .exited => |c| try std.testing.expectEqual(@as(u8, 127), c),
+        else => return error.TestUnexpectedResult,
+    }
+    const got2 = try std.Io.Dir.cwd().readFileAlloc(io, log2, a, .limited(1 << 16));
+    try std.testing.expect(std.mem.indexOf(u8, got2, "execvp /nonexistent/zn-serve failed") != null);
+    try std.testing.expect(scopeBusFailure("Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using"));
+    try std.testing.expect(!scopeBusFailure("zn serve: no tokenizer.json"));
 }
 
 test "pi gets --model zinc/<model> unless the user gave one; claude env is complete" {
