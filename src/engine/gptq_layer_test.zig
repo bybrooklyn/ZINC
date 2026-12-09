@@ -170,6 +170,17 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     const kl_gptq = try meanKl(gpa, &model);
     try testing.expect(kl_gptq > 0 and kl_gptq < kl_rtn);
 
+    // two chunks into one file are the same bytes as a single run
+    const gc = try gpa.alloc(u8, l.fileBytes());
+    defer gpa.free(gc);
+    @memset(gc, 0);
+    var s5: xwrite.MemSink = .{ .bytes = gc };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 0, 2 } }, .{ .xfile = l }, &s5, null);
+    var s6: xwrite.MemSink = .{ .bytes = gc };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 2, c.numLayers() } }, .{ .xfile = l }, &s6, null);
+    try testing.expectEqualSlices(u8, gq, gc);
+    try testing.expectError(error.BadLayerRange, gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 0, c.numLayers() + 1 } }, .{ .xfile = l }, &s5, null));
+
     @memset(gq, 0);
     var s3: xwrite.MemSink = .{ .bytes = gq };
     const rt = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .refine = 2 }, .{ .xfile = l }, &s3, null);

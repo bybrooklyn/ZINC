@@ -53,6 +53,9 @@ pub const Options = struct {
     err_samples: usize = 32,
     /// Write the experts (off: only the error table).
     write: bool = true,
+    /// Quantize only layers [first, last): one chunk of a longer build, resumed into the
+    /// same file. The walk still runs the layers before them (they feed the later ones).
+    layers: ?[2]usize = null,
     /// The GPU-resident trunk for the walk (walk_dev.zig), or null: the CPU.
     dev: ?*@import("devstep.zig").Dev = null,
 };
@@ -525,12 +528,17 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     var tot: Totals = .{};
     const saved = st.collect;
     defer st.collect = saved;
-    for (0..m.layers.len) |li| {
+    const lo = if (o.layers) |r| r[0] else 0;
+    const hi = if (o.layers) |r| r[1] else m.layers.len;
+    if (lo > hi or hi > m.layers.len) return error.BadLayerRange;
+    for (0..hi) |li| {
         try shutdown.check();
-        st.collect = col.hook();
+        const mine = li >= lo;
+        if (mine) st.collect = col.hook();
         const t0 = now();
         try walk.layer(li);
         const t1 = now();
+        if (!mine) continue;
         tot.walk_ns += t1 - t0;
         defer tot.quant_ns += now() - t1;
         st.collect = null;

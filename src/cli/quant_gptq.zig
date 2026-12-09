@@ -28,6 +28,10 @@ pub const usage =
     \\  --tokens (at least hidden_size), so rare experts see more tokens (walk time x M).
     \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8|tcq3) for all
     \\  (tcq3: the 3-bit trellis of docs/30, GPTQ only; --refine and --scale-tune skip it).
+    \\  --layers A-B: only layers A..B (0-based, both included) of --out. The file is kept
+    \\  between runs (a failed chunk does not delete it) and --out.progress records the
+    \\  layers done, so rerunning a chunk or starting the next one resumes. Run them in
+    \\  order; a rerun redoes at most the chunk.
     \\  --errors: every format's held-out error per layer, for `zn alloc` (alone: no file).
     \\  --awq: AWQ input scaling of each expert's down_proj, folded into its up rows.
     \\  --autoround: sign-gradient rounding instead of GPTQ: on each matrix's Hessian
@@ -137,6 +141,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             balance = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (eq(a, "--alloc")) {
             alloc = v;
+        } else if (eq(a, "--layers")) {
+            o.layers = parseLayers(v) orelse return bad(out);
         } else if (eq(a, "--errors")) {
             errors = v;
         } else if (eq(a, "--err-samples")) {
@@ -145,6 +151,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     const errs_only = errors != null and path == null and probe == null;
     if (i != argv.len or dir == null or texts.items.len == 0 or (!errs_only and (path == null) == (probe == null))) return bad(out);
+    if (o.layers != null and (path == null or probe != null or errors != null)) return bad(out);
     if ((alloc != null or errors != null) and (!bitplane or probe != null)) return bad(out);
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
     if (o.rot_seed != null and !bitplane and probe == null) return bad(out);
@@ -161,6 +168,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer model.deinit();
     load.needRaw(&ckpt, "quant", out) catch return fail(out);
     if (probe) |li| if (li >= model.layers.len) return bad(out);
+    if (o.layers) |r| if (r[1] > model.layers.len) return bad(out);
     const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     if (balance == 0 or balance > 16) return bad(out);
@@ -233,15 +241,58 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.awq) " (AWQ)" else if (o.round != .gptq) " (AutoRound)" else if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
     try out.flush();
-    const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();
-    const f = try cwd.createFile(io, tmp, .{ .truncate = true });
+    const chunked = o.layers != null;
+    var first = if (o.layers) |r| r[0] else 0;
+    const last = if (o.layers) |r| r[1] else model.layers.len;
+    var progress: ?Progress = null;
+    var tmp: ?[]const u8 = null;
+    var f: std.Io.File = undefined;
+    if (chunked) {
+        // a chunk writes into the file itself (the checkpoint), not a temp renamed at the end
+        var made = false;
+        f = cwd.openFile(io, path.?, .{ .mode = .read_write }) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                made = true;
+                const nf = try cwd.createFile(io, path.?, .{ .truncate = true, .read = true });
+                try nf.setLength(io, bytes);
+                break :blk nf;
+            },
+            else => return err,
+        };
+        if (!made and (try f.stat(io)).size != bytes) {
+            f.close(io);
+            try out.writeAll("zn quant: --layers resumes a file of the same layout (its size differs)\n");
+            return fail(out);
+        }
+        const ppath = try std.fmt.allocPrint(arena, "{s}.progress", .{path.?});
+        progress = .{ .path = ppath, .done = try progressDone(io, arena, ppath, model.layers.len) };
+        const done = progress.?.done;
+        if (made) if (progress) |*p| try p.save(io);
+        // the first layer of this chunk not done yet (a rerun never skips an undone layer)
+        const lo0 = first;
+        while (first < last and done[first]) first += 1;
+        o.layers = .{ first, last };
+        if (first == last) {
+            try out.print("zn quant: layers {d}-{d} already done\n", .{ lo0, last -| 1 });
+        } else {
+            try out.print("zn quant: layers {d}-{d} of {d}{s}\n", .{ first, last - 1, model.layers.len, if (made) "" else " (resuming)" });
+        }
+        try out.flush();
+    } else {
+        tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
+        f = try cwd.createFile(io, tmp.?, .{ .truncate = true });
+        try shutdown.install();
+        shutdown.temp(tmp.?);
+    }
+    defer if (!chunked) {
+        shutdown.temp(null);
+        shutdown.uninstall();
+    };
     var ok = false;
-    defer if (!ok) cwd.deleteFile(io, tmp) catch {};
-    try shutdown.install();
-    defer shutdown.uninstall();
-    shutdown.temp(tmp);
-    defer shutdown.temp(null);
+    defer if (!ok) {
+        if (tmp) |t| cwd.deleteFile(io, t) catch {};
+    };
     defer f.close(io);
     const Sink = struct {
         f: std.Io.File,
@@ -249,22 +300,30 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         out: *std.Io.Writer,
         t0: std.Io.Timestamp,
         layers: usize,
+        first: usize,
+        progress: ?*Progress,
         done: usize = 0,
         pub fn put(s: *@This(), at: usize, data: []const u8) !void {
             try s.f.writePositionalAll(s.io, data, at);
+            if (s.done == s.layers) return; // the header, written last
+            try s.f.sync(s.io); // a done layer is on disk before it is recorded
             s.done += 1; // one put a layer: progress and time left
+            if (s.progress) |p| {
+                p.done[s.first + s.done - 1] = true;
+                try p.save(s.io);
+            }
             const t = secs(s.io, s.t0);
-            const left = t / @as(f64, @floatFromInt(s.done)) * @as(f64, @floatFromInt(s.layers -| s.done));
+            const left = t / @as(f64, @floatFromInt(s.done)) * @as(f64, @floatFromInt(s.layers - s.done));
             try s.out.print("[{d}/{d}] {d:.0}s, about {d:.0} min left\n", .{ s.done, s.layers, t, @ceil(left / 60) });
         }
     };
-    var sink: Sink = .{ .f = f, .io = io, .out = out, .t0 = std.Io.Timestamp.now(io, .awake), .layers = model.layers.len };
+    var sink: Sink = .{ .f = f, .io = io, .out = out, .t0 = std.Io.Timestamp.now(io, .awake), .layers = last - first, .first = first, .progress = if (progress) |*p| p else null };
     // a full-size file even if a layer's tail bytes stay zero
     try f.setLength(io, bytes);
     const tot = try gl.fill(gpa, pool, &model, &st, ids, o, target, &sink, out);
     if (errors) |e| try engine.xerr.write(io, e, &table);
     try f.sync(io);
-    try cwd.rename(tmp, cwd, path.?, io);
+    if (tmp) |t| try cwd.rename(t, cwd, path.?, io);
     ok = true;
     try out.print("done in {d:.0}s (walk {d:.0}s, quantizing {d:.0}s): relative output error gate_up {e:.3}, down {e:.3} (calibration tokens)\n", .{ secs(io, t0), @as(f64, @floatFromInt(tot.walk_ns)) / 1e9, @as(f64, @floatFromInt(tot.quant_ns)) / 1e9, tot.gate_up.rel(), tot.down.rel() });
     try out.flush();
@@ -273,6 +332,50 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
 fn secs(io: std.Io, t0: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
+}
+
+/// `A-B` (0-based, both ends included) as the half-open [A, B + 1).
+pub fn parseLayers(v: []const u8) ?[2]usize {
+    var it = std.mem.splitScalar(u8, v, '-');
+    const a = std.fmt.parseInt(usize, it.first(), 10) catch return null;
+    const b = std.fmt.parseInt(usize, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null or b < a or b == std.math.maxInt(usize)) return null;
+    return .{ a, b + 1 };
+}
+
+/// Which layers of --out are done: one layer index a line, rewritten after each layer.
+const Progress = struct {
+    path: []const u8,
+    done: []bool,
+
+    fn save(p: *const Progress, io: std.Io) !void {
+        var buf: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        for (p.done, 0..) |d, li| if (d) try w.print("{d}\n", .{li});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p.path, .data = w.buffered() });
+    }
+};
+
+fn progressDone(io: std.Io, arena: std.mem.Allocator, path: []const u8, layers: usize) ![]bool {
+    const done = try arena.alloc(bool, layers);
+    @memset(done, false);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch return done;
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (it.next()) |tok| {
+        const li = std.fmt.parseInt(usize, tok, 10) catch continue;
+        if (li < layers) done[li] = true;
+    }
+    return done;
+}
+
+test "--layers parses A-B as a half-open range" {
+    try std.testing.expectEqual(@as(?[2]usize, .{ 0, 1 }), parseLayers("0-0"));
+    try std.testing.expectEqual(@as(?[2]usize, .{ 5, 10 }), parseLayers("5-9"));
+    try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("9-5"));
+    try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("1"));
+    try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("1-2-3"));
+    try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("x-2"));
+    try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("0-18446744073709551615"));
 }
 
 fn bad(out: *std.Io.Writer) !u8 {
