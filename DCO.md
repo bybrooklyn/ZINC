@@ -1,6 +1,6 @@
 # Developer Certificate of Origin (DCO 1.1)
 
-All contributions to `ZInC` must include a `Signed-off-by` line in every commit message certifying compliance with the Developer Certificate of Origin v1.1 (https://developercertificate.org/):
+All contributions to Zinc must include a `Signed-off-by` line in every commit message certifying compliance with the Developer Certificate of Origin v1.1 (https://developercertificate.org/):
 
 ```
 Signed-off-by: Your Name <you@example.com>

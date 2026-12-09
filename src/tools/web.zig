@@ -9,10 +9,14 @@ pub const Options = struct {
     timeout_ms: u64 = 15_000,
     max_bytes: usize = 4 << 20,
     max_redirects: usize = 5,
+    // web_search's keyless engines, in the order chain.zig asks them
     search_url: []const u8 = "https://html.duckduckgo.com/html/?q=",
-    /// DuckDuckGo's lite page, asked after the html page refused twice, `retry_ms` apart.
     lite_url: []const u8 = "https://lite.duckduckgo.com/lite/?q=",
-    retry_ms: u64 = 1500,
+    public_list_url: []const u8 = "https://searx.space/data/instances.json",
+    wiki_url: []const u8 = "https://en.wikipedia.org/w/api.php?action=opensearch&limit=5&namespace=0&format=json&search=",
+    /// Tests: their own pacer, and no gaps.
+    pacer: ?*@import("pacer.zig").Pacer = null,
+    pace_ms: ?u64 = null,
     /// Tests: let the fake server on loopback through.
     allow_private: bool = false,
     /// Tests: false skips the check by name (a DNS answer that changed after it).

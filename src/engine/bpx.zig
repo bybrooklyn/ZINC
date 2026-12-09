@@ -79,6 +79,16 @@ pub fn cacheable(l: Layer) bool {
     return l.gu.len > 0 and l.gu[0].kind != .q8 and l.dn[0].kind != .q8;
 }
 
+/// The widest gate_up and down formats (bits) of the model's cacheable layers: the VRAM
+/// cache's slot size (xcache.slotBytesBits); Q4 if none.
+pub fn widest(model: anytype) [2]u8 {
+    var b: [2]u8 = .{ 0, 0 };
+    for (model.layers) |*l| if (l.moe.bp) |bp| if (cacheable(bp)) {
+        b = .{ @max(b[0], bp.gu[0].kind.bits()), @max(b[1], bp.dn[0].kind.bits()) };
+    };
+    return if (b[0] == 0) .{ 4, 4 } else b;
+}
+
 /// The layer's zero points (gate_up, down), for the VRAM cache's kernels.
 pub fn zeroPoints(l: Layer) [2]f32 {
     return .{ l.gu[0].kind.zp(), l.dn[0].kind.zp() };
@@ -115,7 +125,7 @@ pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: 
         signs: ?[]const f32,
         data: []u8,
         scales: []u16,
-        stats: [512]Stats = @splat(.{}),
+        stats: [xl.max_hidden / 8]Stats = @splat(.{}),
         tiles: usize,
         fn work(p: *anyopaque, rt: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
@@ -285,7 +295,7 @@ pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]
 
 /// Tokens per expertTokens call, and the count from which it uses the batched kernels.
 pub const max_tokens = 64;
-const max_inter = 1024; // bounds expertTokens' stack buffers (~600 KB)
+const max_inter = xl.max_inter; // bounds expertTokens' stack buffers (~600 KB)
 const ng2 = max_inter / ag;
 pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 
@@ -295,7 +305,7 @@ pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*
     const nt = aq.len;
     std.debug.assert(nt <= max_tokens and inter <= max_inter);
     @import("xtier.zig").note(l, &.{@intCast(e)}); // prefill's uses count too
-    const silu = @import("math.zig").silu;
+    const silu = @import("math.zig").siluX;
     var gu: [max_tokens * 2 * max_inter]f32 align(64) = undefined;
     var aq2: [max_tokens * max_inter]i8 align(64) = undefined;
     var sum2: [max_tokens * ng2]i32 = undefined;
@@ -478,7 +488,7 @@ pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []
             // each part redoes the expert's activation (I values): nothing shared, no barrier
             const g = j.gu[e * 2 * j.I ..][0 .. 2 * j.I];
             var act: [8192]f32 = undefined;
-            for (act[0..j.I], g[0..j.I], g[j.I..]) |*a, gv, u| a.* = @import("math.zig").silu(gv) * u;
+            for (act[0..j.I], g[0..j.I], g[j.I..]) |*a, gv, u| a.* = @import("math.zig").siluX(gv) * u;
             var aq2: [8192]i8 align(64) = undefined;
             var sum2: [8192 / ag]i32 = undefined;
             var s2: [8192 / ag]f32 = undefined;
@@ -543,7 +553,7 @@ test "experts split into row ranges give exactly the whole-matrix result" {
         var gu: [2 * I]f32 = undefined;
         gemvGateUp(&gus[e], &aq, &sum, &scale, &gu);
         var act: [I]f32 = undefined;
-        for (&act, gu[0..I], gu[I..]) |*o, g, u| o.* = @import("math.zig").silu(g) * u;
+        for (&act, gu[0..I], gu[I..]) |*o, g, u| o.* = @import("math.zig").siluX(g) * u;
         var aq2: [I]i8 align(64) = undefined;
         var sum2: [I / ag]i32 = undefined;
         var s2: [I / ag]f32 = undefined;

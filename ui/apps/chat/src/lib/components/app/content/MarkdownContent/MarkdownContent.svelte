@@ -47,6 +47,7 @@
 		type IncompleteCodeBlock
 	} from '#lib/utils/index.ts';
 	import { sanitizeSvg } from '#lib/utils/sanitize-svg.ts';
+	import { markdownFallbackHtml } from '#lib/utils/safe-url.ts';
 	import { mountSvgShadow } from '#lib/utils/svg-shadow.ts';
 	import type { Root as HastRoot, RootContent as HastRootContent } from 'hast';
 	import type { Root as MdastRoot } from 'mdast';
@@ -437,7 +438,7 @@
 		} catch (error) {
 			console.error('Failed to process markdown:', error);
 			renderedBlocks = [];
-			unstableBlockHtml = markdown.replace(/\n/g, '<br>');
+			unstableBlockHtml = markdownFallbackHtml(markdown);
 		} finally {
 			isProcessing = false;
 		}

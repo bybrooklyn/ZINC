@@ -19,6 +19,8 @@ const Seg = @import("xpf_stage.zig").Seg;
 const xhot = @import("xhot.zig");
 const xcost = @import("xpf_cost.zig");
 const diag = @import("diag.zig");
+const xl = @import("xlayout.zig");
+const pp = @import("pf_prof.zig");
 
 const Ptr = hal.DevPtr;
 const TN = 32; // slots a work item (matvec.cu XP_TN)
@@ -29,6 +31,10 @@ const rot_max = 2048; // matvec.cu ROT_MAX
 /// free VRAM less `reserve`.
 pub var planner: ?*const fn (min: u64, want: u64) u64 = null;
 const reserve: u64 = 300 << 20;
+/// VRAM another owner lends for one prefill (prefill_dev: the lm_head's); acquire carves
+/// the ring, and the work buffers if they fit, from it. Released before the lender's back.
+pub var lent: ?struct { dev: Ptr, bytes: usize } = null;
+const carve_align = 256;
 
 pub const Opts = struct {
     min_tokens: usize = 256, // ZINC_XPF_MIN (zn bench experts --prefill-gpu)
@@ -130,6 +136,8 @@ pub const XPf = struct {
     /// Not pinned because the experts were still moving into RAM (warm.zig): made again after.
     unpinned_warm: bool = false,
     stager: ?*Stager = null,
+    carve: bool = false, // the ring in `lent`
+    own: u8 = 0, // buffers from the driver (bits of bufs()), freed by release
     skip_copy: bool = false, // bench: compute only (the slots hold whatever they hold)
     min_tokens: usize = 0, // the caller's: chunks below run on the CPU
     act: usize, // bytes of work buffers
@@ -152,10 +160,18 @@ pub const XPf = struct {
 
     /// Layers launched (tests check the experts streamed).
     pub var launches: usize = 0;
+    /// The last init's null was VRAM refused (a later prompt may get it), not the formats.
+    pub var short: bool = false;
+    /// Tests: the fewest ring slots (else a layer's pieces), so a small lender holds a ring.
+    pub var min_ring: ?usize = null;
+    /// Rings carved from lent VRAM (tests check the lent path ran).
+    pub var carves: usize = 0;
 
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
+        short = false;
+        if (E > xl.max_experts) return refuse("experts past the stack buffers");
         const P = cap * k;
         if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
         const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
@@ -170,7 +186,7 @@ pub const XPf = struct {
         const want_r = @min(2 * ppl, max_ring);
         // a ring of less than a layer leaves most copies outside the trunk: slower than the
         // CPU in the bench below 512 tokens
-        const min_r = @max(2, @min(ppl, max_ring));
+        const min_r = if (min_ring) |r| @max(1, r) else @max(2, @min(ppl, max_ring));
         const x = try gpa.create(XPf);
         x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .auto = o.cpu == null, .pe = pe, .ppl = ppl, .R = 0, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax, .act = act, .min_r = min_r, .want_r = want_r, .mb = o.mb };
         errdefer x.deinit();
@@ -235,12 +251,13 @@ pub const XPf = struct {
             b.* = B.createEvent() orelse return error.GpuEventFailed;
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
-        if (gpu.hasMma() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
+        if (gpu.hasTc() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
             x.k_[2] = try gpu.func("k_xpf_gu_tc");
             x.k_[5] = try gpu.func("k_xpf_dn_tc");
         }
         if (!try x.acquire()) {
             x.deinit();
+            short = true;
             return null;
         }
         // no page-lock over pages warm.zig or xtier is about to replace (mremap, mmap)
@@ -256,31 +273,90 @@ pub const XPf = struct {
         return x;
     }
 
-    /// The ring and work buffers, as many slots as the budget gives (false: refused).
+    /// The ring and work buffers, as many slots as the budget gives (false: refused). With
+    /// VRAM lent (`lent`): the ring there, beside the work buffers if a layer's ring still
+    /// fits, else alone; the driver gives what is left over.
     fn acquire(x: *XPf) !bool {
-        const min = x.act + x.min_r * x.slot_bytes;
-        const want = x.act + x.want_r * x.slot_bytes;
-        const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
-        if (got < min) {
-            diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
-            return false;
+        const lb = if (lent) |l| l.bytes else 0;
+        const beside = @min(x.want_r, (lb -| (x.act + 8 * carve_align)) / x.slot_bytes);
+        const alone = @min(x.want_r, lb / x.slot_bytes);
+        x.carve = beside >= x.min_r or alone >= x.min_r;
+        if (x.carve) {
+            x.R = if (beside >= x.min_r) beside else alone;
+            const drv = x.driverBytes();
+            const got: u64 = if (drv == 0) 0 else if (planner) |p| p(drv, drv) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            if (got < drv) {
+                diag.set("{d} MB of VRAM for the work buffers, {d} MB granted", .{ drv >> 20, got >> 20 });
+                x.carve = false;
+                return false;
+            }
+        } else {
+            const min = x.act + x.min_r * x.slot_bytes;
+            const want = x.act + x.want_r * x.slot_bytes;
+            const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            if (got < min) {
+                diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
+                return false;
+            }
+            x.R = @intCast(@min(x.want_r, (got - x.act) / x.slot_bytes));
         }
-        x.R = @intCast(@min(x.want_r, (got - x.act) / x.slot_bytes));
-        errdefer x.release();
-        const P = x.cap * x.k;
-        x.ring = try B.alloc(x.R * x.slot_bytes);
-        x.xq = try B.alloc(x.cap * x.H);
-        x.xs = try B.alloc(x.cap * x.H / 16);
-        x.gu = try B.alloc(P * 8 * x.I);
-        x.aq = try B.alloc(P * x.I);
-        x.as = try B.alloc(P * x.I / 16);
-        x.yk = try B.alloc(P * 4 * x.H);
-        x.tab = try B.alloc(4 * x.host.len);
+        x.allocAll() catch |e| {
+            x.release();
+            if (e != error.GpuOom) return e;
+            // (VRAM taken since it was counted: the chunk's experts run on the CPU)
+            diag.set("{d} MB of VRAM for the ring and buffers refused", .{(x.act + x.R * x.slot_bytes) >> 20});
+            return false;
+        };
+        if (x.carve) carves += 1;
         return true;
     }
 
+    fn bufs(x: *XPf) [8]*Ptr {
+        return .{ &x.ring, &x.xq, &x.xs, &x.gu, &x.aq, &x.as, &x.yk, &x.tab };
+    }
+
+    fn sizes(x: *const XPf) [8]usize {
+        const P = x.cap * x.k;
+        return .{ x.R * x.slot_bytes, x.cap * x.H, x.cap * x.H / 16, P * 8 * x.I, P * x.I, P * x.I / 16, P * 4 * x.H, 4 * x.host.len };
+    }
+
+    /// Where each buffer sits in the lent VRAM, as offset + 1 (0: the driver's), ring first.
+    fn carved(x: *const XPf) [8]usize {
+        var r: [8]usize = @splat(0);
+        if (!x.carve) return r;
+        const lb = lent.?.bytes;
+        var at: usize = 0;
+        for (x.sizes(), &r) |sz, *o| {
+            const a = std.mem.alignForward(usize, at, carve_align);
+            if (a + sz > lb) continue;
+            o.* = a + 1;
+            at = a + sz;
+        }
+        return r;
+    }
+
+    fn driverBytes(x: *const XPf) usize {
+        var n: usize = 0;
+        for (x.sizes(), x.carved()) |sz, cv| n += if (cv == 0) sz else 0;
+        return n;
+    }
+
+    fn allocAll(x: *XPf) !void {
+        const cv = x.carved();
+        x.own = 0;
+        for (x.bufs(), x.sizes(), cv, 0..) |p, sz, o, i| {
+            if (o > 0) {
+                p.* = lent.?.dev + (o - 1);
+            } else {
+                p.* = try B.alloc(sz);
+                x.own |= @as(u8, 1) << @intCast(i);
+            }
+        }
+    }
+
     /// Give the VRAM back between prefills (decode's cache and attention want it); the next
-    /// begin asks again.
+    /// begin asks again. Lent VRAM is the lender's again once this returns (every stream
+    /// that wrote it synced).
     pub fn release(x: *XPf) void {
         B.syncStream(x.gpu.stream) catch {};
         if (x.stager) |st| {
@@ -288,10 +364,12 @@ pub const XPf = struct {
             if (n > 0) st.wait(n - 1) catch {};
         }
         if (x.copy != null) B.syncStream(x.copy) catch {};
-        for ([_]*Ptr{ &x.ring, &x.xq, &x.xs, &x.gu, &x.aq, &x.as, &x.yk, &x.tab }) |p| {
-            B.free(p.*);
+        for (x.bufs(), 0..) |p, i| {
+            if (x.own & (@as(u8, 1) << @intCast(i)) != 0) B.free(p.*);
             p.* = 0;
         }
+        x.own = 0;
+        x.carve = false;
         x.rewind();
         x.forget(); // the next prefill is another prompt
     }
@@ -400,7 +478,7 @@ pub const XPf = struct {
         try x.drain();
         for (x.lix, 0..) |ix, li| if (ix >= 0 and li < h.layers) {
             const o = @as(usize, @intCast(ix)) * x.E;
-            var id: [1024]u16 = undefined;
+            var id: [xl.max_experts]u16 = undefined;
             for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
             xcost.shares(h.row(li), id[0..x.E], x.cost.trust, x.pshare[o..][0..x.E]);
         };
@@ -428,12 +506,12 @@ pub const XPf = struct {
         var tot: f64 = 0;
         for (last) |v| tot += @floatFromInt(v);
         const w: f64 = if (!x.adapt or tot == 0) 0 else if (x.profiled) 0.5 else x.cost.trust;
-        var sc: [1024]u32 = undefined;
+        var sc: [xl.max_experts]u32 = undefined;
         for (sc[0..x.E], x.pshare[o..][0..x.E], last) |*s, p, v| {
             s.* = @intFromFloat(@round(1e8 * ((1 - w) * p + w * @as(f64, @floatFromInt(v)) / @max(tot, 1))));
         }
         xhot.rankOf(sc[0..x.E], x.rank[o..][0..x.E]);
-        var id: [1024]u16 = undefined;
+        var id: [xl.max_experts]u16 = undefined;
         for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
         xcost.shares(sc[0..x.E], id[0..x.E], 1, x.hsc[o..][0..x.E]);
     }
@@ -474,7 +552,7 @@ pub const XPf = struct {
         if (!x.skip) return;
         const t: ?f64 = if (x.tr[ix] > 0) x.tr[ix] * @as(f64, @floatFromInt(n)) else null;
         const j = if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(c, s, n, x.eg, x.pe, t);
-        var od: [1024]f32 = undefined; // the odds a token routes to each, by the chunk before
+        var od: [xl.max_experts]f32 = undefined; // the odds a token routes to each, by the chunk before
         xcost.odds(x.last[o..][0..x.E], sc, n, x.k, od[0..x.E]);
         const sk = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, null);
         // where the model has it faster than copying ahead (both on its trunk; always at a
@@ -485,7 +563,7 @@ pub const XPf = struct {
     }
 
     /// The cost model's rates, the CPU's scaled by its measured time.
-    fn rates(x: *const XPf) xcost.Cost {
+    pub fn rates(x: *const XPf) xcost.Cost {
         var c = x.cost;
         c.slot_us *= x.cpu_k;
         c.read_us *= x.cpu_k;
@@ -526,8 +604,8 @@ pub const XPf = struct {
     /// copies in flight.
     pub fn autoEg(x: *const XPf, n: usize) usize {
         const s = x.shape();
-        var u: [1024]f32 = undefined;
-        var id: [1024]u16 = undefined;
+        var u: [xl.max_experts]f32 = undefined;
+        var id: [xl.max_experts]u16 = undefined;
         @memset(u[0..x.E], 1 / @as(f32, @floatFromInt(x.E)));
         for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
         const one = x.hsc.len == 0;
@@ -611,7 +689,9 @@ pub const XPf = struct {
             return;
         }
         try B.waitEvent(x.copy, x.ev_free[s]);
+        pp.copyMark(x.copy);
         for (x.segs[0..ns]) |sg| try B.upload(sg.dst, sg.src, x.copy);
+        pp.copyMark(x.copy);
         try B.recordEvent(x.ev_copied[s], x.copy);
     }
 
@@ -696,7 +776,9 @@ pub const XPf = struct {
             if (!x.skip_copy) {
                 if (x.stager) |st| try st.wait(x.job[s]);
                 try gpu.segEnd();
+                pp.mark(.xker);
                 try B.waitEvent(gpu.stream, x.ev_copied[s]);
+                pp.mark(.xwait);
             }
             const w0 = x.wstart[j];
             const nwj = x.wstart[j + 1] - w0;
@@ -745,6 +827,7 @@ pub const XPf = struct {
         for (x.last[ix * x.E ..][0..x.E], 0..) |*c, e| c.* = b.start[e + 1] - b.start[e];
         x.pend = ix;
         x.n_last = n;
+        pp.mark(.xker);
     }
 
     /// Layer p's late copies: how long they copied, and how long they queued behind earlier

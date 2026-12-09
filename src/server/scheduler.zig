@@ -22,6 +22,8 @@ const shutdown = @import("../sys/shutdown.zig");
 pub const Options = struct {
     chunk: usize = 256, // prefill tokens a tick
     prefix_budget: usize = 256 << 20,
+    /// Prefill leaves a prefix-cache entry every this many tokens (null: the cache's 1024; 0: off).
+    prefix_every: ?usize = null,
     /// The MTP head: each slot drafts with a copy of its own (settings.speculative's depth).
     mtp: ?*engine.Mtp = null,
     /// Conversations idle this long are saved (slots' conv store), checked when idle.
@@ -50,6 +52,7 @@ pub const Scheduler = struct {
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
     work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
     swept: u64 = 0, // when idle conversations were last looked at
+    busy_at: u64 = 0, // when a tick last did work
     thread: ?std.Thread = null,
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
     // figures for /health
@@ -60,6 +63,15 @@ pub const Scheduler = struct {
     accepted: u64 = 0,
     trees: u64 = 0, // rounds with a second branch
     undrafted: u64 = 0, // rounds whose drafts had no room to be verified
+    // read-ahead (drafts, docs/29): set by a real request's submit, ends the drafts running
+    preempt: std.atomic.Value(bool) = .init(false),
+    spec_runs: u64 = 0, // drafts that ran to the end
+    spec_cut: u64 = 0, // drafts cut short (a real request, a newer draft, a leaving client)
+    spec_tokens: u64 = 0, // tokens drafts prefilled
+    spec_skipped: u64 = 0, // drafts refused (busy, no room, memory)
+    // serve's system prompt prefix (warm): pending (under `lock`), then the last result
+    warm_ids: ?[]u32 = null,
+    warmed: Warmed = .{},
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, slots: *Slots, opts: Options) !*Scheduler {
         const m = slots.model;
@@ -79,11 +91,15 @@ pub const Scheduler = struct {
         errdefer drafts.deinit();
         s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
         if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
+        s.cache.spill = slots.settings.conv; // evicted prefixes worth reading back go to disk
+        if (opts.prefix_every) |ev| s.cache.every = ev;
+        s.busy_at = now(io);
         return s;
     }
 
     pub fn destroy(s: *Scheduler) void {
         s.stop();
+        if (s.warm_ids) |w| s.gpa.free(w);
         if (s.bd) |*b| b.deinit();
         s.cache.deinit();
         s.sc.deinit();
@@ -135,6 +151,89 @@ pub const Scheduler = struct {
         s.work.unlock();
     }
 
+    pub const Warmed = struct { tokens: usize = 0, how: ?Session.Warmed = null, ms: u64 = 0, err: ?anyerror = null };
+
+    /// Have the state at the end of `prefix` in the prefix cache, pinned (Session.warm): done
+    /// in the scheduler's thread when it has nothing else to run. A newer prefix replaces
+    /// one still waiting.
+    pub fn warm(s: *Scheduler, prefix: []const u32) !void {
+        const copy = try s.gpa.dupe(u32, prefix);
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        if (s.warm_ids) |w| s.gpa.free(w);
+        s.warm_ids = copy;
+    }
+
+    /// The last warm's result (tests, /health).
+    pub fn lastWarm(s: *Scheduler) Warmed {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        return s.warmed;
+    }
+
+    /// The pending warm, on a free slot (false: none pending, or every slot busy).
+    fn runWarm(s: *Scheduler) bool {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        const ids = s.warm_ids orelse {
+            s.lock.unlock();
+            return false;
+        };
+        s.warm_ids = null; // ours now; a newer one may come meanwhile
+        s.lock.unlock();
+        defer s.gpa.free(ids);
+        var r: Warmed = .{ .tokens = ids.len };
+        if (ids.len < s.cache.min_len) { // too short to keep (Session.warm): leave the slots be
+            r.err = error.PrefixTooShort;
+            s.setWarmed(r);
+            return true;
+        }
+        if (s.cache.pin(ids)) { // held already: no slot needed
+            r.how = .held;
+            s.setWarmed(r);
+            return true;
+        }
+        const slot = s.slots.pickIndex(ids, &.{}) catch |e| {
+            if (e == error.AllBusy) return s.putBack(ids);
+            r.err = e;
+            s.setWarmed(r);
+            return true;
+        };
+        const ss = s.sessionOf(slot);
+        ss.st.dev = null; // as begin()
+        ss.prefixes = &s.cache;
+        const t0 = now(s.io);
+        if (s.bd) |*b| b.quiesce() catch |e| {
+            r.err = e;
+        };
+        if (r.err == null) {
+            if (ss.warm(ids)) |how| {
+                r.how = how;
+            } else |e| {
+                r.err = e;
+                ss.forget();
+            }
+        }
+        r.ms = (now(s.io) - t0) / std.time.ns_per_ms;
+        s.slots.release(slot);
+        s.setWarmed(r);
+        return true;
+    }
+
+    /// Back in the queue unless a newer one is there (a copy: the caller frees `ids`).
+    fn putBack(s: *Scheduler, ids: []const u32) bool {
+        const copy = s.gpa.dupe(u32, ids) catch return false;
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        if (s.warm_ids == null) s.warm_ids = copy else s.gpa.free(copy);
+        return false;
+    }
+
+    fn setWarmed(s: *Scheduler, r: Warmed) void {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        s.warmed = r;
+    }
+
     /// Requests handed over and not yet admitted.
     pub fn waiting(s: *Scheduler) usize {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -150,22 +249,31 @@ pub const Scheduler = struct {
             t.err = error.OutOfMemory;
             t.done = true;
         };
+        if (!t.spec) s.preempt.store(true, .release); // after the append: a draft's chunk sees it
     }
 
     fn loop(s: *Scheduler) void {
         var idle: u6 = 0;
         while (!s.quit.load(.acquire) or s.active.items.len > 0) {
             if (!s.hold.load(.acquire) and s.work.tryLock()) {
-                const did = s.tick();
+                // nothing to run: serve's system prompt prefix, if one waits
+                const did = s.tick() or (s.active.items.len == 0 and s.waiting() == 0 and !shutdown.requested() and s.runWarm());
                 s.work.unlock();
                 if (did) {
                     idle = 0;
+                    s.busy_at = now(s.io);
                     continue;
                 }
             }
             if (s.active.items.len == 0 and !shutdown.requested() and now(s.io) -% s.swept > std.time.ns_per_s) {
                 s.slots.saveIdle(s.opts.conv_idle_ns);
                 s.swept = now(s.io);
+                // idle release: the shared prefixes go to disk too, when there is room there
+                if (s.cache.spill != null and s.cache.entries.items.len > 0 and s.swept -% s.busy_at > s.opts.conv_idle_ns) {
+                    const b = s.cache.budget;
+                    s.cache.shrinkTo(0);
+                    s.cache.budget = b;
+                }
             }
             std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
             idle = @min(idle + 1, 6);
@@ -176,7 +284,9 @@ pub const Scheduler = struct {
     pub fn tick(s: *Scheduler) bool {
         // a stop (sys/shutdown.zig): every request ends here, its state consistent
         if (shutdown.requested()) for (s.active.items) |t| t.cancel.store(true, .release);
+        if (s.preempt.swap(false, .acq_rel)) s.cancelSpecs();
         s.admit();
+        if (s.realActive()) s.cancelSpecs(); // a real request got in during the draft's chunk
         var i: usize = 0;
         while (i < s.active.items.len) {
             const t = s.active.items[i];
@@ -201,6 +311,37 @@ pub const Scheduler = struct {
         return true;
     }
 
+    fn realActive(s: *Scheduler) bool {
+        for (s.active.items) |t| if (!t.spec) return true;
+        return false;
+    }
+
+    /// End every draft now (its state stays consistent, what it prefilled kept).
+    fn cancelSpecs(s: *Scheduler) void {
+        var i: usize = 0;
+        while (i < s.active.items.len) {
+            if (s.active.items[i].spec) s.finish(s.active.items[i]) else i += 1;
+        }
+    }
+
+    /// A draft's admission: only on an idle scheduler, on its conversation's slot or a free
+    /// one, with room (slots.pickSpec). The newest draft wins.
+    fn admitSpec(s: *Scheduler, t: *Ticket, list: []const *Ticket) void {
+        s.cancelSpecs();
+        if (t.cancel.load(.acquire)) return s.done(t, error.ClientDisconnected);
+        var real = s.realActive();
+        for (list) |x| real = real or !x.spec;
+        const slot = (if (real) error.Busy else s.slots.pickSpecImages(t.prompt, t.images)) catch |e| {
+            s.spec_skipped += 1;
+            return s.done(t, e);
+        };
+        s.begin(t, slot) catch |e| { // nothing forgotten: the state is what its history says
+            s.slots.release(slot);
+            s.spec_skipped += 1;
+            s.done(t, e);
+        };
+    }
+
     fn admit(s: *Scheduler) void {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
         var list = s.incoming; // taken out: reuse may read the disk
@@ -211,6 +352,10 @@ pub const Scheduler = struct {
         for (list.items) |t| {
             if (shutdown.requested()) {
                 s.done(t, error.ShuttingDown);
+                continue;
+            }
+            if (t.spec) {
+                s.admitSpec(t, list.items);
                 continue;
             }
             const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
@@ -236,6 +381,7 @@ pub const Scheduler = struct {
     fn chunkDone(ctx: *anyopaque) anyerror!void {
         const t: *Ticket = @ptrCast(@alignCast(ctx));
         if (t.cancel.load(.acquire)) return error.ClientDisconnected;
+        if (t.preempt) |p| if (p.load(.acquire)) return error.ClientDisconnected;
         t.take();
         t.pings += 1;
         t.lock.unlock();
@@ -257,7 +403,13 @@ pub const Scheduler = struct {
         const r = try ss.reuse(t.prompt);
         ttft.add(.lookup, t_look);
         ttft.note(t.prompt.len - r.start, r.start, 0, "");
-        try ss.room(t.prompt.len, t.max_tokens);
+        if (t.spec) { // no switch to NVFP4, no refusal that forgets: a draft that does not fit is skipped
+            const total = @min(ss.max_context, t.prompt.len);
+            const dec = engine.kv_room.check(s.model, &ss.st, total) catch return error.NoRoom;
+            if (dec != .keep) return error.NoRoom;
+            t.preempt = &s.preempt;
+            if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
+        } else try ss.room(t.prompt.len, t.max_tokens);
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
@@ -276,6 +428,7 @@ pub const Scheduler = struct {
         t.fed = r.start;
         t.reused = r.start;
         t.restored = ss.restored_tokens;
+        t.src = ss.reuse_src;
         t.restore_ns = ss.restore_ns;
         t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
         t.t0 = now(s.io);
@@ -295,16 +448,16 @@ pub const Scheduler = struct {
 
     /// t's next prefix-cache mark past what it has fed (0: none).
     fn nextMark(s: *Scheduler, t: *Ticket) usize {
-        const mk = s.marks.get(t) orelse return 0;
-        for (mk) |m| if (m > t.fed) return m;
-        return 0;
+        const fixed = s.marks.get(t) orelse [3]usize{ 0, 0, 0 };
+        return s.sessionOf(t.slot).nextMark(t.prompt, t.fed, fixed, if (t.images.len > 0) t.images[0].start else null);
     }
 
     /// Prefill t's next slice: opts.chunk tokens beside decoding streams, else a few of
     /// prefill's own chunks (pings and cancel checks after each).
     fn prefillChunk(s: *Scheduler, t: *Ticket, alone: bool) void {
         const ss = s.sessionOf(t.slot);
-        const per = if (alone) 8 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk); // alone: 4096-token chunks fit
+        // alone: 4096-token chunks fit; a draft's are small, so a real request cuts in soon
+        const per = if (alone and !t.spec) 8 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk);
         var end = @min(t.prompt.len, t.fed + per);
         const mk = s.nextMark(t);
         if (mk > t.fed and mk < end) end = mk;
@@ -320,7 +473,9 @@ pub const Scheduler = struct {
         };
         const saved = s.drafts.enter(t.slot);
         ss.st.pf_ahead = t.prompt.len - end;
+        const t_pf = now(s.io);
         const fed = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink);
+        if (alone) s.cache.cost.noteTps(end - t.fed, now(s.io) -% t_pf);
         ss.st.pf_ahead = 0;
         s.drafts.leave(t.slot, saved);
         const out = fed catch |e| {
@@ -329,11 +484,12 @@ pub const Scheduler = struct {
             return s.finish(t);
         };
         t.fed = end;
-        if (end == mk) ss.share(t.prompt);
+        if (end == mk) ss.share(t.prompt, if (std.mem.indexOfScalar(usize, &(s.marks.get(t) orelse [3]usize{ 0, 0, 0 }), mk) == null) .periodic else .marked);
         t.take();
         t.pings += 1;
         t.lock.unlock();
         if (!last) return;
+        if (t.spec) ss.share(t.prompt, .marked); // the cut point: a real send restores it from any slot
         const t_snap = ttft.now();
         ss.endPrompt(t.prompt, t.start) catch |e| return s.fail(t, e);
         ttft.add(.snapshot, t_snap);
@@ -428,6 +584,10 @@ pub const Scheduler = struct {
             ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
             if (t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
         }
+        if (t.spec) {
+            if (t.ended) s.spec_runs += 1 else s.spec_cut += 1;
+            s.spec_tokens += t.fed - t.start;
+        }
         s.retire(t);
         s.done(t, null);
     }
@@ -465,7 +625,9 @@ pub const Scheduler = struct {
     pub fn report(s: *Scheduler, alloc: std.mem.Allocator) ![]u8 {
         const pc = try s.cache.json(alloc);
         defer alloc.free(pc);
-        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},{s}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, pc });
+        const w = s.lastWarm();
+        const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
+        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, pc });
     }
 };
 
@@ -477,4 +639,5 @@ test {
     _ = @import("scheduler_test.zig");
     _ = @import("defer_sched_test.zig");
     _ = @import("stop_sched_test.zig");
+    _ = @import("draft_test.zig");
 }

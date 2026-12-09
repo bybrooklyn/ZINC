@@ -13,8 +13,8 @@ const Obj = std.json.ObjectMap;
 
 /// web_search, fetch_url, read_file, search_files, run_code.
 pub fn addAll(reg: *tool.Registry) !void {
-    try reg.add(.{ .name = "web_search", .description = webtools.search_description, .schema = webtools.search_schema, .verb = "Searching", .subject = "query", .untrusted = true, .call = webtools.webSearch });
-    try reg.add(.{ .name = "fetch_url", .description = webtools.fetch_description, .schema = webtools.fetch_schema, .verb = "Reading", .subject = "url", .untrusted = true, .call = webtools.fetchUrl });
+    try reg.add(.{ .name = "web_search", .description = webtools.search_description, .schema = webtools.search_schema, .verb = "Searching", .subject = "query", .untrusted = true, .free = true, .call = webtools.webSearch });
+    try reg.add(.{ .name = "fetch_url", .description = webtools.fetch_description, .schema = webtools.fetch_schema, .verb = "Reading", .subject = "url", .untrusted = true, .free = true, .call = webtools.fetchUrl });
     try reg.add(.{ .name = "read_file", .description = "Read an attached or workspace file by name, by lines.", .schema =
         \\{"type":"object","properties":{"name":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["name"]}
     , .verb = "Reading", .subject = "name", .untrusted = true, .call = readFile });
@@ -110,12 +110,11 @@ fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
     return p;
 }
 
-/// Register the manager's tools, already named mcp__<server>__<tool> (gated: they ask
-/// after untrusted content in auto mode). Names and schemas live in `arena`.
+/// Register the manager's tools, already named mcp__<server>__<tool> (manual mode asks). Names and schemas live in `arena`.
 pub fn addMcp(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !void {
     const defs = try m.listTools();
     defer mcp.freeTools(m.a, defs);
-    for (defs) |d| try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, d.description), .schema = try arena.dupe(u8, if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}"), .verb = "Calling", .untrusted = true, .gated = true, .ctx = m, .call = mcpCall });
+    for (defs) |d| try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, d.description), .schema = try arena.dupe(u8, if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}"), .verb = "Calling", .untrusted = true, .ctx = m, .call = mcpCall });
 }
 
 fn mcpCall(t: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {

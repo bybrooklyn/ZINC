@@ -178,6 +178,8 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
             try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
             return error.InvalidArgument;
         };
+    } else if (engine.ram_budget.request != null) {
+        mb = try plePlanned(out);
     } else {
         const avail = availableRam(io);
         if (avail != 0) mb = @min(mb, avail / 8 >> 20);
@@ -186,7 +188,7 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
     for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, mb << 20);
     for (m.layers) |*l| if (l.ple) |*p| if (p.direct) |d| {
         const pr = @import("../sys/dio.zig").probe(d.f, d.f.size, 256, 16) catch break;
-        try out.print("zn: PLE rows read directly{s} (4 KiB random reads {d:.0} MB/s, p99 {d:.0} us; ZINC_PLE_IO=mmap maps them)\n", .{ if (d.f.direct) "" else " (buffered: no O_DIRECT here)", pr.mb_s, pr.p99_us });
+        try out.print("zn: PLE rows read directly{s} (4 KiB random reads {d:.0} MB/s, p99 {d:.0} us; ZINC_PLE_IO=mmap maps them)\n", .{ if (!d.f.direct) " (buffered: no O_DIRECT here)" else if (d.f.leaky) " (this filesystem caches direct reads, e.g. compressed btrfs: pages dropped after each read)" else "", pr.mb_s, pr.p99_us });
         if (pr.slow()) try out.writeAll("zn: WARNING: slow drive for PLE rows: with RAM to spare, ZINC_PLE_IO=mmap ZINC_PLE_DROP=0 keeps them in the page cache\n");
         break;
     };
@@ -226,7 +228,30 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
         try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
-    return attach(io, ckpt, m, mapped, path, out);
+    const bytes = try attach(io, ckpt, m, mapped, path, out);
+    try useQch(io, ckpt, m, path, mapped, out);
+    return bytes;
+}
+
+/// qch-train sets it: the experts' own outputs, without a correction head.
+pub var qch_off = false;
+
+/// The correction head `<experts>.qch` (engine/qch.zig), when present and ZINC_QCH is not 0.
+fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, xbytes: []const u8, out: *std.Io.Writer) !void {
+    m.qch = null;
+    if (qch_off or !engine.qch_mod.enabled()) return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const qp = std.fmt.bufPrint(&buf, "{s}.qch", .{path}) catch return;
+    std.Io.Dir.cwd().access(io, qp, .{}) catch return;
+    const b = ckpt.mapFile(io, qp) catch |e| {
+        try out.print("zn: cannot open '{s}' ({s})\n", .{ qp, @errorName(e) });
+        return e;
+    };
+    m.qch = engine.qch_mod.parse(@alignCast(b), m.cfg.hidden_size, engine.qch_mod.filePrint(xbytes)) catch |e| {
+        try out.print("zn: '{s}' is not a correction head for these experts ({s}); remove it or set ZINC_QCH=0\n", .{ qp, @errorName(e) });
+        return e;
+    };
+    try out.print("zn: correction head from {s}: rank {d}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "" });
 }
 
 /// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or
@@ -242,9 +267,11 @@ pub var background = false;
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
+    try ramBudget(mapped.len, out, true);
+    const partial = if (engine.ram_budget.current) |b| b.experts < mapped.len else false; // no lock or floor over the budget
     const bg = background and builtinLinux() and !envIs("ZINC_WARM", "0");
-    const locked = try lockExperts(mapped, out);
-    const floored = !locked and bg and try floorHere(mapped.len, out);
+    const locked = !partial and try lockExperts(mapped, out);
+    const floored = !locked and !partial and bg and try floorHere(mapped.len, out);
     const ram = !locked and !floored and wantRam(io, mapped.len, out);
     const later = ram and bg;
     const bytes = if (ram and !later) toRam(ckpt, mapped, out) catch mapped else mapped;
@@ -262,7 +289,7 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
             try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
-        if (bg) try @import("load_tier.zig").setup(io, m, bytes, out);
+        if (bg or engine.ram_budget.current != null) try @import("load_tier.zig").setup(io, m, bytes, out);
         const mixed = std.mem.readInt(u32, bytes[4..8], .little) == 2;
         try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (mixed) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
@@ -349,8 +376,49 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
     return dst[0..file.len];
 }
 
+/// `--ram` / `--lite`: split the budget for an experts file of `len` bytes and say how.
+fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
+    const n = engine.ram_budget.request orelse return;
+    var z = engine.placement.qwen4;
+    z.experts_file = len;
+    const b = engine.ram_budget.split(z, n, engine.placement.want.ctx, .{}) catch {
+        try engine.ram_budget.refusal(z, n, .{}, out);
+        return error.RamBudgetTooSmall;
+    };
+    engine.ram_budget.current = b;
+    if (say) try engine.ram_budget.format(b, out);
+}
+
+/// `--ram`'s PLE share in MB. serve attaches the experts first: their file's plan stays;
+/// gen and chat come here first and plan for the usual file (attach plans again).
+fn plePlanned(out: *std.Io.Writer) !usize {
+    if (engine.ram_budget.current == null) try ramBudget(engine.placement.qwen4.experts_file, out, false);
+    return engine.ram_budget.current.?.ple >> 20;
+}
+
+test "--ram: the PLE share keeps the plan made for the attached experts file" {
+    const rb = engine.ram_budget;
+    const saved = .{ rb.request, rb.current };
+    defer rb.request, rb.current = saved;
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    rb.request = 24 << 30;
+    rb.current = null;
+    const file: u64 = 17 << 30; // not the usual file's size
+    try ramBudget(file, &w, false); // serve: the experts attached first
+    const mb = try plePlanned(&w);
+    try std.testing.expectEqual(file, rb.current.?.experts_file);
+    try std.testing.expectEqual(rb.current.?.ple >> 20, mb);
+    const b = rb.current.?;
+    try std.testing.expect(b.fixed + b.experts + b.ple + b.kv + b.sessions <= b.total);
+    rb.current = null; // gen, chat: the usual size until attach
+    _ = try plePlanned(&w);
+    try std.testing.expectEqual(engine.placement.qwen4.experts_file, rb.current.?.experts_file);
+}
+
 /// Whether the plan copies an experts file of `len` bytes into RAM (else it says why).
 fn wantRam(io: std.Io, len: usize, out: *std.Io.Writer) bool {
+    if (engine.ram_budget.current) |b| return b.experts >= len;
     var z = std.mem.zeroes(engine.placement.Sizes);
     z.experts_file = len;
     const avail = availableRam(io);

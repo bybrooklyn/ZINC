@@ -5,13 +5,15 @@ const hc = @import("../hclient.zig");
 const sampler = @import("../../tok/sampler.zig");
 const turn = @import("turn.zig");
 const Convo = @import("convo.zig").Convo;
+const think_level = @import("../../tok/think_level.zig");
 
 pub const Remote = struct {
     gpa: std.mem.Allocator,
     port: u16,
     key: ?[]const u8 = null,
     params: sampler.SampleParams = .{},
-    max_tokens: usize = 8192,
+    /// the answer budget (/max); 0: 32K
+    max_tokens: usize = 0,
     seed: ?u64 = null,
     n_ctx: usize = 0,
     vision: bool = false,
@@ -47,8 +49,12 @@ pub const Remote = struct {
         if (num(p.object.get("top_p"))) |t| r.params.top_p = t;
         if (num(p.object.get("min_p"))) |t| r.params.min_p = t;
         if (int(p.object.get("top_k"))) |k| r.params.top_k = @intCast(k);
-        if (int(p.object.get("n_predict"))) |n| r.max_tokens = @intCast(n);
         return r;
+    }
+
+    /// The answer budget: /max, else 128K (the server bounds it by its context).
+    fn answer(r: *const Remote) usize {
+        return if (r.max_tokens > 0) r.max_tokens else 131072;
     }
 
     pub fn limit(r: *const Remote) usize {
@@ -64,7 +70,10 @@ pub const Remote = struct {
         const c = try convo.toJson(a);
         var out: std.Io.Writer.Allocating = .init(a);
         const w = &out.writer;
-        try w.print("{{\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, @min(r.max_tokens, 16384) });
+        // max_tokens counts the thinking too: the answer's budget plus the thinking's
+        const last = convo.last();
+        const think = think_level.budget(convo.think, if (last) |m| m.content else "") orelse 0;
+        try w.print("{{\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.answer() + think });
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
         try w.writeAll(std.mem.trimStart(u8, c[1..], " \n"));
         return out.toOwnedSlice();
@@ -84,6 +93,7 @@ pub const Remote = struct {
         try s.run(fd);
         r.last = s.stats;
         r.last.limit = r.n_ctx;
+        r.last.max = r.answer();
         return .{ .text = try s.out.toOwnedSlice(r.gpa), .reasoning = try s.think.toOwnedSlice(r.gpa), .stats = r.last };
     }
 
@@ -132,6 +142,7 @@ const Stream = struct {
         }
         if (s.status != 200) return s.r.fail("{s}", .{errorText(s.a, pending.items) orelse "the server refused the request"});
         if (!s.head) return s.r.fail("the server closed the connection", .{});
+        return s.r.fail("the stream ended before [DONE]: the server dropped the reply", .{});
     }
 
     /// One SSE event; true at [DONE].
@@ -218,9 +229,40 @@ test "the request carries the settings and the conversation" {
     const b = try r.body(a, &c);
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, b, .{});
     try std.testing.expect(v.object.get("stream").?.bool);
-    try std.testing.expectEqual(@as(i64, 99), v.object.get("max_tokens").?.integer);
+    // the answer's 99 and an auto thinking budget for a short message
+    try std.testing.expectEqual(@as(i64, 99 + 512), v.object.get("max_tokens").?.integer);
+    try std.testing.expect(v.object.get("thinking_budget") == null);
+    c.think = .{ .tokens = 300 };
+    const b2 = try r.body(a, &c);
+    const v2 = try std.json.parseFromSliceLeaky(std.json.Value, a, b2, .{});
+    try std.testing.expectEqual(@as(i64, 399), v2.object.get("max_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 300), v2.object.get("thinking_budget").?.integer);
     try std.testing.expectEqual(@as(i64, 7), v.object.get("seed").?.integer);
     try std.testing.expectEqual(@as(i64, 5), v.object.get("top_k").?.integer);
     try std.testing.expectEqualStrings("hi", v.object.get("messages").?.array.items[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("Bad", errorText(a, "{\"error\":{\"message\":\"Bad\"}}").?);
+}
+
+test "a stream that drops before [DONE] is an error" {
+    const gpa = std.testing.allocator;
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    const sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    try std.testing.expectEqual(@as(isize, sse.len), std.c.write(fds[1], sse, sse.len));
+    _ = std.c.close(fds[1]);
+    const T = struct {
+        fn no(_: *anyopaque) bool {
+            return false;
+        }
+        fn put(_: *anyopaque, _: []const u8) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    var r: Remote = .{ .gpa = gpa, .port = 1 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var s: Stream = .{ .r = &r, .sink = .{ .ctx = &dummy, .thinking = T.put, .text = T.put, .stop = T.no }, .a = arena.allocator() };
+    defer s.out.deinit(gpa);
+    try std.testing.expectError(error.Server, s.run(fds[0]));
+    try std.testing.expect(std.mem.indexOf(u8, r.err_msg, "before [DONE]") != null);
 }

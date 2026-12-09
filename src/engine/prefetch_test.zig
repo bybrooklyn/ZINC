@@ -73,6 +73,21 @@ test "ranges cover each expert's four arrays" {
     try testing.expectEqual(@as(usize, 256 * 128 / 128 * 2), rg[7].len); // an f16 a group
 }
 
+test "create frees what it allocated when an allocation fails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ls: [2]bpx.Layer = undefined;
+    for (&ls) |*l| l.* = try layer(arena.allocator(), 16, 256, 128);
+    const w: [64]u8 = @splat(0);
+    const r: Mat = .{ .enc = .bf16, .rows = 16, .cols = 2, .data = &w };
+    const Make = struct {
+        fn run(gpa: std.mem.Allocator, l: []const bpx.Layer, rs: []const Mat) !void {
+            (try pf.Ahead.create(gpa, testing.io, l, rs, 4, 256, .{ .threads = 0 })).destroy();
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Make.run, .{ @as([]const bpx.Layer, &ls), @as([]const Mat, &.{ r, r, r }) });
+}
+
 test "the helpers read the given experts, score them, and pause when they miss" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

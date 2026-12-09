@@ -249,7 +249,70 @@ pub const Tokenizer = struct {
         }
     }
 
+    /// Heap BPE: symbols in a doubly linked list, a min-heap of adjacent pairs keyed by
+    /// (merged id = rank, left position); stale entries are skipped. Same result as the
+    /// quadratic rescan loop (see bpeRef), in O(n log n).
     fn bpePiece(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(alloc);
+        var u8_buf: [4]u8 = undefined;
+        for (chunk) |b| {
+            if (self.byte_level_unicode) {
+                const len = std.unicode.utf8Encode(byte_unicode.codepoints[b], &u8_buf) catch continue;
+                if (self.bytes_to_id.get(u8_buf[0..len])) |id| try ids.append(alloc, id);
+            } else {
+                const slice = [_]u8{b};
+                if (self.bytes_to_id.get(&slice)) |id| try ids.append(alloc, id);
+            }
+        }
+        const n = ids.items.len;
+        if (n < 2) {
+            try out.appendSlice(alloc, ids.items);
+            return;
+        }
+        const Sym = struct { id: u32, prev: ?usize, next: ?usize };
+        var syms = try alloc.alloc(Sym, n);
+        defer alloc.free(syms);
+        for (ids.items, 0..) |id, i| syms[i] = .{ .id = id, .prev = if (i > 0) i - 1 else null, .next = if (i + 1 < n) i + 1 else null };
+        const Pair = struct { rank: u32, left: usize, right: usize, merged: u32 };
+        const less = struct {
+            fn f(_: void, x: Pair, y: Pair) std.math.Order {
+                if (x.rank != y.rank) return std.math.order(x.rank, y.rank);
+                return std.math.order(x.left, y.left);
+            }
+        }.f;
+        var heap = std.PriorityQueue(Pair, void, less).initContext({});
+        defer heap.deinit(alloc);
+        var i: usize = 0;
+        while (i + 1 < n) : (i += 1) {
+            const key = (@as(u64, syms[i].id) << 32) | @as(u64, syms[i + 1].id);
+            if (self.merges.get(key)) |m| try heap.push(alloc, .{ .rank = m, .left = i, .right = i + 1, .merged = m });
+        }
+        while (heap.pop()) |pr| {
+            const l = &syms[pr.left];
+            const r = &syms[pr.right];
+            if (l.next != pr.right or r.prev != pr.left) continue; // stale
+            if (self.merges.get((@as(u64, l.id) << 32) | @as(u64, r.id)) != pr.merged) continue;
+            l.id = pr.merged;
+            const nxt = r.next;
+            l.next = nxt;
+            if (nxt) |x| syms[x].prev = pr.left;
+            r.prev = pr.left; // dead right node keeps no stale links (defensive)
+            if (l.prev) |p| {
+                const key = (@as(u64, syms[p].id) << 32) | @as(u64, l.id);
+                if (self.merges.get(key)) |m| try heap.push(alloc, .{ .rank = m, .left = p, .right = pr.left, .merged = m });
+            }
+            if (nxt) |x| {
+                const key = (@as(u64, l.id) << 32) | @as(u64, syms[x].id);
+                if (self.merges.get(key)) |m| try heap.push(alloc, .{ .rank = m, .left = pr.left, .right = x, .merged = m });
+            }
+        }
+        var cur: ?usize = 0;
+        while (cur) |c| : (cur = syms[c].next) try out.append(alloc, syms[c].id);
+    }
+
+    /// Yesterday's quadratic loop, kept as the test oracle for bpePiece.
+    fn bpeRef(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(alloc);
         var u8_buf: [4]u8 = undefined;
@@ -265,12 +328,12 @@ pub const Tokenizer = struct {
         while (ids.items.len >= 2) {
             var best_idx: ?usize = null;
             var best_merged: u32 = std.math.maxInt(u32);
-            for (0..ids.items.len - 1) |i| {
-                const key = (@as(u64, ids.items[i]) << 32) | @as(u64, ids.items[i + 1]);
+            for (0..ids.items.len - 1) |j| {
+                const key = (@as(u64, ids.items[j]) << 32) | @as(u64, ids.items[j + 1]);
                 if (self.merges.get(key)) |merged| {
                     if (merged < best_merged) {
                         best_merged = merged;
-                        best_idx = i;
+                        best_idx = j;
                     }
                 }
             }
@@ -448,6 +511,72 @@ test "added tokens and repeated ids leave no dangling reverse-map keys" {
     ;
     try loadAndCheck(std.testing.allocator, json);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, loadAndCheck, .{json});
+}
+
+test "heap BPE agrees with the quadratic reference" {
+    const alloc = std.testing.allocator;
+    // synthetic vocab with chains and ties: ids a=0,b=1,c=2,aa=3,ab=4,ba=5,aaa=6,aab=7,abc=8,aaaa=9,baba=10,abab=11
+    const vocab = [_][]const u8{ "a", "b", "c", "aa", "ab", "ba", "aaa", "aab", "abc", "aaaa", "baba", "abab" };
+    const merges = [_][3]u32{ .{ 0, 0, 3 }, .{ 0, 1, 4 }, .{ 1, 0, 5 }, .{ 3, 0, 6 }, .{ 3, 1, 7 }, .{ 4, 2, 8 }, .{ 3, 3, 9 }, .{ 5, 5, 10 }, .{ 4, 4, 11 } };
+    var tok = try Tokenizer.init(alloc, &vocab, &merges, &.{});
+    defer tok.deinit();
+    var rng = std.Random.DefaultPrng.init(0xB9E5);
+    const rnd = rng.random();
+    const alpha = "abc";
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var it: usize = 0;
+    while (it < 5000) : (it += 1) {
+        text.clearRetainingCapacity();
+        const len = rnd.intRangeLessThan(usize, 0, 64);
+        var k: usize = 0;
+        while (k < len) : (k += 1) try text.append(alloc, alpha[rnd.intRangeLessThan(usize, 0, alpha.len)]);
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(alloc);
+        var want: std.ArrayList(u32) = .empty;
+        defer want.deinit(alloc);
+        try tok.bpePiece(alloc, text.items, &got);
+        try tok.bpeRef(alloc, text.items, &want);
+        std.testing.expectEqualSlices(u32, want.items, got.items) catch |e| {
+            std.debug.print("mismatch on {s}\n", .{text.items});
+            return e;
+        };
+    }
+}
+
+test "audit-timing: 64KiB run of one letter" {
+    const a = std.testing.allocator;
+    var vocab: std.ArrayList([]const u8) = .empty;
+    defer vocab.deinit(a);
+    var merges: std.ArrayList([3]u32) = .empty;
+    defer merges.deinit(a);
+    var s: std.ArrayList(u8) = .empty;
+    defer s.deinit(a);
+    try s.append(a, 'a');
+    try vocab.append(a, try a.dupe(u8, s.items));
+    var id: u32 = 0;
+    while (s.items.len < 65536) {
+        const cur = s.items.len;
+        try s.ensureTotalCapacity(a, cur * 2);
+        s.appendNTimesAssumeCapacity('a', cur);
+        try vocab.append(a, try a.dupe(u8, s.items));
+        try merges.append(a, .{ id, id, id + 1 });
+        id += 1;
+    }
+    var tok = try Tokenizer.init(a, vocab.items, merges.items, &.{});
+    defer tok.deinit();
+    for (vocab.items) |v| a.free(v);
+    const text = try a.alloc(u8, 65536);
+    defer a.free(text);
+    @memset(text, 'a');
+    const t0 = std.Io.Timestamp.now(std.testing.io, .awake);
+    const ids = try tok.encode(a, text);
+    defer a.free(ids);
+    const ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds, std.time.ns_per_ms);
+    std.debug.print("audit-timing bpe: 64KiB one-letter {d} ms, {d} ids\n", .{ ms, ids.len });
+    try std.testing.expectEqual(@as(usize, 1), ids.len);
+    try std.testing.expectEqual(@as(u32, 16), ids[0]);
+    try std.testing.expect(ms < 1000);
 }
 
 test "ASCII output uses decoded bytes and keeps ASCII control tokens and EOS" {

@@ -16,7 +16,15 @@ const Req = struct {
     decode_ms: f64 = 0,
     tools: usize = 0,
     timed: bool = false,
+    src: ?Source = null, // where the cached prefix came from
 };
+
+const Source = @import("../engine/prefix_cache.zig").Source;
+
+/// Where the request's cached prompt prefix came from (slot, shared, disk).
+pub fn source(src: ?Source) void {
+    cur.src = src;
+}
 
 threadlocal var cur: Req = .{};
 
@@ -111,6 +119,7 @@ fn format(w: *std.Io.Writer, style: ui.Style, hms: [3]u8, r: Req, finish: []cons
         rate(r.gen, r.decode_ms),
     });
     if (r.tools > 0) try w.print("  {d} tool{s}", .{ r.tools, if (r.tools == 1) "" else "s" });
+    if (r.cached > 0) if (r.src) |x| try w.print("  from {s}", .{@tagName(x)});
     try w.print("  {s}\n", .{finish});
 }
 

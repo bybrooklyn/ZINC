@@ -10,16 +10,19 @@ const pyjson = @import("../tok/pyjson.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
 const shutdown = @import("../sys/shutdown.zig");
+const think_level = @import("../tok/think_level.zig");
+const think_budget = @import("../engine/think_budget.zig");
 
 fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--think auto|off|low|medium|high|xhigh|N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// ZINC_DFLASH_MIX=1 with --dflash: lookup, the DFlash2 drafter and (with --mtp) the MTP
 /// head as sources mixed each round (spec_mix.zig).
 /// Greedy completion from the original safetensors weights or a ZIR package.
+/// With --user, --think caps the thinking (think_level.zig; default auto) within --max-tokens.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -39,6 +42,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var mtp_path: ?[]const u8 = null;
     var dflash_dir: ?[]const u8 = null;
     var ctx: usize = 1 << 20;
+    var think: think_level.Level = .auto;
     var i: usize = 0;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--ascii-output")) {
@@ -57,7 +61,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             continue;
         }
         if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
         i += 2;
     }
     if (spec_n == 0) {
@@ -91,6 +95,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     defer ckpt.deinit();
     defer model.deinit();
+    defer @import("../engine/xtier.zig").stop(); // --ram's tier driver ends before the model and the unmap
     engine.startup.mark("model");
     _ = load.useExperts(io, arena, &ckpt, &model, experts, out) catch return 4;
     engine.startup.mark("experts");
@@ -118,6 +123,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             try out.flush();
             return 4;
         };
+        try mtp.head.?.where(out);
+        // ZINC_SPEC_SIBLING=n: the first draft's runner-up and n - 1 head drafts after it as
+        // the second branch (cost-aware: spec_pick prices its experts); off by default
+        if (std.c.getenv("ZINC_SPEC_SIBLING")) |v| {
+            mtp.drafter.?.sib_len = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1, 1, 8);
+            session.speculative.?.alt = mtp.drafter.?.sibling();
+        }
     }
     var dflash: DFlash = .{};
     defer dflash.deinit();
@@ -152,14 +164,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         break :blk try engine.RestrictedOutput.init(arena, allowed);
     } else null;
+    var budget: ?think_budget.Budget = null;
     const ids = if (user) |text| blk: {
         var body: std.ArrayList(u8) = .empty;
-        try body.appendSlice(arena, "{\"messages\":[{\"role\":\"user\",\"content\":");
+        try body.appendSlice(arena, if (think == .off) "{\"reasoning_effort\":\"none\"," else "{");
+        try body.appendSlice(arena, "\"messages\":[{\"role\":\"user\",\"content\":");
         // Filter before JSON parsing so malformed UTF-8 in CLI input is safe.
         try pyjson.string(arena, &body, if (ascii_only) try ascii.filter(arena, text) else text);
         try body.appendSlice(arena, "}]}");
-        const p = try chat.encode(arena, .openai, body.items, .{});
+        const p = try chat.encode(arena, .openai, body.items, .{ .stable_effort = true });
         prompt = try p.text(arena);
+        if (p.effort != .off) if (think_level.budget(think, text)) |cap| {
+            budget = try think_budget.init(arena, &tok, cap, std.math.maxInt(usize));
+        };
         break :blk try tok.encodeSegments(arena, p.segments);
     } else if (ascii_only) try tok.encodeAscii(arena, prompt) else try tok.encode(arena, prompt);
     if (ids.len == 0) return 1;
@@ -206,7 +223,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer shutdown.uninstall();
     session.st.chunk_hook = .{ .ctx = @ptrCast(&pr), .f = shutdown.chunkCheck };
     defer session.st.chunk_hook = null;
+    if (budget) |*b| session.think = b;
     const produced = try session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken);
+    session.think = null;
+    if (budget) |b| if (b.cut) try out.print("\n[thinking capped at {d} tokens]", .{b.limit});
     const end = std.Io.Timestamp.now(io, .awake);
     const first = pr.first orelse end;
     const prefill_s = @as(f64, @floatFromInt(pr.start.durationTo(first).nanoseconds)) / 1e9;
@@ -222,10 +242,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (session.specOptions() != null) {
         const ss = session.spec_stats;
         try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
-        if (ss.tree_rounds > 0) try out.print("  two-branch rounds {d}, won by the lookup branch {d}\n", .{ ss.tree_rounds, ss.alt_wins });
+        if (ss.tree_rounds > 0) try out.print("  two-branch rounds {d}, won by the second branch {d}\n", .{ ss.tree_rounds, ss.alt_wins });
         if (session.specOptions().?.adapt) {
             const dp = &session.spec_depth;
             try out.print("  depth: draft 1..4 accepted {d:.2} / {d:.2} / {d:.2} / {d:.2} (running), {d:.2} ms a draft; a round of 1..5 rows {d:.1} / {d:.1} / {d:.1} / {d:.1} / {d:.1} ms\n", .{ dp.p[0], dp.p[1], dp.p[2], dp.p[3], dp.draft_ms, dp.roundMs(1), dp.roundMs(2), dp.roundMs(3), dp.roundMs(4), dp.roundMs(5) });
+            try dp.table(out);
         }
         try out.print("  breakdown (ns, cumulative): draft {d} rounds, total {d}, propose {d}, sample {d}; no draft {d} rounds, total {d}, propose {d}, step + output copies {d}, sample {d}\n", .{
             ss.draft.rounds,       ss.draft.total_ns,    ss.draft.propose_ns,    ss.draft.sample_ns,
@@ -250,14 +271,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (dflash.df) |df| try out.print("  DFlash2 drafter: {d} blocks, {d:.2} ms a block; commits {d:.2}s ({s})\n", .{
             df.drafts, ms(df.draft_ns) / @as(f64, @floatFromInt(@max(df.drafts, 1))), @as(f64, @floatFromInt(df.commit_ns)) / 1e9, if (df.dev != null) "GPU" else "CPU",
         });
-        if (mtp.head) |*h| if (h.dev != null) {
-            const p = h.prof;
-            const e: f64 = @floatFromInt(@max(p.entries, 1));
-            try out.print("  MTP head (ms an entry, {d} entries, {d} drafts): wall {d:.2}, host norms {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips\n", .{
-                p.entries,        p.drafts,                                                  ms(p.wall_ns) / e,                    ms(p.host_ns) / e, ms(p.expert_ns) / e,
-                ms(p.gpu_ns) / e, ms(p.wall_ns -| p.host_ns -| p.expert_ns -| p.gpu_ns) / e, @as(f64, @floatFromInt(p.trips)) / e,
-            });
-        };
+        try mtp.report(out, ss.rounds);
     }
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
@@ -346,12 +360,36 @@ pub const Mtp = struct {
             if (gpu != null and engine.Mtp.xPlanned()) self.head.?.bitplaneExperts(cache) catch {};
         }
         if (gpu) |g| self.head.?.useGpu(g);
+        if (self.head.?.dev == null) try lowRank(&self.head.?);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
         const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         // the depth adapts (spec.Depth) up to --spec N, else 4 (ZINC_SPEC_FIXED=1: N, else 2)
         const adapt = engine.spec.adaptDefault();
-        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else if (adapt) 4 else 2, .min_accept = min, .adapt = adapt };
+        const prior = engine.spec.priorDefault();
+        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else if (adapt) 4 else 2, .min_accept = min, .adapt = adapt, .prior = if (prior) &engine.spec.mtp_prior else null };
+    }
+
+    /// Where the head ran and, on its device step, where an entry's time went (and a
+    /// round's, for `rounds` > 0: drafts and the accepted tokens' feeds).
+    pub fn report(self: *const Mtp, out: *std.Io.Writer, rounds: u64) !void {
+        const h = &(self.head orelse return);
+        try h.where(out);
+        if (h.host_drafts > 0) {
+            try out.print("  host head: {d:.3} ms a draft ({d} drafts), ", .{ ms(h.head_ns) / @as(f64, @floatFromInt(h.host_drafts)), h.host_drafts });
+            if (h.lr) |l| try out.print("low-rank rank {d}, {d} x {d} candidates", .{ l.r, h.lr_k, h.lr_shards }) else try out.print("exact over {d} rows", .{h.decoder.lm_head.rows});
+            if (h.lr_seen > 0) try out.print("; top-1 = the exact head's {d}/{d} ({d:.2}%)", .{ h.lr_agree, h.lr_seen, 100 * @as(f64, @floatFromInt(h.lr_agree)) / @as(f64, @floatFromInt(h.lr_seen)) });
+            try out.writeAll("\n");
+        }
+        if (h.dev == null) return;
+        const p = h.prof;
+        const e: f64 = @floatFromInt(@max(p.entries, 1));
+        try out.print("  MTP head (ms an entry, {d} entries, {d} drafts): wall {d:.2}, host norms {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips", .{
+            p.entries,        p.drafts,                                                  ms(p.wall_ns) / e,                    ms(p.host_ns) / e, ms(p.expert_ns) / e,
+            ms(p.gpu_ns) / e, ms(p.wall_ns -| p.host_ns -| p.expert_ns -| p.gpu_ns) / e, @as(f64, @floatFromInt(p.trips)) / e,
+        });
+        if (rounds > 0) try out.print("; {d:.2} ms a round", .{ms(p.wall_ns) / @as(f64, @floatFromInt(rounds))});
+        try out.writeAll("\n");
     }
 
     pub fn deinit(self: *Mtp, gpa: std.mem.Allocator) void {
@@ -394,6 +432,22 @@ pub const DFlash = struct {
         if (self.df) |df| df.deinit();
     }
 };
+/// ZINC_MTP_LOWRANK=r[,k[,shards]] (default k 8, shards 16): host drafts take the low-rank
+/// candidate head (lowrank_head.zig); ZINC_MTP_LOWRANK_CHECK=1 counts its agreement with the
+/// exact head. Off by default.
+fn lowRank(h: *engine.Mtp) !void {
+    const v = std.mem.span(std.c.getenv("ZINC_MTP_LOWRANK") orelse return);
+    var it = std.mem.splitScalar(u8, v, ',');
+    var n: [3]usize = .{ 0, h.lr_k, h.lr_shards };
+    for (&n) |*x| x.* = std.fmt.parseInt(usize, it.next() orelse break, 10) catch return error.InvalidLowRank;
+    if (n[0] == 0) return;
+    h.lr_k = @min(n[1], engine.lowrank_head.max_k);
+    h.lr_shards = @max(1, @min(n[2], engine.lowrank_head.max_shards));
+    h.lr_check = std.c.getenv("ZINC_MTP_LOWRANK_CHECK") != null;
+    const t0 = engine.Gpu.now();
+    try h.useLowRank(n[0], 2);
+    std.debug.print("zn: MTP low-rank head: rank {d}, {d} x {d} candidates, built in {d:.1}s\n", .{ n[0], h.lr_k, h.lr_shards, @as(f64, @floatFromInt(engine.Gpu.now() - t0)) / 1e9 });
+}
 
 /// The head's draft vocabulary (null: all of it, ZINC_DRAFT_VOCAB=0): its side file, else
 /// made from the built-in calibration text's counts and the added tokens, and saved there.

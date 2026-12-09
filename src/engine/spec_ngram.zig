@@ -185,22 +185,55 @@ pub const AdaptiveDepth = struct {
 };
 
 /// Index only the history visible to the verifier, including its pending sample.
+/// Token recycling (arXiv 2408.08696, ZINC_SPEC_RECYCLE=1): with no match, a chain of the
+/// model's last top token after each token (every verified node's, drafts' included).
 pub const Lookup = struct {
     index: Index,
     depth: AdaptiveDepth,
+    recycle: bool = false,
+    next: std.ArrayList(u32) = .empty, // [token] its last top successor, none: not seen
+    recycled: u64 = 0, // proposals that came from it
+
+    pub const none = std.math.maxInt(u32);
 
     pub fn init(allocator: std.mem.Allocator, max_depth: usize, options: Options) !Lookup {
         if (max_depth == 0) return error.InvalidDraftDepth;
-        return .{ .index = try Index.init(allocator, options), .depth = .init(max_depth) };
+        const on = if (std.c.getenv("ZINC_SPEC_RECYCLE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        return .{ .index = try Index.init(allocator, options), .depth = .init(max_depth), .recycle = on };
     }
 
     pub fn deinit(self: *Lookup) void {
+        self.next.deinit(self.index.allocator);
         self.index.deinit();
+    }
+
+    fn rows(ctx: *anyopaque, nodes: []const u32, top: []const u32) void {
+        const self: *Lookup = @ptrCast(@alignCast(ctx));
+        for (nodes, top) |t, n| {
+            if (t >= self.next.items.len) {
+                const old = self.next.items.len;
+                self.next.resize(self.index.allocator, t + 1) catch return;
+                @memset(self.next.items[old..], none);
+            }
+            self.next.items[t] = n;
+        }
+    }
+
+    /// The recycled chain after root.
+    fn chain(self: *Lookup, root: u32, out: []u32) usize {
+        var t = root;
+        for (out, 0..) |*o, i| {
+            const n = if (t < self.next.items.len) self.next.items[t] else none;
+            if (n == none) return i;
+            o.* = n;
+            t = n;
+        }
+        return out.len;
     }
 
     pub fn specOptions(self: *Lookup) spec.Options {
         return .{
-            .drafter = .{ .ctx = self, .propose = propose, .prompt = prompt, .observe = observe },
+            .drafter = .{ .ctx = self, .propose = propose, .prompt = prompt, .observe = observe, .rows = if (self.recycle) rows else null },
             .max_draft = self.depth.max_depth,
             .min_accept = 0.4,
             .adapt = spec.adaptDefault(),
@@ -225,7 +258,12 @@ pub const Lookup = struct {
         // Between prompt callbacks, each proposal extends the previous history.
         // This also catches up after plain steps while the acceptance gate is paused.
         for (history[self.index.tokens.items.len..]) |token| self.index.append(token) catch return 0;
-        return self.index.propose(history, out[0..@min(out.len, self.depth.suggest())]);
+        const lim = out[0..@min(out.len, self.depth.suggest())];
+        const n = self.index.propose(history, lim);
+        if (n > 0 or !self.recycle or history.len == 0) return n;
+        const r = self.chain(history[history.len - 1], lim);
+        self.recycled += @intFromBool(r > 0);
+        return r;
     }
 
     fn observe(ctx: *anyopaque, accepted: usize, drafted: usize) void {

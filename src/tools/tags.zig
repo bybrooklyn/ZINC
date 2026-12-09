@@ -147,6 +147,116 @@ pub fn span(s: []const u8, open: Tag) ?usize {
     return null;
 }
 
+/// Half-open byte range [start, end) of an element's span.
+pub const Range = struct { start: usize, end: usize };
+
+/// One-pass table of every open tag's element end (past its matching close),
+/// keyed by the open tag's start. Unclosed opens have no entry. Raw, self-closing
+/// and void tags end at their own end. Same answers as `span`, in one pass.
+pub fn spans(a: std.mem.Allocator, s: []const u8) !std.AutoHashMap(usize, Range) {
+    var out = std.AutoHashMap(usize, Range).init(a);
+    errdefer out.deinit();
+    var open: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+    defer {
+        var it = open.iterator();
+        while (it.next()) |e| {
+            a.free(e.key_ptr.*);
+            e.value_ptr.deinit(a);
+        }
+        open.deinit(a);
+    }
+    var it: Iter = .{ .s = s };
+    while (it.next()) |t| {
+        if (!t.closing and (t.raw or t.self_close or t.isAny(&void_names))) {
+            try out.put(t.start, .{ .start = t.start, .end = t.end });
+            continue;
+        }
+        // lowercase the name (tags may be any case); a new stack's key is an owned copy
+        var buf: [64]u8 = undefined;
+        const name: []const u8 = if (t.name.len <= buf.len) std.ascii.lowerString(&buf, t.name) else blk: {
+            const b = try a.alloc(u8, t.name.len);
+            @memcpy(b, t.name);
+            for (b) |*c| c.* = std.ascii.toLower(c.*);
+            break :blk b;
+        };
+        defer if (t.name.len > buf.len) a.free(@constCast(name));
+        const gop = try open.getOrPut(a, name);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try a.dupe(u8, name);
+            gop.value_ptr.* = .empty;
+        }
+        const stack = gop.value_ptr;
+        if (t.closing) {
+            if (stack.pop()) |start| try out.put(start, .{ .start = start, .end = t.end });
+        } else {
+            try stack.append(a, t.start);
+        }
+    }
+    return out;
+}
+
+fn checkTable(a: std.mem.Allocator, pg: []const u8) !void {
+    var tab = try spans(a, pg);
+    defer tab.deinit();
+    var it: Iter = .{ .s = pg };
+    while (it.next()) |t| {
+        if (t.closing) continue;
+        const want = span(pg, t);
+        const got = tab.get(t.start);
+        if (want) |w| {
+            try std.testing.expect(got != null);
+            try std.testing.expectEqual(w, got.?.end);
+        } else try std.testing.expect(got == null);
+    }
+}
+
+test "one-pass spans table agrees with span (oracle)" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "<div><div></div></div><p>x",
+        "<DIV><div></div></DIV>",
+        "<span/><br><img src=x><p>hi</p>",
+        "<script>if(a<b)'</div>'</script><div>x</div>",
+        "<style>a{}</style>text",
+        "</stray><div>unclosed",
+        "<article><article></article></article>",
+        "<unknown-long-tag-name-over-sixty-four-chacters-long-xyz><unknown-long-tag-name-over-sixty-four-chacters-long-xyz></unknown-long-tag-name-over-sixty-four-chacters-long-xyz></unknown-long-tag-name-over-sixty-four-chacters-long-xyz>",
+        "<div title='</div>'><div>i</div></div>",
+        "",
+        "no tags at all",
+    }) |pg| try checkTable(a, pg);
+    // random tag soups: small name set, random nesting, unclosed and stray closes
+    var rng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rnd = rng.random();
+    var soup: std.ArrayList(u8) = .empty;
+    defer soup.deinit(a);
+    const names = [_][]const u8{ "div", "span", "p", "ARC", "script", "br", "unknown-long-name" };
+    var iter: usize = 0;
+    while (iter < 2000) : (iter += 1) {
+        soup.clearRetainingCapacity();
+        const ntags = rnd.intRangeLessThan(usize, 0, 60);
+        var k: usize = 0;
+        while (k < ntags) : (k += 1) {
+            const roll = rnd.intRangeLessThan(u32, 0, 100);
+            const nm = names[rnd.intRangeLessThan(usize, 0, names.len)];
+            if (roll < 45) {
+                try soup.appendSlice(a, "<");
+                try soup.appendSlice(a, nm);
+                try soup.appendSlice(a, ">");
+            } else if (roll < 70) {
+                try soup.appendSlice(a, "</");
+                try soup.appendSlice(a, nm);
+                try soup.appendSlice(a, ">");
+            } else if (roll < 85) {
+                try soup.appendSlice(a, "<");
+                try soup.appendSlice(a, nm);
+                try soup.appendSlice(a, "/>");
+            } else try soup.appendSlice(a, "text < notatag ");
+        }
+        try checkTable(a, soup.items);
+    }
+}
+
 test "tags, attributes, spans" {
     const s = "<!-- <div> --><DIV class='a b' data-x=1 hidden><div>in</div><script>if (a<b) '</div>'</script></div><p>t";
     var it: Iter = .{ .s = s };

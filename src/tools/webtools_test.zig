@@ -46,7 +46,7 @@ test "web_search: junk out, one number per page, dates, a repeat costs nothing" 
     var f: Fx = .{ .s = .{ .sock = -1, .port = 0, .replies = &replies } };
     try f.s.start();
     defer f.s.stop();
-    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .search_url = try a.dupe(u8, f.s.url(&f.buf, "/html/?q=")) } };
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, f.s.url(&f.buf, "/html/?q=")) } };
     const r = try f.call(a, "web_search", "{\"query\":\"newest large language model research\",\"recency\":\"month\",\"n\":8}");
     try testing.expect(r.ok);
     try testing.expect(std.mem.startsWith(u8, r.text, "Results for \"newest large language model research 20")); // the year added
@@ -69,7 +69,7 @@ test "fetch_url: the relevant sections of an article, a listing said to be one, 
     var f: Fx = .{ .s = .{ .sock = -1, .port = 0, .replies = &replies } };
     try f.s.start();
     defer f.s.stop();
-    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000 } };
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0 } };
     const p = try f.fetch(a, "/abs/2612.01234", ",\"query\":\"computer-use agents task success\"");
     try testing.expect(std.mem.startsWith(u8, p.text, "[1] Lookahead Preference Models for Computer-Use Agents\nhttp://127.0.0.1:"));
     try testing.expect(has(p.text, "/abs/2612.01234 \u{b7} 127.0.0.1 \u{b7} 2026-12-07\n"));
@@ -102,23 +102,23 @@ test "backends: SearXNG on a private address, a failing one falls back to DuckDu
     try f.s.start();
     defer f.s.stop();
     // no allow_private: only the configured SearXNG URL may be private
-    f.env = .{ .io = testing.io, .web = .{ .timeout_ms = 3000 }, .search = .{ .backend = .searxng, .url = try a.dupe(u8, f.s.url(&f.buf, "")) } };
+    f.env = .{ .io = testing.io, .web = .{ .timeout_ms = 3000, .pace_ms = 0 }, .search = .{ .backend = .searxng, .url = try a.dupe(u8, f.s.url(&f.buf, "")) } };
     const r = try f.call(a, "web_search", "{\"query\":\"x\"}");
     try testing.expect(has(r.text, "[1] From SearXNG\nhttps://searx.example/a"));
     const page = f.fetch(a, "/news", "");
     try testing.expectError(error.PrivateAddress, page); // fetches still refuse it
     var b2: [128]u8 = undefined;
-    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .search_url = try a.dupe(u8, f.s.url(&b2, "/html/?q=")) }, .search = .{ .backend = .brave, .key = "secret-key", .url = try a.dupe(u8, f.s.url(&f.buf, "/brave")) } };
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, f.s.url(&b2, "/html/?q=")) }, .search = .{ .backend = .brave, .key = "secret-key", .url = try a.dupe(u8, f.s.url(&f.buf, "/brave")) } };
     const fb = try f.call(a, "web_search", "{\"query\":\"llm research\"}");
     try testing.expect(has(fb.text, "(Brave failed (Unauthorized); these are from DuckDuckGo)"));
     try testing.expect(!has(fb.text, "secret-key"));
     // DuckDuckGo's 202: once more after a pause, then the lite page; "latest": year and a month
     var b3: [128]u8 = undefined;
     var b4: [128]u8 = undefined;
-    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .retry_ms = 10, .search_url = try a.dupe(u8, f.s.url(&b3, "/blocked/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b4, "/lite/?q=")) } };
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, f.s.url(&b3, "/blocked/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b4, "/lite/?q=")) } };
     const lt = try f.call(a, "web_search", "{\"query\":\"latest LLM news\"}");
     try testing.expect(lt.ok);
     try testing.expect(has(lt.text, " (past month; today is ") and has(lt.text, "(the newest asked: added the year and kept to the past month)"));
-    try testing.expect(has(lt.text, "(DuckDuckGo refused its html page; these are from its lite page)"));
+    try testing.expect(has(lt.text, "(DuckDuckGo refused (rests 30 s); these are from DuckDuckGo lite)"));
     try testing.expect(has(lt.text, "] LLM news this week\nhttps://example.org/llm-news"));
 }

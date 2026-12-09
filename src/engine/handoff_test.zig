@@ -33,7 +33,8 @@ test "decode with the handoff by kernels is the copies' decode, bit for bit" {
         const n0 = gpu.hand.gets;
         const b = try dt.run(&w, gpu, pool, slots, null);
         defer gpa.free(b);
-        try testing.expect(gpu.hand.gets >= n0 + 96 * w.model.layers.len);
+        // a flag a layer: the handoff's, or GPU routing's (xroute.zig, cached layers)
+        try testing.expect(gpu.hand.gets + dt.last_xr[0] >= n0 + 96 * w.model.layers.len);
         try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
     }
     try testing.expect(!gpu.failed);

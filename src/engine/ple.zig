@@ -5,6 +5,7 @@ const Mat = mat.Mat;
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
 const math = @import("math.zig");
+const Pool = @import("pool.zig").Pool;
 const sigmoid = math.sigmoid;
 const silu = math.silu;
 const dot = math.dot;
@@ -344,6 +345,72 @@ pub fn core(c: *const Config, p: *const Ple, ps: *PleState, streams: []f32, key:
     }
     @memcpy(ps.ring[ps.next * H4 ..][0..H4], scratch);
     ps.next = (ps.next + 1) % frames;
+}
+
+const max_taps = 16;
+
+/// `core` for n tokens in order (streams and key [n][hc*H], value [n][H], cin [n][hc*H]
+/// scratch), the same floats as n calls of core (ple_test.zig checks): a token's norms, gate
+/// and conv input depend on nothing before it, and its conv reads earlier tokens' inputs
+/// (cin) or the ring from before the chunk, so both steps run across the pool a token each.
+pub fn coreChunk(c: *const Config, p: *const Ple, ps: *PleState, pool: ?*Pool, streams: []f32, key: []f32, value: []const f32, n: usize, cin: []f32) void {
+    const H4 = c.hidden_size * c.hc_count;
+    const frames = ps.ring.len / H4;
+    std.debug.assert(p.kernel <= max_taps and (p.kernel - 1) * p.dilation <= frames);
+    const Ctx = struct {
+        c: *const Config,
+        p: *const Ple,
+        ps: *PleState,
+        streams: []f32,
+        key: []f32,
+        value: []const f32,
+        cin: []f32,
+        next0: usize,
+        frames: usize,
+        fn norms(x: *anyopaque, t: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(x));
+            const H = j.c.hidden_size;
+            const H4_ = H * j.c.hc_count;
+            const k = j.key[t * H4_ ..][0..H4_];
+            const sc = j.cin[t * H4_ ..][0..H4_];
+            groupRms(k, j.p.key1p, H, j.c.rms_norm_eps, k);
+            groupRms(j.streams[t * H4_ ..][0..H4_], j.p.query1p, H, j.c.rms_norm_eps, sc);
+            const inv_sqrt_h = 1.0 / @sqrt(@as(f32, @floatFromInt(H)));
+            for (0..j.c.hc_count) |s| {
+                var gate = dot(k[s * H ..][0..H], sc[s * H ..][0..H]) * inv_sqrt_h;
+                const mag = @sqrt(@max(@abs(gate), 1e-6));
+                gate = if (gate > 0) mag else if (gate < 0) -mag else 0.0;
+                const sg = sigmoid(gate);
+                for (k[s * H ..][0..H], j.value[t * H ..][0..H]) |*g, v| g.* = sg * v;
+            }
+            groupRms(k, j.p.conv1p, H, j.c.rms_norm_eps, sc);
+        }
+        fn conv(x: *anyopaque, t: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(x));
+            const H4_ = j.c.hidden_size * j.c.hc_count;
+            const K = j.p.kernel;
+            var src: [max_taps][*]const f32 = undefined; // tap k's input row
+            for (0..K - 1) |k| {
+                const age = (K - 1 - k) * j.p.dilation;
+                src[k] = if (age <= t) j.cin[(t - age) * H4_ ..].ptr else j.ps.ring[(((j.next0 + t) % j.frames + j.frames - age) % j.frames) * H4_ ..].ptr;
+            }
+            const last = j.cin[t * H4_ ..][0..H4_];
+            const kk = j.key[t * H4_ ..][0..H4_];
+            const st = j.streams[t * H4_ ..][0..H4_];
+            for (0..H4_) |ch| {
+                var acc = j.p.conv[ch * K + K - 1] * last[ch];
+                for (0..K - 1) |k| acc += j.p.conv[ch * K + k] * src[k][ch];
+                st[ch] += kk[ch] + silu(acc);
+            }
+        }
+    };
+    var ctx: Ctx = .{ .c = c, .p = p, .ps = ps, .streams = streams, .key = key, .value = value, .cin = cin, .next0 = ps.next, .frames = frames };
+    for ([_]*const fn (*anyopaque, usize) void{ Ctx.norms, Ctx.conv }) |f| {
+        if (pool) |pl| pl.run(n, &ctx, f) else for (0..n) |t| f(&ctx, t);
+    }
+    // the ring keeps the last `frames` inputs, each in the slot core would give it
+    for (n -| frames..n) |t| @memcpy(ps.ring[((ps.next + t) % frames) * H4 ..][0..H4], cin[t * H4 ..][0..H4]);
+    ps.next = (ps.next + n) % frames;
 }
 
 test {

@@ -219,7 +219,7 @@ pub const Out = struct {
     }
 
     fn stopReason(r: *const loop.Outcome) []const u8 {
-        return if (r.client_calls.len > 0) "tool_use" else if (r.truncated) "max_tokens" else "end_turn";
+        return if (r.client_calls.len > 0) "tool_use" else if (r.truncated) "max_tokens" else if (r.stop != null) "stop_sequence" else "end_turn";
     }
 
     /// The end of the turn: message_delta + message_stop, or the whole message.
@@ -227,7 +227,7 @@ pub const Out = struct {
         try o.head();
         try o.close();
         if (o.stream) {
-            try o.sse("message_delta", .{ .type = "message_delta", .delta = .{ .stop_reason = stopReason(r), .stop_sequence = null }, .usage = o.usage(r) });
+            try o.sse("message_delta", .{ .type = "message_delta", .delta = .{ .stop_reason = stopReason(r), .stop_sequence = if (std.mem.eql(u8, stopReason(r), "stop_sequence")) r.stop else null }, .usage = o.usage(r) });
             return o.sse("message_stop", .{ .type = "message_stop" });
         }
         var content: std.ArrayList(u8) = .empty;
@@ -237,7 +237,7 @@ pub const Out = struct {
             try content.appendSlice(o.a(), b);
         }
         try content.append(o.a(), ']');
-        const doc = try std.fmt.allocPrint(o.a(), "{{\"id\":\"{s}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{s}\",\"content\":{s},\"stop_reason\":\"{s}\",\"stop_sequence\":null,\"usage\":{f}}}", .{ try o.msgId(), http.model_id, content.items, stopReason(r), std.json.fmt(o.usage(r), .{}) });
+        const doc = try std.fmt.allocPrint(o.a(), "{{\"id\":\"{s}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{s}\",\"content\":{s},\"stop_reason\":\"{s}\",\"stop_sequence\":{f},\"usage\":{f}}}", .{ try o.msgId(), http.model_id, content.items, stopReason(r), std.json.fmt(if (std.mem.eql(u8, stopReason(r), "stop_sequence")) r.stop else null, .{}), std.json.fmt(o.usage(r), .{}) });
         http.sendHttp(o.fd, "200 OK", "application/json", doc);
     }
 };

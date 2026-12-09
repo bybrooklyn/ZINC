@@ -198,7 +198,7 @@ pub fn packSingleShard(
     defer std.posix.munmap(raw);
 
     const hdr_len = std.mem.readInt(u64, raw[0..8], .little);
-    if (8 + hdr_len > raw.len) return error.InvalidSafetensors;
+    if (hdr_len > safetensors.max_header or 8 + hdr_len > raw.len) return error.InvalidSafetensors; // no wrap
     var idx = try safetensors.parseHeader(alloc, raw[8 .. 8 + @as(usize, @intCast(hdr_len))], raw.len);
     defer idx.deinit();
 
@@ -408,4 +408,21 @@ test "zn pack: multi-shard streaming pack with BP2/BP3/Q4/FP16 + shard cleanup" 
     var p = try qpk.openMem(alloc, raw_qpk, true);
     defer p.deinit();
     try std.testing.expectEqual(@as(usize, 4), p.tensors.len);
+}
+
+test "zn pack: a header length near 2^64 is refused, not wrapped" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], std.math.maxInt(u64) - 3, .little); // 8 + it wraps to 4
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.safetensors", .data = &bytes });
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    const sp = try std.fmt.bufPrint(&b1, ".zig-cache/tmp/{s}/s.safetensors", .{tmp.sub_path});
+    const out = try std.fmt.bufPrint(&b2, ".zig-cache/tmp/{s}/out.qpk", .{tmp.sub_path});
+    var sw = try qpk.StreamWriter.init(std.testing.allocator, out);
+    defer sw.deinit();
+    var stats: PackStats = .{};
+    try std.testing.expectError(error.InvalidSafetensors, packSingleShard(io, std.testing.allocator, &sw, sp, planBudget(32.0), &stats, false));
 }

@@ -42,7 +42,7 @@ pub fn machine(r: anytype) !void {
         const lim = @import("../gpu/metal.zig").Backend.limits();
         ws = d.vram_total;
         try r.line(.ok, "GPU", "{s} (Apple family {d}), Metal working set {d:.1} GiB, largest buffer {d:.1} GiB", .{ d.nameSlice(), d.cc_major, gib(ws), gib(lim.max_buffer) });
-        if (std.c.getenv("ZINC_METAL") == null) try r.fix("the Metal backend is experimental and off: ZINC_METAL=1 turns it on; `zn metal-check` tests it", .{});
+        if (!hal.metalWanted()) try r.fix("the Metal backend is experimental and off: ZINC_GPU=metal (or ZINC_METAL=1) turns it on; `zn metal-check` tests it", .{});
     } else try r.line(.warn, "GPU", "no Metal device: everything runs on the CPU", .{});
     const pl = pm.plan(qwen4, pm.qwen4_weights, .{ .ram = m.total, .working_set = ws }, 8192);
     try r.line(if (pl.cpu_budget >= pl.min_file) .ok else .warn, "experts", "{d:.1} GiB fits beside the int8 trunk ({d:.1}), 8K context and the PLE cache; smallest file {d:.1} GiB", .{ gib(pl.cpu_budget), gib(pl.trunk), gib(pl.min_file) });

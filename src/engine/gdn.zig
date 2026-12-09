@@ -37,13 +37,13 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
     const a = st.gdn_a[0..nv];
     const b = st.gdn_b[0..nv];
     st.matvecs(&.{ g.qkv, g.z, g.a, g.b }, x, &.{ raw, z, a, b });
-    core(c, st.pool, g, gs, raw, z, a, b, st.gdn_qkv[0..conv_dim], st.gdn_delta[0..c.v_head_dim], st.gdn_o[0..value_dim]);
+    core(c, st.pool, g, gs, raw, z, a, b, st.gdn_qkv[0..conv_dim], st.gdn_o[0..value_dim]);
     st.matvec(g.out, st.gdn_o[0..value_dim], out);
 }
 
 /// One token's conv and recurrence from its projections (raw = qkv x, z, a, b); writes the
-/// gated, normed head outputs to o. qkv and delta are scratch.
-pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: []const f32, z: []const f32, a: []const f32, b: []const f32, qkv: []f32, delta: []f32, o_all: []f32) void {
+/// gated, normed head outputs to o. qkv is scratch.
+pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: []const f32, z: []const f32, a: []const f32, b: []const f32, qkv: []f32, o_all: []f32) void {
     const nv = c.num_v_heads;
     const key_dim = c.num_k_heads * c.k_head_dim;
     const conv_dim = raw.len;
@@ -82,7 +82,6 @@ pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: [
         }
     };
     var ctx: Ctx = .{ .c = c, .g = g, .gs = gs, .q = q, .k = k, .v = v, .z = z, .a = a, .b = b, .o_all = o_all };
-    _ = delta;
     // the heads are independent; across the pool they take ~1/threads of the time
     if (pool) |pl| pl.run(nv, &ctx, Ctx.work) else for (0..nv) |h| Ctx.work(&ctx, h);
 }

@@ -2,17 +2,18 @@
 //! them for the GPU, beside the CPU): the community's inverted U (llama.cpp
 //! --moe-cache-cpu-share, +10-17% on a PCIe 4 x8 laptop). Calibrated constants, no timing.
 //! The 3070 Ti box: an expert is 23 us of CPU reads (1.36 MB at 57 GB/s) against 68 us of
-//! upload (1.62 MB of 4-bit rows at ~24 GB/s), and today each upload also needs a ~250 us
-//! host conversion (xcache.convert) on the busy pool, so the split pays only with raw-copy
-//! fills and uploads that add DRAM bandwidth rather than take it (`zn bench dma`, loaded box:
-//! CPU reads 50 GB/s alone, 45 beside 24 GB/s of uploads: steal ~0.1).
+//! upload (~24 GB/s). A fill used to need a ~180-250 us host conversion; the cache now holds
+//! the file's tiles, so it is a 27 us copy into the pinned ring (xcache.stage, `zn bench
+//! vram`, measured) or none from page-locked experts. The split pays with uploads that add
+//! DRAM bandwidth rather than take it (`zn bench dma`, loaded box: CPU reads 50 GB/s alone,
+//! 45 beside 24 GB/s of uploads: steal ~0.1).
 const std = @import("std");
 
 pub const Cost = struct {
     cpu_us: f64 = 23, // a miss computed on the CPU
     up_us: f64 = 68, // a miss uploaded
-    conv_us: f64 = 250, // ... its host conversion first (0: raw copy or pre-converted)
-    stage_us: f64 = 0, // ... a copy into a pinned ring when the experts are not page-locked (~60)
+    conv_us: f64 = 0, // ... a host conversion first (the old 4-bit rows: ~250)
+    stage_us: f64 = 27, // ... its copy into the pinned ring (0: page-locked experts)
     threads: f64 = 8, // the conversion spreads over the pool
     gpu_us: f64 = 4, // the GPU's kernels for an uploaded expert
     steal: f64 = 0, // share of the CPU's read rate uploads take while they run (`zn bench dma`)
@@ -46,22 +47,22 @@ pub const Cost = struct {
 
 test "conversion on the pool: never upload; raw copies: one of seven" {
     const t = std.testing;
-    const today: Cost = .{};
-    for (0..9) |m| try t.expectEqual(@as(usize, 0), today.pick(m));
-    const raw: Cost = .{ .conv_us = 0 };
+    const conv: Cost = .{ .conv_us = 250, .stage_us = 0 };
+    for (0..9) |m| try t.expectEqual(@as(usize, 0), conv.pick(m));
+    const raw: Cost = .{ .stage_us = 0 }; // page-locked experts
     try t.expectEqual(@as(usize, 1), raw.pick(7)); // 6 x 23 = 138 vs 72; two: 144 > 138
     try t.expect(raw.gain(7) > 0.1 and raw.gain(7) < 0.2);
     try t.expectEqual(@as(usize, 0), raw.pick(2)); // one upload outlasts two CPU experts
-    // staged through a pinned ring (experts not locked): still one, smaller gain
-    const st: Cost = .{ .conv_us = 0, .stage_us = 60 };
+    // staged through the pinned ring (today's fills): still one, smaller gain
+    const st: Cost = .{};
     try t.expect(st.pick(7) == 1 and st.gain(7) < raw.gain(7));
-    // as measured (steal 0.1): two uploads (5 x 25.6 = 128 vs 144), ~10%
-    const m: Cost = .{ .conv_us = 0, .steal = 0.1 };
+    // as measured (steal 0.1), page-locked: two uploads (5 x 25.6 = 128 vs 144), ~10%
+    const m: Cost = .{ .stage_us = 0, .steal = 0.1 };
     try t.expect(m.pick(7) == 2 and m.gain(7) > 0.08 and m.gain(7) < 0.12);
     // uploads that take half the CPU's reads: no gain
-    try t.expectEqual(@as(usize, 0), (Cost{ .conv_us = 0, .steal = 0.5 }).pick(7));
+    try t.expectEqual(@as(usize, 0), (Cost{ .steal = 0.5 }).pick(7));
     // the laptop (PCIe 4 x8, ~2x slower CPU reads): its optimum CPU share ~0.75
-    const lap: Cost = .{ .conv_us = 0, .cpu_us = 45, .up_us = 120 };
+    const lap: Cost = .{ .stage_us = 0, .cpu_us = 45, .up_us = 120 };
     const j = lap.pick(8);
     try t.expect(j >= 2 and j <= 3 and lap.gain(8) > 0.1);
 }

@@ -34,17 +34,34 @@ fn run(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "help")) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | expert-ladder | alloc | sensitivity | gate | calib | calib-gen | compile | mtp-accept | mtp-tune | claude | codex | pi [--persist] | hermes | opencode | status | stop | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf | eval [--quick] | metal-check [--bench]>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | expert-ladder | alloc | sensitivity | gate | calib | calib-gen | compile | mtp-accept | mtp-tune | qch-train | claude | codex | pi [--persist] | hermes | opencode | status | stop | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf | eval [--quick] | metal-check [--bench]>\n", .{});
         try stderr.writeAll("gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.\n");
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     }
 
     const cmd = args[1];
+    // --ram N / --lite (docs/36): one RAM budget for the engine; no scope floor then
+    const rb = zinc.engine.ram_budget;
+    const takes_ram = for ([_][]const u8{ "serve", "chat", "gen", "bench", "perf", "plan" }) |c| {
+        if (std.mem.eql(u8, cmd, c)) break true;
+    } else false;
+    const rest: []const []const u8 = if (takes_ram) (try rb.strip(arena, @ptrCast(args[2..]), stderr)) orelse {
+        try stderr.flush();
+        return @backingInt(zinc.config.ExitCode.usage);
+    } else @ptrCast(args[2..]);
+    if (rb.request) |n| {
+        const z = zinc.engine.placement.qwen4;
+        if (rb.split(z, n, 1 << 20, .{})) |_| {} else |_| {
+            try rb.refusal(z, n, .{}, stderr);
+            try stderr.flush();
+            return @backingInt(zinc.config.ExitCode.usage);
+        }
+    }
     // serve/chat: re-run in a memory-floored user scope when that keeps the experts best
-    zinc.scope.maybe(io, arena, init.environ_map, args, zinc.engine.placement.qwen4.experts_file);
-    if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
-    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, args[2..], stdout, stderr);
+    if (rb.request == null) zinc.scope.maybe(io, arena, init.environ_map, args, zinc.engine.placement.qwen4.experts_file);
+    if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, rest, stdout, stderr);
+    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, if (rb.request != null) try withLocal(arena, rest) else rest, stdout, stderr);
 
     if (std.mem.eql(u8, cmd, "setup") or std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
         var list_only = std.mem.eql(u8, cmd, "devices");
@@ -147,8 +164,8 @@ fn run(init: std.process.Init) !u8 {
         return 0;
     }
 
-    if (std.mem.eql(u8, cmd, "plan")) return zinc.plan_cmd.run(io, init.gpa, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "gen")) return zinc.gen.run(io, init.gpa, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "plan")) return zinc.plan_cmd.run(io, init.gpa, rest, stdout);
+    if (std.mem.eql(u8, cmd, "gen")) return zinc.gen.run(io, init.gpa, rest, stdout);
     if (std.mem.eql(u8, cmd, "quant")) return zinc.quant_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "zir")) return zinc.zir_cmd.run(io, init.gpa, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "kld")) return zinc.kld_cmd.run(io, init.gpa, arena, args[2..], stdout);
@@ -163,6 +180,7 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "ple-extract")) return zinc.ple_extract_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "mtp-accept")) return zinc.mtp_accept_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
     if (std.mem.eql(u8, cmd, "mtp-tune")) return zinc.mtp_tune_cmd.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "qch-train")) return zinc.qch_train_cmd.run(io, init.gpa, arena, args[2..], stdout);
 
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) return @backingInt(zinc.config.ExitCode.usage);
@@ -175,10 +193,10 @@ fn run(init: std.process.Init) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "vision-check")) return zinc.vision_check.run(io, init.gpa, arena, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "perf")) return zinc.perf.run(io, init.gpa, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "perf")) return zinc.perf.run(io, init.gpa, rest, stdout);
     if (std.mem.eql(u8, cmd, "eval")) return zinc.eval_cmd.run(io, init.gpa, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "bench")) {
-        if (args.len > 2 and std.mem.eql(u8, args[2], "model")) return zinc.perf.run(io, init.gpa, args[3..], stdout);
+        if (rest.len > 0 and std.mem.eql(u8, rest[0], "model")) return zinc.perf.run(io, init.gpa, rest[1..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return zinc.gpu_bench.run(arena, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "step")) return zinc.step_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "round")) return zinc.round_bench.run(io, init.gpa, stdout);
@@ -191,6 +209,8 @@ fn run(init: std.process.Init) !u8 {
         }
         if (args.len > 2 and std.mem.eql(u8, args[2], "defer")) return zinc.defer_bench.run(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "prefetch")) return zinc.prefetch_bench.main(io, arena, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "pick")) return zinc.pick_bench.main(arena, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "recycle")) return zinc.recycle_bench.run(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xcache")) return zinc.xcache_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "dma")) return zinc.dma_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xhot")) return zinc.xhot_bench.run(io, init.gpa, args[3..], stdout);
@@ -208,4 +228,12 @@ fn run(init: std.process.Init) !u8 {
     try stderr.print("zn: unknown command '{s}'\n", .{cmd});
     try stderr.flush();
     return @backingInt(zinc.config.ExitCode.usage);
+}
+
+/// `zn chat --ram N` loads the model here (a running server has its own budget).
+fn withLocal(a: std.mem.Allocator, rest: []const []const u8) ![]const []const u8 {
+    const v = try a.alloc([]const u8, rest.len + 1);
+    @memcpy(v[0..rest.len], rest);
+    v[rest.len] = "--local";
+    return v;
 }

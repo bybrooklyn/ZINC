@@ -10,7 +10,7 @@ set -euo pipefail
 DATA_DIR="$HOME/.zinc"
 if [[ ! -e "$DATA_DIR" && -e "$HOME/.q4z" ]]; then DATA_DIR="$HOME/.q4z"; fi
 ZINC_BIN_DIR="${ZINC_BIN_DIR:-$HOME/.local/bin}"
-ZINC_RELEASE_URL="${ZINC_RELEASE_URL:-https://github.com/bybrooklyn/ZInC/releases/latest/download}"
+ZINC_RELEASE_URL="${ZINC_RELEASE_URL:-https://github.com/bybrooklyn/Zinc/releases/latest/download}"
 ZIG_VER="0.17.1"
 ZIG_MIN="0.17.0" # build.zig.zon minimum_zig_version
 # bun for the chat UI: a pinned release, checked against these (its SHASUMS256.txt)
@@ -145,7 +145,7 @@ build_source() {
     if [ -d "$SRC_DIR/.git" ]; then
       git -C "$SRC_DIR" pull --ff-only
     else
-      git clone --depth 1 https://github.com/bybrooklyn/ZInC.git "$SRC_DIR"
+      git clone --depth 1 https://github.com/bybrooklyn/Zinc.git "$SRC_DIR"
     fi
   fi
   build_ui "$SRC_DIR"

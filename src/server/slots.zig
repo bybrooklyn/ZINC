@@ -69,6 +69,8 @@ pub const Slots = struct {
         ctx: *anyopaque,
         enter: *const fn (*anyopaque) void,
         leave: *const fn (*anyopaque) void,
+        /// Whether speculative work may start now (null: always).
+        spare: ?*const fn (*anyopaque) bool = null,
     };
 
     pub fn init(gpa: std.mem.Allocator, model: *const engine.Model, settings: Settings, n: usize, budget: usize) !Slots {
@@ -101,8 +103,24 @@ pub const Slots = struct {
 
     /// pick's slot index, marked busy until release (error.AllBusy: none free).
     pub fn pickIndex(self: *Slots, prompt: []const u32, images: []const Image) !usize {
+        return self.pickWith(prompt, images, false);
+    }
+
+    /// pickIndex for a draft (speculative prefill): never evicts, never goes over the
+    /// budget or the RAM free, never wakes a paused server (error.NoRoom: skip it).
+    pub fn pickSpec(self: *Slots, prompt: []const u32) !usize {
+        return self.pickWith(prompt, &.{}, true);
+    }
+
+    /// pickIndex for a draft with images: never evicts, never over budget/RAM.
+    pub fn pickSpecImages(self: *Slots, prompt: []const u32, images: []const Image) !usize {
+        return self.pickWith(prompt, images, true);
+    }
+
+    fn pickWith(self: *Slots, prompt: []const u32, images: []const Image, spec: bool) !usize {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.settings.max_context) return error.ContextTooLong;
+        if (spec) if (self.hook) |h| if (h.spare) |f| if (!f(h.ctx)) return error.NoRoom;
         if (self.hook) |h| h.enter(h.ctx);
         errdefer if (self.hook) |h| h.leave(h.ctx);
         var best: ?usize = null;
@@ -119,17 +137,29 @@ pub const Slots = struct {
             const p = prefixLen(x.snap_tokens.items, prompt);
             const spans = x.st.spans.items.len;
             const snap_spans = if (x.snap) |sn| @min(sn.spans_len, spans) else 0;
-            const n = @max(
+            var n = @max(
                 if (h > 0 and imagesMatch(x, images, h, spans)) h else 0,
                 if (p > 0 and imagesMatch(x, images, p, snap_spans)) p else 0,
             );
+            if (spec and n == 0) { // a draft's home slot: the one sharing the longest history prefix
+                const l = @max(Session.lcp(x.history.items, prompt), Session.lcp(x.snap_tokens.items, prompt));
+                if (l > 0) n = l;
+            }
             if (n > best_len) {
                 best_len = n;
                 best = i;
             }
             if (lru == null or self.stats[i].used < self.stats[lru.?].used) lru = i;
         }
+        if (spec and best == null and free == null) return error.NoRoom; // no one's slot to take
         const i = best orelse free orelse lru orelse return error.AllBusy;
+        if (spec) { // room for the prefill without evicting anyone, in budget and in RAM
+            const per = perConversation(self.model, 1) - perConversation(self.model, 0);
+            const snap = if (self.sessions[i]) |*x| (if (x.snap == null) stateBytes(x) else 0) else 2 * recurrentBytes(self.model);
+            const extra = (prompt.len - best_len) * per + snap;
+            if (self.usedBytes() +| extra > self.budget) return error.NoRoom;
+            if (engine.kv_room.avail()) |a| if (a < 2 * extra + engine.kv_room.margin) return error.NoRoom;
+        }
         if (best == null and self.sessions[i] != null) self.evict(i);
         if (self.sessions[i] == null) self.sessions[i] = try self.make();
         self.clock += 1;

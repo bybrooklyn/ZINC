@@ -39,6 +39,7 @@ pub const StepOut = struct {
     ids: []const u32, // the reply's tokens (no stop token)
     calls: []const []const u8, // raw <tool_call> bodies
     truncated: bool = false,
+    stop: ?[]const u8 = null, // the request stop string that ended the reply
     reused: usize = 0, // prompt tokens the session already had
     prompt_ns: u64 = 0,
     work_ns: u64 = 0,
@@ -102,6 +103,8 @@ pub const Outcome = struct {
     /// The first prompt ended inside <think> (else after "<think></think>").
     thinking: bool = true,
     truncated: bool = false,
+    /// The request stop string that ended the last reply.
+    stop: ?[]const u8 = null,
     /// Untrusted content (web pages, files, MCP results) entered the context this turn.
     tainted: bool = false,
     /// The next source number ([n]), counted over the turn.
@@ -187,6 +190,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         const history = try std.mem.concat(a, u32, &.{ ids, r.ids });
         o.ids = history;
         o.truncated = r.truncated;
+        o.stop = r.stop;
         if (r.truncated or r.calls.len == 0 or last) break;
 
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
@@ -244,9 +248,8 @@ fn nowMs() u64 {
 }
 
 /// Approve when asked to, run, report one built-in call; its text for the model. Manual
-/// mode asks for every call (unless "always" in this conversation). Once untrusted content
-/// is in the context the injection gate asks in either mode, "always" or not: MCP calls,
-/// and fetch_url to a URL not in the user's message or this turn's search results.
+/// mode asks for every call except the free ones (web_search, fetch_url) and "always" ones
+/// in this conversation; auto mode never asks. Every call is logged.
 /// `ask` false: the user's own request in auto mode (pasted URLs).
 pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !struct { step: Step, text: []const u8 } {
     const a = o.arena.allocator();
@@ -257,19 +260,15 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "" };
 
-    const gate: ?[]const u8 = if (!o.tainted) null else if (t.gated) "untrusted_content" else if (std.mem.eql(u8, t.name, "fetch_url") and !o.urlAllowed(tool.str(obj, "url") orelse "")) "untrusted_content_new_url" else null;
-    const manual = env.mode == .manual and !approvals.alwaysAllowed(conversation, t.name);
-    if (ask and (gate != null or manual)) {
+    const manual = env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
+    if (ask and manual) {
         if (!sink.can_ask) {
             step.summary = "Needs approval (stream the request to approve)";
             try sendEnd(a, sink, step);
             step.text = "This call needs the user's approval, which this client cannot give.";
             return .{ .step = step, .text = step.text };
         }
-        const ev = if (gate) |reason|
-            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation, .reason = reason }, .{})
-        else
-            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
+        const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
         try sink.send(.{ .zinc = ev });
         const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick);
         if (d == .deny) {
@@ -282,6 +281,7 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const subject = tool.str(obj, t.subject) orelse "";
     const start = if (subject.len > 0) try std.fmt.allocPrint(a, "{s} \u{201c}{s}\u{201d}", .{ t.verb, subject }) else t.verb;
     try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .summary = start }, .{}) });
+    std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
     const t0 = nowMs();
     var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites };
     const raw: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };

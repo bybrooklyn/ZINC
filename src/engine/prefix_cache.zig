@@ -2,11 +2,14 @@
 //! and tool list), for every slot: a new conversation whose prompt starts with one restores
 //! it instead of prefilling it. GDN state is a copy at that position; KV pages are forks
 //! (refcounted, kv/pages.zig), counted once however many entries share them. Past the
-//! byte budget, entries never restored go first, then the least recently used.
+//! byte budget, entries never restored go first, then the least recently used; a worthwhile
+//! one is written to disk first (conv_store) and read back on a hit when that beats prefill.
+//! A pinned entry (serve's warmed system prompt, server/warm_prompt.zig) is never dropped.
 const std = @import("std");
 const State = @import("state.zig").State;
 const Snapshot = @import("snapshot.zig").Snapshot;
 const Image = @import("session.zig").Image;
+const conv_store = @import("conv_store.zig");
 
 pub const Entry = struct {
     tokens: []u32,
@@ -16,7 +19,18 @@ pub const Entry = struct {
     used: u64,
     len: usize,
     uses: u64 = 0, // restores
+    kind: Kind = .marked,
+
+    /// Eviction order, lowest first: unrestored periodic, unrestored marked, restored;
+    /// pinned never (null).
+    fn rank(e: *const Entry) ?u8 {
+        return if (e.kind == .pinned) null else if (e.uses > 0) 2 else if (e.kind == .periodic) 0 else 1;
+    }
 };
+
+/// periodic: left by prefill's own cadence; marked: at a system turn's end or where
+/// conversations part; pinned: serve's warmed prefix, kept until another is pinned.
+pub const Kind = enum { periodic, marked, pinned };
 
 /// Where a chat prompt's shareable prefixes end (0: none): after its first turn (the
 /// tools) and after its leading system turns, each at the next turn's <|im_start|> (`turn`).
@@ -34,18 +48,75 @@ pub fn turnMarks(prompt: []const u32, turn: u32) [2]usize {
     return m;
 }
 
+/// What a reload from disk costs against prefilling again (both measured as they happen).
+pub const Cost = struct {
+    tps: f64 = 1500, // prefill tokens/s
+    disk_bps: f64 = 1.5e9, // bytes/s, NVMe
+
+    /// Whether reading `bytes` beats prefilling `tokens` (with a margin: reads stall the lane).
+    pub fn reloadWins(c: Cost, tokens: usize, bytes: u64) bool {
+        if (tokens < 16) return false;
+        const redo = @as(f64, @floatFromInt(tokens)) / c.tps;
+        const read = @as(f64, @floatFromInt(bytes)) / c.disk_bps;
+        return redo > 1.25 * read;
+    }
+
+    pub fn noteTps(c: *Cost, tokens: usize, ns: u64) void {
+        if (tokens < 256 or ns == 0) return;
+        const x = @as(f64, @floatFromInt(tokens)) * 1e9 / @as(f64, @floatFromInt(ns));
+        c.tps = 0.8 * c.tps + 0.2 * x;
+    }
+
+    pub fn noteDisk(c: *Cost, bytes: u64, ns: u64) void {
+        if (bytes < (1 << 20) or ns == 0) return;
+        const x = @as(f64, @floatFromInt(bytes)) * 1e9 / @as(f64, @floatFromInt(ns));
+        c.disk_bps = 0.8 * c.disk_bps + 0.2 * x;
+    }
+};
+
+/// Where a reused prefix came from.
+pub const Source = enum { slot, shared, disk };
+
+const fnv = 0x100000001b3;
+
+/// A token prefix's key: FNV-1a over its tokens (extendable one token at a time).
+pub fn hashOf(tokens: []const u32) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (tokens) |t| h = (h ^ (t +% 1)) *% fnv;
+    return h;
+}
+
+const Key = struct { hash: u64, len: usize };
+
 pub const Cache = struct {
     gpa: std.mem.Allocator,
     entries: std.ArrayList(*Entry) = .empty,
+    by_key: std.AutoHashMapUnmanaged(Key, *Entry) = .empty,
+    lens: std.ArrayList(usize) = .empty, // distinct entry lengths, ascending
+    /// KV page -> (entries holding it, bytes): shared pages count once.
+    pages: std.AutoHashMapUnmanaged(usize, Held) = .empty,
     budget: usize,
-    /// Shorter prefixes are not worth a snapshot.
-    min_len: usize = 256,
+    /// Shorter prefixes are not worth a snapshot: a fork costs the recurrent state's copy
+    /// (tens of MB, ~10 ms) against ~64 tokens of prefill.
+    min_len: usize = 64,
+    /// Prefill leaves an entry every `every` tokens (absolute positions: the same prefix
+    /// leaves the same ones in every conversation); 0: none.
+    every: usize = 1024,
     clock: u64 = 0,
     held: usize = 0,
     hits: u64 = 0,
     puts: u64 = 0,
     evictions: u64 = 0,
     rejected: u64 = 0, // states larger than the whole budget
+    /// Evicted entries worth reading back go to a file here (engine/conv_store.zig).
+    spill: ?*conv_store.Store = null,
+    cost: Cost = .{},
+    spilled: u64 = 0,
+    reuse_hits: [3]u64 = @splat(0), // by Source
+    reuse_tokens: [3]u64 = @splat(0),
+    misses: u64 = 0,
+
+    const Held = struct { n: u32, bytes: usize };
 
     pub fn init(gpa: std.mem.Allocator, budget: usize) Cache {
         return .{ .gpa = gpa, .budget = budget };
@@ -54,6 +125,9 @@ pub const Cache = struct {
     pub fn deinit(c: *Cache) void {
         for (c.entries.items) |e| c.drop(e);
         c.entries.deinit(c.gpa);
+        c.by_key.deinit(c.gpa);
+        c.lens.deinit(c.gpa);
+        c.pages.deinit(c.gpa);
     }
 
     fn drop(c: *Cache, e: *Entry) void {
@@ -62,14 +136,19 @@ pub const Cache = struct {
         c.gpa.destroy(e);
     }
 
-    /// The longest entry that is a proper prefix of `prompt` with no image inside it.
+    /// The longest entry that is a proper prefix of `prompt` with no image inside it: one
+    /// pass of the prompt's prefix hashes against the entries' keys.
     pub fn match(c: *Cache, prompt: []const u32, images: []const Image) ?*Entry {
         var best: ?*Entry = null;
-        for (c.entries.items) |e| {
-            if (e.len >= prompt.len or (best != null and e.len <= best.?.len)) continue;
-            if (images.len > 0 and images[0].start < e.len) continue;
-            if (!std.mem.eql(u32, e.tokens, prompt[0..e.len])) continue;
-            best = e;
+        var h: u64 = 0xcbf29ce484222325;
+        var at: usize = 0;
+        for (c.lens.items) |n| {
+            if (n >= prompt.len) break;
+            if (images.len > 0 and images[0].start < n) break;
+            for (prompt[at..n]) |t| h = (h ^ (t +% 1)) *% fnv;
+            at = n;
+            const e = c.by_key.get(.{ .hash = h, .len = n }) orelse continue;
+            if (std.mem.eql(u32, e.tokens, prompt[0..n])) best = e;
         }
         if (best) |e| {
             c.clock += 1;
@@ -78,9 +157,30 @@ pub const Cache = struct {
         return best;
     }
 
+    /// The next place past `from` where prefill leaves an entry of its own accord (0: none):
+    /// a multiple of `every`, short of `end` and not past the first image (at `img`).
+    pub fn nextPeriodic(c: *const Cache, from: usize, end: usize, img: ?usize) usize {
+        if (c.every == 0) return 0;
+        const n = (from / c.every + 1) * c.every;
+        if (n >= end or n < c.min_len or (img != null and img.? < n)) return 0;
+        return n;
+    }
+
     /// Its figures as a JSON field, for /health. Read without a lock.
     pub fn json(c: *const Cache, alloc: std.mem.Allocator) ![]u8 {
-        return std.fmt.allocPrint(alloc, "\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ c.entries.items.len, c.held, c.budget, c.hits, c.puts, c.evictions, c.rejected });
+        const r = c.reuse_hits;
+        const t = c.reuse_tokens;
+        return std.fmt.allocPrint(alloc, "\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d},\"spilled\":{d},\"misses\":{d},\"every\":{d},\"min_len\":{d},\"reuse\":{{\"slot\":{{\"hits\":{d},\"tokens\":{d}}},\"shared\":{{\"hits\":{d},\"tokens\":{d}}},\"disk\":{{\"hits\":{d},\"tokens\":{d}}}}}}}", .{ c.entries.items.len, c.held, c.budget, c.hits, c.puts, c.evictions, c.rejected, c.spilled, c.misses, c.every, c.min_len, r[0], t[0], r[1], t[1], r[2], t[2] });
+    }
+
+    /// A request reused `tokens` of its prompt from `src` (0 tokens: it reused nothing).
+    pub fn noteReuse(c: *Cache, src: Source, tokens: usize) void {
+        if (tokens == 0) {
+            c.misses += 1;
+            return;
+        }
+        c.reuse_hits[@backingInt(src)] += 1;
+        c.reuse_tokens[@backingInt(src)] += tokens;
     }
 
     /// e was restored.
@@ -91,11 +191,19 @@ pub const Cache = struct {
 
     /// Keep st's state as the end of `tokens` (st.pos == tokens.len), unless held already.
     pub fn put(c: *Cache, st: *State, tokens: []const u32) !void {
+        return c.putKind(st, tokens, .marked);
+    }
+
+    /// put as `kind`: periodic entries go first when room is short and are not made at all
+    /// when four would not fit; a pinned one replaces the last pinned (pin).
+    pub fn putKind(c: *Cache, st: *State, tokens: []const u32, kind: Kind) !void {
         std.debug.assert(st.pos == tokens.len);
         if (tokens.len < c.min_len) return;
-        const h = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens));
+        if (kind == .pinned and c.pin(tokens)) return;
+        const periodic = kind == .periodic;
+        const h = hashOf(tokens);
         c.clock += 1;
-        for (c.entries.items) |e| if (e.hash == h and std.mem.eql(u32, e.tokens, tokens)) {
+        if (c.by_key.get(.{ .hash = h, .len = tokens.len })) |e| if (std.mem.eql(u32, e.tokens, tokens)) {
             e.used = c.clock;
             return;
         };
@@ -106,46 +214,132 @@ pub const Cache = struct {
         e.snap = try Snapshot.init(c.gpa, st);
         errdefer e.snap.deinit();
         try e.snap.save(st);
-        e.* = .{ .tokens = e.tokens, .hash = h, .snap = e.snap, .bytes = bytesOf(&e.snap), .used = c.clock, .len = tokens.len };
-        if (e.bytes > c.budget) {
+        e.* = .{ .tokens = e.tokens, .hash = h, .snap = e.snap, .bytes = bytesOf(&e.snap), .used = c.clock, .len = tokens.len, .kind = kind };
+        if (e.bytes > c.budget or (periodic and e.bytes * 4 > c.budget)) {
             c.rejected += 1;
             return error.TooLarge;
         }
+        try c.pages.ensureUnusedCapacity(c.gpa, @intCast(pageCount(&e.snap)));
+        try c.by_key.put(c.gpa, .{ .hash = h, .len = tokens.len }, e);
+        errdefer _ = c.by_key.remove(.{ .hash = h, .len = tokens.len });
         try c.entries.append(c.gpa, e);
+        c.addLen(tokens.len) catch {};
         c.puts += 1;
-        c.recount();
-        while (c.held > c.budget and c.entries.items.len > 1) c.evict(e);
+        c.account(e, 1);
+        if (kind == .pinned) _ = c.pin(tokens);
+        while (c.held > c.budget and c.evict(e)) {}
     }
 
-    /// Drop one entry other than `keep`: never restored first, then least recently used.
-    fn evict(c: *Cache, keep: *Entry) void {
+    /// The entry ending exactly at the end of `tokens`, if held (marked used).
+    fn find(c: *Cache, tokens: []const u32) ?*Entry {
+        const e = c.by_key.get(.{ .hash = hashOf(tokens), .len = tokens.len }) orelse return null;
+        if (!std.mem.eql(u32, e.tokens, tokens)) return null;
+        c.clock += 1;
+        e.used = c.clock;
+        return e;
+    }
+
+    /// Make the entry for `tokens` the pinned one (the last pinned goes back to marked);
+    /// false: none held.
+    pub fn pin(c: *Cache, tokens: []const u32) bool {
+        const e = c.find(tokens) orelse return false;
+        for (c.entries.items) |x| if (x.kind == .pinned) {
+            x.kind = .marked;
+        };
+        e.kind = .pinned;
+        return true;
+    }
+
+    /// The pinned entry to the spill store, kept in memory (serve's stop: a restart reads it
+    /// back). Saving a conversation that extends it later supersedes the file.
+    pub fn spillPinned(c: *Cache) void {
+        for (c.entries.items) |e| if (e.kind == .pinned) c.spillOut(e);
+    }
+
+    fn addLen(c: *Cache, n: usize) !void {
+        const at = std.sort.lowerBound(usize, c.lens.items, n, struct {
+            fn f(k: usize, x: usize) std.math.Order {
+                return std.math.order(k, x);
+            }
+        }.f);
+        if (at < c.lens.items.len and c.lens.items[at] == n) return;
+        try c.lens.insert(c.gpa, at, n);
+    }
+
+    fn lenGone(c: *Cache, n: usize) void {
+        for (c.entries.items) |e| if (e.len == n) return;
+        if (std.mem.indexOfScalar(usize, c.lens.items, n)) |i| _ = c.lens.orderedRemove(i);
+    }
+
+    /// Drop one entry other than `keep`: never restored first (periodic ones before the
+    /// marked), then least recently used; never the pinned one. A worthwhile one goes to
+    /// disk on its way out. false: nothing left to drop.
+    fn evict(c: *Cache, keep: ?*Entry) bool {
         var at: ?usize = null;
         for (c.entries.items, 0..) |e, i| if (e != keep) {
+            const r = e.rank() orelse continue;
             const b = if (at) |j| c.entries.items[j] else e;
-            const first = if ((e.uses > 0) != (b.uses > 0)) b.uses > 0 else e.used < b.used;
-            if (at == null or first) at = i;
+            const br = b.rank().?;
+            if (at == null or r < br or (r == br and e.used < b.used)) at = i;
         };
-        const e = c.entries.swapRemove(at.?);
+        const e = c.entries.swapRemove(at orelse return false);
+        c.spillOut(e);
+        _ = c.by_key.remove(.{ .hash = e.hash, .len = e.len });
+        c.account(e, -1);
         c.evictions += 1;
+        const n = e.len;
         c.drop(e);
-        c.recount();
+        c.lenGone(n);
+        return true;
+    }
+
+    fn spillOut(c: *Cache, e: *Entry) void {
+        const s = c.spill orelse return;
+        if (!c.cost.reloadWins(e.len, e.bytes)) return;
+        const t0 = std.Io.Timestamp.now(s.io, .awake).nanoseconds;
+        s.saveKeep(&e.snap, e.tokens) catch return;
+        const dt: u64 = @intCast(@max(1, std.Io.Timestamp.now(s.io, .awake).nanoseconds - t0));
+        c.cost.noteDisk(e.bytes, dt);
+        c.spilled += 1;
+    }
+
+    /// Free memory down to `budget` bytes (the governor, lite mode, idle release), spilling
+    /// what is worth reading back; the pinned entry stays.
+    pub fn shrinkTo(c: *Cache, budget: usize) void {
+        c.budget = budget;
+        while (c.held > c.budget and c.evict(null)) {}
     }
 
     /// held: the copies plus every KV page, each once.
-    fn recount(c: *Cache) void {
-        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
-        defer seen.deinit(c.gpa);
-        var n: usize = 0;
-        for (c.entries.items) |e| {
-            n += e.snap.copy_bytes;
-            for (e.snap.layers) |l| if (l.kv) |kv| for (kv) |r| for (r.pages.items) |p| {
-                const g = seen.getOrPut(c.gpa, @intFromPtr(p)) catch null;
-                if (g == null or !g.?.found_existing) n += r.pageBytes();
-            };
-        }
-        c.held = n;
+    fn account(c: *Cache, e: *Entry, dir: i2) void {
+        if (dir > 0) c.held += e.snap.copy_bytes else c.held -= e.snap.copy_bytes;
+        for (e.snap.layers) |l| if (l.kv) |kv| for (kv) |r| for (r.pages.items) |p| {
+            const k = @intFromPtr(p);
+            if (dir > 0) {
+                const g = c.pages.getOrPutAssumeCapacity(k);
+                if (!g.found_existing) {
+                    g.value_ptr.* = .{ .n = 0, .bytes = r.pageBytes() };
+                    c.held += r.pageBytes();
+                }
+                g.value_ptr.n += 1;
+            } else if (c.pages.getPtr(k)) |g| {
+                g.n -= 1;
+                if (g.n == 0) {
+                    c.held -= g.bytes;
+                    _ = c.pages.remove(k);
+                }
+            }
+        };
     }
 };
+
+fn pageCount(s: *const Snapshot) usize {
+    var n: usize = 0;
+    for (s.layers) |l| if (l.kv) |kv| for (kv) |r| {
+        n += r.pages.items.len;
+    };
+    return n;
+}
 
 /// Copied state plus every KV page held (shared ones too: they stay pinned).
 fn bytesOf(s: *const Snapshot) usize {
@@ -208,6 +402,15 @@ test "prefix cache: a longest proper prefix restores; past the budget unrestored
     try testing.expectEqual(@as(u64, 1), c.evictions);
     try testing.expectEqual(@as(usize, 36), c.match(&toks, &.{}).?.len);
     try testing.expectEqual(@as(usize, 16), c.match(toks[0..30], &.{}).?.len);
+    // pinned (serve's warmed prefix): passed over by eviction, kept by shrinkTo
+    try testing.expect(c.pin(toks[0..36]) and !c.pin(toks[0..35]));
+    _ = try m.prefill(&st, toks[36..40], false, null);
+    try c.put(&st, &toks); // over budget: the restored 16 goes, not the pinned 36
+    try testing.expectEqual(@as(u64, 2), c.evictions);
+    try testing.expectEqual(@as(usize, 36), c.match(toks[0..38], &.{}).?.len);
+    c.shrinkTo(0);
+    try testing.expectEqual(@as(usize, 1), c.entries.items.len);
+    try testing.expectEqual(Kind.pinned, c.entries.items[0].kind);
 }
 
 test "prefix cache: turn marks end the first and the leading system turns" {
@@ -216,4 +419,8 @@ test "prefix cache: turn marks end the first and the leading system turns" {
     try testing.expectEqual([2]usize{ 3, 3 }, turnMarks(&.{ t, 1, 5, t, 2, 7, t, 1 }, t));
     try testing.expectEqual([2]usize{ 0, 0 }, turnMarks(&.{ 1, 5, t, 2 }, t)); // no chat
     try testing.expectEqual([2]usize{ 0, 0 }, turnMarks(&.{ t, 1, 5 }, t));
+}
+
+test {
+    _ = @import("ckpt_test.zig");
 }

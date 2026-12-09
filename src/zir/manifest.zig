@@ -195,6 +195,7 @@ pub fn tensorBytes(dtype: Dtype, shape: []const u64, codec: Codec) ?u64 {
 
 /// The layout with the plan's formats; null if the plan cannot be read.
 pub fn q4zbLayout(q: Q4zb) ?bpx.Layout {
+    if (q.layers == 0 or q.layers > xl.max_layers) return null;
     var l: bpx.Layout = .{ .layers = q.layers, .experts = q.experts, .hidden = q.hidden, .inter = q.inter };
     const p = q.plan orelse return l;
     if (p.len != q.layers or p.len > xl.max_layers) return null;
@@ -323,10 +324,10 @@ fn checkEntry(m: *const Manifest, e: *const Entry) Error!void {
             if (q.rot_seed) |r| if (!isHex(r, 16)) return fail(Error.BadHash, "'{s}': rot_seed is not 16 hex digits", .{e.name});
             if (q.rot_seed != null and !needs(m, "experts.rot1")) return fail(Error.BadEntry, "'{s}': experts.rot1 not in requires", .{e.name});
             if (q.plan != null and !needs(m, "experts.plan1")) return fail(Error.BadEntry, "'{s}': experts.plan1 not in requires", .{e.name});
-            for (0..l.layers) |li| for ([_]bpx.Kind{ l.plan.gu[li], l.plan.dn[li] }) |k| if (kindCap(k)) |c| if (!needs(m, c))
-                return fail(Error.BadEntry, "'{s}': {s} not in requires", .{ e.name, c });
             if (l.layers == 0 or l.experts == 0 or l.hidden == 0 or l.inter == 0 or !l.ok() or l.hidden > 1 << 20 or l.inter > 1 << 20 or l.experts > 1 << 16 or l.layers > 1 << 12)
                 return fail(Error.BadEntry, "'{s}': experts shape cannot be Q4ZB", .{e.name});
+            for (0..l.layers) |li| for ([_]bpx.Kind{ l.plan.gu[li], l.plan.dn[li] }) |k| if (kindCap(k)) |c| if (!needs(m, c))
+                return fail(Error.BadEntry, "'{s}': {s} not in requires", .{ e.name, c });
             if (l.fileBytes() != total) return fail(Error.BadEntry, "'{s}': {d} bytes, Q4ZB shape says {d}", .{ e.name, total, l.fileBytes() });
             if (!needs(m, "experts.q4zb1")) return fail(Error.BadEntry, "'{s}': experts.q4zb1 not in requires", .{e.name});
         },
@@ -342,4 +343,25 @@ fn needs(m: *const Manifest, cap: []const u8) bool {
 pub fn component(m: *const Manifest, name: []const u8) ?*const Component {
     for (m.components) |*c| if (std.mem.eql(u8, c.name, name)) return c;
     return null;
+}
+
+test "q4zb entry with layers past max_layers and no plan is refused before the plan loop" {
+    const m: Manifest = .{
+        .format = format,
+        .schema = schema,
+        .arch = "arch.qwen4_moe",
+        .provenance = .{ .upstream_repo = "r", .upstream_revision = "v", .license = "l", .notice = "n", .modified = "m", .converter = "c" },
+        .requires = &.{ "experts.q4zb1", "experts.plan1" },
+        .shards = &.{.{ .sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", .bytes = 4096 }},
+        .components = &.{},
+    };
+    for ([_]u32{ 100000, 257 }) |layers| {
+        const e: Entry = .{
+            .name = "experts",
+            .kind = .q4zb,
+            .q4zb = .{ .layers = layers, .experts = 1, .hidden = 128, .inter = 128, .fingerprint = "0123456789abcdef" },
+            .parts = &.{.{ .shard = 0, .offset = 0, .bytes = 4096 }},
+        };
+        try std.testing.expectError(Error.BadEntry, checkEntry(&m, &e));
+    }
 }

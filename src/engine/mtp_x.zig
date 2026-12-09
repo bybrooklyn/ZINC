@@ -219,6 +219,10 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     const t: u32 = 7;
     const on = try a.dupe(f32, try h.draftLogits(hid, t, 0));
     try std.testing.expectEqual(0, h.state.step_prof.moe); // no CPU experts
+    var buf: [160]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try h.where(&w);
+    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "zn: MTP head: its own device step, attention on the ") and std.mem.endsWith(u8, w.buffered(), "routed experts in VRAM\n"));
     try h.truncate(0);
     h.giveExperts();
     try std.testing.expect(!h.expertsHeld() and h.decoder.layers[0].moe.bp == null);

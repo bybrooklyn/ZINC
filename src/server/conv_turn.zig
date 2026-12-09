@@ -17,6 +17,10 @@ const shutdown = @import("../sys/shutdown.zig");
 const conv_tools = @import("conv_tools.zig");
 const tools_mod = @import("../tools/tools.zig");
 const agent = @import("agent.zig");
+const sys_prompt = @import("sys_prompt.zig");
+const prompt_srv = @import("prompt_srv.zig");
+const think_req = @import("think_req.zig");
+const files_mod = @import("../tools/files.zig");
 
 pub const Kind = enum { message, regenerate };
 
@@ -149,15 +153,22 @@ pub fn generate(t: *Turn) !void {
     const tok = t.cfg.tokenizer orelse return error.NoTokenizer;
     var prompt = try http.promptIds(t.a, tok, .openai, t.body, t.cfg.chat);
     prompt.ids = @constCast(try conv_ids.spliceTok(t.a, tok, prompt.ids, t.msgs));
+    var vis = try http.withImages(t.a, t.cfg, tok, &prompt);
+    defer if (vis) |*v| v.deinit(t.a);
     t.after_end_think = !prompt.thinking;
     const gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
-    const lm = try http.sessionFor(t.cfg, prompt.ids, &.{});
+    const lm = try http.sessionFor(t.cfg, prompt.ids, if (vis) |o| o.images else &.{});
+    defer lm.images = &.{};
     defer http.doneWith(t.cfg);
     if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) return error.ContextTooLong;
     http.reseed(t.cfg, lm, gp.seed);
     var usage: engine.Session.GenerationUsage = .{};
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, t.a, t.body, .{}) catch null;
+    var think = try think_req.budget(t.a, tok, if (root) |r| (if (r == .object) r.object else null) else null, prompt.thinking);
+    lm.think = if (think) |*b| b else null;
+    defer lm.think = null;
     var g: Gen = .{ .t = t, .lm = lm, .dec = .initWithThinking(t.a, prompt.thinking) };
     lm.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
     defer lm.st.chunk_hook = null;
@@ -237,8 +248,12 @@ const Gen = struct {
 };
 
 /// Turn settings: the saved /zinc/settings under the request's `settings`.
-const TurnSettings = struct {
-    instructions: []const u8,
+pub const TurnSettings = struct {
+    prompt: sys_prompt.Options = .{},
+    /// The system turns made from `prompt` (prompt_srv.forChat): the stable text, then the
+    /// runtime block, dated by the conversation's start so each turn extends the last.
+    system: []const u8 = "",
+    runtime: []const u8 = "",
     thinking: []const u8,
     temperature: ?f64 = null,
     top_p: ?f64 = null,
@@ -247,32 +262,56 @@ const TurnSettings = struct {
     max_tokens: ?i64 = null,
     tools: bool = true,
     tool_choice: ?[]const u8 = null,
+    /// The web UI's rich answers: rich.zig's section after the stable text, before the runtime block.
+    rich: bool = false,
 };
+
+/// conv_ids.spliceTok for draft.zig (a draft's prompt is the send's, ids spliced).
+pub fn spliceFor(a: std.mem.Allocator, tok: *const @import("../tok/bpe.zig").Tokenizer, ids: []const u32, msgs: []const Value) ![]const u32 {
+    return conv_ids.spliceTok(a, tok, ids, msgs);
+}
 
 fn effortName(thinking: []const u8) []const u8 {
     return if (std.mem.eql(u8, thinking, "off")) "none" else thinking;
 }
 
 /// The OpenAI request for `msgs` (+ `extra` user text, for titles).
-fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra: ?[]const u8) ![]u8 {
+/// cfg stores no files here (conv_turn renders) — files via `s.files`.
+pub fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra: ?[]const u8) ![]u8 {
+    return requestBodyFiles(a, msgs, s, extra, null, "");
+}
+
+/// `msgs` as a turn renders them, with attachments before the typed text in every user
+/// message (documents-first, docs/29 read-ahead): text parts from `store`, images as
+/// vision parts. Null store: the stored text/ids alone (tests, no tools runtime).
+pub fn requestBodyFiles(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra: ?[]const u8, store: ?*const files_mod.Store, conv: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
     try j.beginObject();
-    try j.objectField("reasoning_effort");
-    try j.write(effortName(if (extra != null) "off" else s.thinking));
+    // auto: no field, so the budget follows the message (think_level.zig)
+    if (extra != null or !std.mem.eql(u8, s.thinking, "auto")) {
+        try j.objectField("reasoning_effort");
+        try j.write(effortName(if (extra != null) "off" else s.thinking));
+    }
     inline for (.{ "temperature", "top_p", "top_k", "max_tokens", "seed", "tool_choice" }) |k| if (@field(s, k)) |v| if (extra == null) {
         try j.objectField(k);
         try j.write(v);
     };
     try j.objectField("messages");
     try j.beginArray();
-    if (s.instructions.len > 0) try j.write(.{ .role = "system", .content = s.instructions });
+    if (s.system.len > 0) try j.write(.{ .role = "system", .content = s.system });
+    if (s.rich) try j.write(.{ .role = "system", .content = @import("rich.zig").text });
+    if (s.runtime.len > 0) try j.write(.{ .role = "system", .content = s.runtime });
     for (msgs) |m| {
         const role = cs.str(m.object, "role") orelse continue;
         if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) continue;
         // a reply's tool steps go first: its calls, then their results
         if (m.object.get("tools")) |st| if (st == .array and std.mem.eql(u8, role, "assistant")) try conv_tools.writeSteps(&j, a, st.array.items);
-        try j.write(.{ .role = role, .content = cs.str(m.object, "content") orelse "", .reasoning_content = if (std.mem.eql(u8, role, "assistant")) cs.str(m.object, "reasoning") else null });
+        if (std.mem.eql(u8, role, "user")) {
+            try writeUser(&j, a, m, store, conv);
+        } else {
+            try j.write(.{ .role = role, .content = cs.str(m.object, "content") orelse "", .reasoning_content = if (std.mem.eql(u8, role, "assistant")) cs.str(m.object, "reasoning") else null });
+        }
     }
     if (extra) |e| try j.write(.{ .role = "user", .content = e });
     try j.endArray();
@@ -280,17 +319,112 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
     return out.written();
 }
 
-fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Value) TurnSettings {
+/// One user message: attachments (documents first, then images) before its typed text,
+/// the same in every history turn, so the prefix is stable and a draft can reuse it.
+/// A stored attachment {id, kind?, name?} resolves through `store`; a kind pinned by the
+/// UI is trusted only as a hint (the file's own kind wins when the store knows it).
+fn writeUser(j: *std.json.Stringify, a: std.mem.Allocator, m: Value, store: ?*const files_mod.Store, conv: []const u8) !void {
+    const typed = cs.str(m.object, "content") orelse "";
+    const atts = m.object.get("attachments") orelse {
+        try j.write(.{ .role = "user", .content = typed });
+        return;
+    };
+    if (atts != .array or atts.array.items.len == 0) {
+        try j.write(.{ .role = "user", .content = typed });
+        return;
+    }
+    var parts: std.ArrayList(Value) = .empty;
+    for (atts.array.items) |x| {
+        if (x != .object) continue;
+        const id = cs.str(x.object, "id") orelse continue;
+        const hint = cs.str(x.object, "kind") orelse "";
+        const info = if (store) |st| st.info(a, id) catch null else null;
+        const kind_name = if (info) |f| @tagName(f.kind) else hint;
+        const name = if (info) |f| f.name else (cs.str(x.object, "name") orelse id);
+        const is_image = std.mem.eql(u8, kind_name, "image");
+        if (is_image) {
+            // the encoder sees the bytes; no "[Attached image]" note
+            if (info != null) {
+                const st = store.?;
+                const data = try st.read(a, id);
+                if (conv.len > 0) st.writeWorkspace(a, conv, name, data) catch {};
+                const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(data.len));
+                _ = std.base64.standard.Encoder.encode(b64, data);
+                const url = try std.mem.concat(a, u8, &.{ "data:", mediaType(name), ";base64,", b64 });
+                var p: std.json.ObjectMap = .empty;
+                try p.put(a, "type", .{ .string = "image_url" });
+                var iu: std.json.ObjectMap = .empty;
+                try iu.put(a, "url", .{ .string = url });
+                try p.put(a, "image_url", .{ .object = iu });
+                try parts.append(a, .{ .object = p });
+            }
+            continue;
+        }
+        // document/code/archive: its text (or the too-large note) before the typed text
+        var block: []const u8 = "";
+        if (info) |f| {
+            const st = store.?;
+            // workspace copy, as attachBlock did, without its leading "\n\n" (documents-first)
+            _ = st.attachBlock(a, null, conv, id) catch {};
+            block = if (f.tokens > st.max_doc_tokens)
+                try std.fmt.allocPrint(a, "[Attached file {s}: about {d} tokens, too large to include whole. Use search_files to find passages and read_file to read parts.]\n\n", .{ f.name, f.tokens })
+            else
+                try std.fmt.allocPrint(a, "[Attached file {s}]\n{s}\n\n", .{ f.name, try st.text(a, id) });
+            if (std.mem.eql(u8, kind_name, "archive")) block = try std.fmt.allocPrint(a, "[Attached archive {s}, in the workspace]\n\n", .{f.name});
+        } else if (hint.len == 0 or std.mem.eql(u8, hint, "document") or std.mem.eql(u8, hint, "code") or std.mem.eql(u8, hint, "archive")) {
+            block = try std.fmt.allocPrint(a, "[Attached file {s}]\n\n", .{name});
+        }
+        if (block.len == 0) continue;
+        var p: std.json.ObjectMap = .empty;
+        try p.put(a, "type", .{ .string = "text" });
+        try p.put(a, "text", .{ .string = block });
+        try parts.append(a, .{ .object = p });
+    }
+    var tp: std.json.ObjectMap = .empty;
+    try tp.put(a, "type", .{ .string = "text" });
+    try tp.put(a, "text", .{ .string = typed });
+    try parts.append(a, .{ .object = tp });
+    try j.beginObject();
+    try j.objectField("role");
+    try j.write("user");
+    try j.objectField("content");
+    try j.beginArray();
+    for (parts.items) |p| try j.write(p);
+    try j.endArray();
+    try j.endObject();
+}
+
+fn mediaType(name: []const u8) []const u8 {
+    const exts = [_]struct { e: []const u8, m: []const u8 }{ .{ .e = ".png", .m = "image/png" }, .{ .e = ".jpg", .m = "image/jpeg" }, .{ .e = ".jpeg", .m = "image/jpeg" }, .{ .e = ".gif", .m = "image/gif" }, .{ .e = ".webp", .m = "image/webp" }, .{ .e = ".bmp", .m = "image/bmp" } };
+    for (exts) |x| if (std.ascii.endsWithIgnoreCase(name, x.e)) return x.m;
+    return "image/png";
+}
+
+/// The files store, when serve set one (cfg.tools env; else none).
+pub fn fileStore(cfg: http.ServerConfig) ?*const files_mod.Store {
+    const rt = cfg.tools orelse return null;
+    return rt.env.store;
+}
+
+/// The body a turn runs: documents-first rendering (requestBodyFiles).
+fn bodyFor(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings, conv: []const u8) ![]u8 {
+    return requestBodyFiles(a, msgs, s, null, fileStore(cfg), conv);
+}
+
+pub fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Value) TurnSettings {
     const saved: settings_api.Settings = if (cfg.home) |h| settings_api.load(a, cfg.io.?, h) else .{};
-    var s: TurnSettings = .{ .instructions = saved.instructions, .thinking = saved.thinking, .tools = saved.tools.enabled };
+    var s: TurnSettings = .{ .prompt = settings_api.promptOptions(saved), .thinking = saved.thinking, .tools = saved.tools.enabled };
     const o = (req_settings orelse return s);
     if (o != .object) return s;
-    if (cs.str(o.object, "instructions")) |v| s.instructions = v;
+    if (cs.str(o.object, "instructions")) |v| s.prompt.instructions = v;
     if (o.object.get("tools")) |v| if (v == .bool) {
         s.tools = v.bool;
     };
+    if (o.object.get("rich")) |v| if (v == .bool) {
+        s.rich = v.bool;
+    };
     if (cs.str(o.object, "tool_choice")) |v| s.tool_choice = v;
-    if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "off", "low", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
+    if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "auto", "off", "low", "medium", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
         s.thinking = t;
     };
     inline for (.{ "temperature", "top_p" }) |k| if (o.object.get(k)) |v| switch (v) {
@@ -315,10 +449,20 @@ fn plain(fd: std.c.fd_t, status: []const u8, msg: []const u8) void {
 
 /// Answer a messages or regenerate request on `fd` (the caller holds the model).
 pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8) void {
-    serveOr(gpa, cfg, req, fd, kind, id) catch |e| plain(fd, "500 Internal Server Error", @errorName(e));
+    var sent = false;
+    serveOr(gpa, cfg, req, fd, kind, id, &sent) catch |e| fail(fd, sent, e);
 }
 
-fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8) !void {
+/// An error out of serveOr: a plain 500 before the SSE headers went out, an SSE error
+/// and the end of the stream after (a second status line would corrupt it).
+pub fn fail(fd: std.c.fd_t, headers_sent: bool, e: anyerror) void {
+    if (!headers_sent) return plain(fd, "500 Internal Server Error", @errorName(e));
+    var buf: [256]u8 = undefined;
+    const ev = std.fmt.bufPrint(&buf, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{@errorName(e)}) catch return;
+    http.writeAll(fd, ev) catch {};
+}
+
+fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8, sent: *bool) !void {
     const store = cfg.conv_store orelse return plain(fd, "503 Service Unavailable", "no conversation store");
     if (cfg.tokenizer == null or (cfg.slots == null and cfg.loaded_model == null)) return plain(fd, "503 Service Unavailable", "no model loaded");
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -331,12 +475,16 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     const body_text = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const body = std.json.parseFromSliceLeaky(Value, a, if (body_text.len == 0) "{}" else body_text, .{}) catch return plain(fd, "400 Bad Request", "body must be JSON");
     if (body != .object) return plain(fd, "400 Bad Request", "body must be an object");
-    const s = settingsFor(a, cfg, body.object.get("settings"));
+    var s = settingsFor(a, cfg, body.object.get("settings"));
     var user_id: ?[]const u8 = null;
     switch (kind) {
         .message => {
             const content = cs.str(body.object, "content") orelse return plain(fd, "400 Bad Request", "{\"content\": \"...\"} is required");
             var m = try cs.message(a, try cs.newId(a, cfg.io.?, 'm'), "user", content);
+            // a first message keeps the start time its draft rendered (draft.zig)
+            var first = true;
+            for (conv.msgs.items) |x| first = first and !std.mem.eql(u8, cs.str(x.object, "role") orelse "", "user");
+            if (first) if (@import("draft.zig").takeStart(id, cs.nowMs())) |ms| try m.object.put(a, "time", .{ .integer = ms });
             if (body.object.get("attachments")) |x| if (x == .array) try m.object.put(a, "attachments", try attachments(a, x));
             if (body.object.get("settings")) |x| if (x == .object) try m.object.put(a, "settings", x);
             try store.putMsg(a, id, m);
@@ -350,15 +498,20 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
             if (conv.msgs.items.len == 0) return plain(fd, "400 Bad Request", "nothing to regenerate");
         },
     }
+    const tools_on = s.tools and cfg.tools != null and tools_mod.settings.get().enabled; // as runTurn
+    const parts = try prompt_srv.forChat(a, cfg, s.prompt, tools_on, prompt_srv.startedMs(conv.msgs.items, conv.created));
+    s.system = parts.system;
+    s.runtime = parts.runtime;
 
     var sink: Sink = .{ .fd = fd };
     sink.send(http.sse_headers);
+    sent.* = true;
     sink.live = b;
     const reply_id = try cs.newId(a, cfg.io.?, 'm');
     sink.zinc(a, .{ .type = "start", .conversation = id, .user = user_id, .assistant = reply_id });
     var progress: Progress = .{ .store = store, .conv = id, .reply_id = reply_id };
     progress.save(a, "", "") catch {};
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .msgs = conv.msgs.items, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items), .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, conv.msgs.items, s, id), .msgs = conv.msgs.items, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items), .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written
@@ -386,12 +539,12 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     var users: usize = 0;
     for (conv.msgs.items) |x| users += @intFromBool(std.mem.eql(u8, cs.str(x.object, "role") orelse "", "user"));
     if (conv.title.len == 0 and users == 1 and failed == null and !t.stats.stopped) {
-        const title = makeTitle(a, cfg, conv.msgs.items, s) catch fallbackTitle(conv.msgs.items);
+        const title = makeTitle(a, cfg, conv.msgs.items, s, id) catch fallbackTitle(conv.msgs.items);
         if (title.len > 0) {
             store.rename(a, id, title) catch {};
             sink.zinc(a, .{ .type = "title", .title = title });
         }
-        primePrefix(a, cfg, conv.msgs.items, s) catch {};
+        primePrefix(a, cfg, conv.msgs.items, s, id) catch {};
     }
     sink.write("data: [DONE]\n\n");
 }
@@ -451,9 +604,9 @@ const title_ask = "Write a title of at most six words for this conversation. Rep
 
 /// A short title: the conversation plus one instruction (so it reuses the prefix), thinking
 /// off, greedy, at most 12 tokens.
-fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) ![]const u8 {
+fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings, conv: []const u8) ![]const u8 {
     const tok = cfg.tokenizer.?;
-    var prompt = try http.promptIds(a, tok, .openai, try requestBody(a, msgs, s, title_ask), cfg.chat);
+    var prompt = try http.promptIds(a, tok, .openai, try requestBodyFiles(a, msgs, s, title_ask, fileStore(cfg), conv), cfg.chat);
     prompt.ids = @constCast(try conv_ids.spliceTok(a, tok, prompt.ids, msgs));
     const lm = try http.sessionFor(cfg, prompt.ids, &.{});
     defer http.doneWith(cfg);
@@ -466,21 +619,32 @@ fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, 
 
 /// After the title: the conversation so far (to its last <|im_end|>) back into the session,
 /// so the next turn extends it. Once, on a short history.
-fn primePrefix(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) !void {
-    const body = try requestBody(a, msgs, s, null);
-    const with_tools = s.tools and cfg.tools != null and tools_mod.settings.get().enabled; // as runTurn
-    const p = try @import("../tok/chat.zig").encode(a, .openai, if (with_tools) try agent.toolBody(a, cfg, body) else body, cfg.chat);
-    const k: usize = if (p.effort == .off) 3 else 2; // the open assistant turn: im_start, <think>[, </think>]
-    if (p.segments.len <= k) return;
-    const tok = cfg.tokenizer.?;
-    const all = try conv_ids.spliceTok(a, tok, try tok.encodeSegments(a, p.segments), msgs);
-    const open_turn = try tok.encodeSegments(a, p.segments[p.segments.len - k ..]);
-    if (all.len <= open_turn.len) return;
-    const ids = all[0 .. all.len - open_turn.len];
+fn primePrefix(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings, conv: []const u8) !void {
+    const ids = (try prefixIdsConv(a, cfg, msgs, s, conv)) orelse return;
     const lm = try http.sessionFor(cfg, ids, &.{});
     defer http.doneWith(cfg);
     if (ids.len >= lm.max_context) return;
     _ = try lm.generate(a, ids, 0, null, .{ .temperature = 0 });
+}
+
+/// `msgs` as the next turn's prompt renders them (system parts, tools, runtime block),
+/// without the open assistant turn: what primePrefix prefills and a draft extends.
+pub fn prefixIds(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) !?[]const u32 {
+    return prefixIdsConv(a, cfg, msgs, s, "");
+}
+
+/// prefixIds with the conversation's files (a draft: its conv, "new" before it exists).
+pub fn prefixIdsConv(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings, conv: []const u8) !?[]const u32 {
+    const body = try requestBodyFiles(a, msgs, s, null, fileStore(cfg), conv);
+    const with_tools = s.tools and cfg.tools != null and tools_mod.settings.get().enabled; // as runTurn
+    const p = try @import("../tok/chat.zig").encode(a, .openai, if (with_tools) try agent.toolBody(a, cfg, body) else body, cfg.chat);
+    const k: usize = if (p.effort == .off) 3 else 2; // the open assistant turn: im_start, <think>[, </think>]
+    if (p.segments.len <= k) return null;
+    const tok = cfg.tokenizer.?;
+    const all = try conv_ids.spliceTok(a, tok, try tok.encodeSegments(a, p.segments), msgs);
+    const open_turn = try tok.encodeSegments(a, p.segments[p.segments.len - k ..]);
+    if (all.len <= open_turn.len) return null;
+    return all[0 .. all.len - open_turn.len];
 }
 
 /// With slots, the title's state is of no further use: make its slot the first to reuse
@@ -530,4 +694,26 @@ test "titles: cleaned, else the first words" {
     defer arena.deinit();
     const msgs = [_]Value{try cs.message(arena.allocator(), "m", "user", "why do cats purr when they are happy?")};
     try std.testing.expectEqualStrings("why do cats purr when they", fallbackTitle(&msgs));
+}
+
+test "rich answers: a system section only when the turn asks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = [_]Value{try cs.message(a, "m", "user", "hi")};
+    const off = try requestBody(a, &msgs, .{ .system = "Be brief.", .runtime = "Now.", .thinking = "high" }, null);
+    try std.testing.expectEqualStrings("{\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"system\",\"content\":\"Now.\"},{\"role\":\"user\",\"content\":\"hi\"}]}", off);
+    // auto sends no effort: the budget follows the message
+    const auto = try requestBody(a, &msgs, .{ .thinking = "auto" }, null);
+    try std.testing.expectEqualStrings("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", auto);
+    // after the stable text (the prefix new chats share), before the runtime block
+    const on = try requestBody(a, &msgs, .{ .system = "Be brief.", .runtime = "Now.", .thinking = "high", .rich = true }, null);
+    const v = try std.json.parseFromSliceLeaky(Value, a, on, .{});
+    const m = v.object.get("messages").?.array.items;
+    try std.testing.expectEqual(4, m.len);
+    try std.testing.expectEqualStrings(@import("rich.zig").text, m[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("Now.", m[2].object.get("content").?.string);
+    const req = try std.json.parseFromSliceLeaky(Value, a, "{\"rich\":true}", .{});
+    try std.testing.expect(settingsFor(a, .{}, req).rich);
+    try std.testing.expect(!settingsFor(a, .{}, null).rich);
 }

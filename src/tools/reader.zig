@@ -35,8 +35,10 @@ const boiler = [_][]const u8{ "skip to", "cookie", "subscribe", "sign up", "sign
 pub fn read(a: std.mem.Allocator, page: []const u8) !Page {
     var p: Page = .{};
     try meta(a, page, &p);
-    const scope = content(page);
-    var w: Walk = .{ .a = a, .page = page };
+    var tab = try tags.spans(a, page);
+    defer tab.deinit();
+    const scope = content(page, &tab);
+    var w: Walk = .{ .a = a, .page = page, .tab = &tab };
     try w.run(scope.start, scope.end);
     try w.flush();
     if (p.date.len == 0) p.date = w.time;
@@ -88,7 +90,7 @@ fn boilerplate(t: []const u8) bool {
 const Span = struct { start: usize, end: usize };
 
 /// [itemprop=articleBody], else the one big <article>, else <main> / role=main, else <body>.
-fn content(page: []const u8) Span {
+fn content(page: []const u8, tab: *const std.AutoHashMap(usize, tags.Range)) Span {
     var best: ?Span = null;
     var second: usize = 0;
     var main: ?Span = null;
@@ -96,16 +98,17 @@ fn content(page: []const u8) Span {
     var it: tags.Iter = .{ .s = page };
     while (it.next()) |t| {
         if (t.closing) continue;
-        if (t.attr("itemprop")) |v| if (std.ascii.eqlIgnoreCase(v, "articleBody")) if (tags.span(page, t)) |e| return .{ .start = t.end, .end = e };
-        if (t.is("article")) if (tags.span(page, t)) |e| {
+        if (t.attr("itemprop")) |v| if (std.ascii.eqlIgnoreCase(v, "articleBody")) if (tab.get(t.start)) |r| return .{ .start = t.end, .end = r.end };
+        if (t.is("article")) if (tab.get(t.start)) |r| {
+            const e = r.end;
             const len = e - t.end;
             if (best == null or len > best.?.end - best.?.start) {
                 if (best) |b| second = @max(second, b.end - b.start);
                 best = .{ .start = t.end, .end = e };
             } else second = @max(second, len);
         };
-        if (main == null and (t.is("main") or eqlAttr(t, "role", "main"))) if (tags.span(page, t)) |e| {
-            main = .{ .start = t.end, .end = e };
+        if (main == null and (t.is("main") or eqlAttr(t, "role", "main"))) if (tab.get(t.start)) |r| {
+            main = .{ .start = t.end, .end = r.end };
         };
         if (body == null and t.is("body")) body = .{ .start = t.end, .end = page.len };
     }
@@ -219,6 +222,7 @@ fn isAd(t: []const u8) bool {
 const Walk = struct {
     a: std.mem.Allocator,
     page: []const u8,
+    tab: *const std.AutoHashMap(usize, tags.Range),
     out: std.ArrayList(Block) = .empty,
     links: std.ArrayList(usize) = .empty,
     commas: std.ArrayList(usize) = .empty,
@@ -239,12 +243,16 @@ const Walk = struct {
             try w.text(w.page[text_from..t.start]);
             text_from = t.end;
             if (!t.closing and (t.isAny(&skip) or chrome(t))) {
-                if (tags.span(w.page[0..end], t)) |e| {
-                    // never drop most of the page on a class name
-                    if (t.isAny(&skip) or (e - t.start) * 10 < (end - start) * 7) {
-                        it.i = e;
-                        text_from = e;
-                        continue;
+                // a match past `end` counts as unclosed (span over page[0..end])
+                if (w.tab.get(t.start)) |r| {
+                    if (r.end <= end) {
+                        const e = r.end;
+                        // never drop most of the page on a class name
+                        if (t.isAny(&skip) or (e - t.start) * 10 < (end - start) * 7) {
+                            it.i = e;
+                            text_from = e;
+                            continue;
+                        }
                     }
                 }
             }
@@ -415,6 +423,31 @@ test "blog post: no <article>, sidebar and tag cloud dropped, <pre> kept, epoch 
     try std.testing.expect(std.mem.indexOf(u8, t, "generative-ai") == null);
     try std.testing.expect(std.mem.indexOf(u8, t, "A podcast about whether coding is solved") == null);
     try std.testing.expect(std.mem.indexOf(u8, t, "I've expanded my talk notes") != null); // a link paragraph stays
+}
+
+test "audit-timing: pathological pages read fast" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var navs: std.ArrayList(u8) = .empty;
+    try navs.appendNTimes(al, 'x', 0);
+    var i: usize = 0;
+    while (i < 200 * 1024 / 5) : (i += 1) try navs.appendSlice(al, "<nav>");
+    const t0 = std.Io.Timestamp.now(std.testing.io, .awake);
+    _ = try read(al, navs.items);
+    const nav_ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds, std.time.ns_per_ms);
+    var arts: std.ArrayList(u8) = .empty;
+    i = 0;
+    while (i < 20_000) : (i += 1) try arts.appendSlice(al, "<article>");
+    i = 0;
+    while (i < 20_000) : (i += 1) try arts.appendSlice(al, "</article>");
+    const t1 = std.Io.Timestamp.now(std.testing.io, .awake);
+    _ = try read(al, arts.items);
+    const art_ms = @divTrunc(t1.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds, std.time.ns_per_ms);
+    std.debug.print("audit-timing reader: unclosed-nav {d} ms, nested-article {d} ms\n", .{ nav_ms, art_ms });
+    try std.testing.expect(nav_ms < 1000);
+    try std.testing.expect(art_ms < 1000);
 }
 
 test "footnote marks go, text stays" {

@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/gpu/hip_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/intel_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/metal_hal.c"), .flags = native_flags }); // empty off Apple
+    lib.addCSourceFile(.{ .file = b.path("src/gpu/vulkan_hal.c"), .flags = native_flags }); // empty on Apple
     // Wuffs PNG/JPEG decoder (vendored): its own flags, not -Werror
     lib.addCSourceFile(.{ .file = b.path("src/third_party/wuffs_image.c"), .flags = &.{ "-std=c99", "-O2" } });
     if (target.result.cpu.arch == .x86_64) {
@@ -287,6 +288,9 @@ pub fn build(b: *std.Build) void {
     nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
     nvcc.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     nvcc.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
+    nvcc.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
+    nvcc.addFileInput(b.path("src/gpu/vision.cu"));
+    nvcc.addFileInput(b.path("src/gpu/xexact.cuh"));
     nvcc.addArgs(&.{ "-o", "src/gpu/matvec.ptx" });
     // compute_80 (Ampere+): int8 mma m16n8k32, cp.async; loaded beside matvec.ptx on cc >= 8.0
     const nvcc80 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_80", "-O3" });
@@ -299,11 +303,30 @@ pub fn build(b: *std.Build) void {
     clang.addFileArg(b.path("src/gpu/matvec.cu"));
     clang.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     clang.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
+    clang.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
+    clang.addFileInput(b.path("src/gpu/vision.cu"));
+    clang.addFileInput(b.path("src/gpu/xexact.cuh"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
     const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
     ptx.dependOn(&nvcc.step);
     ptx.dependOn(&nvcc80.step);
     ptx.dependOn(&clang.step);
+
+    // The SPIR-V is committed too; this rebuilds it with glslc (shaderc; GLSLC=path).
+    const spirv = b.step("spirv", "Rebuild src/gpu/vk/spv/*.spv from src/gpu/vk/*.comp (glslc)");
+    for (@import("src/gpu/vk/kernels.zig").list) |k| {
+        for ([_]bool{ false, true }) |dot| {
+            if (dot and !k.dot) continue;
+            const c = b.addSystemCommand(&.{ env.get("GLSLC") orelse "glslc", "-fshader-stage=compute", "--target-env=vulkan1.2", "-O", "-Isrc/gpu/vk" });
+            c.addArg(b.fmt("-DK_{s}", .{k.name}));
+            if (dot) c.addArg("-DDOT=1");
+            c.addArgs(k.defs);
+            c.addFileArg(b.path(b.fmt("src/gpu/vk/{s}.comp", .{k.src})));
+            for ([_][]const u8{ "common", "exact", "topk", "skinny", "quant" }) |h| c.addFileInput(b.path(b.fmt("src/gpu/vk/{s}.glsl", .{h})));
+            c.addArgs(&.{ "-o", b.fmt("src/gpu/vk/spv/{s}{s}.spv", .{ k.name, if (dot) ".dot" else "" }) });
+            spirv.dependOn(&c.step);
+        }
+    }
 
     @import("tools/tune/build.zig").add(b);
 
@@ -331,15 +354,16 @@ const Tests = struct {
         b.step(name, desc).dependOn(&rep.step);
     }
 
-    /// `c` for one tier after `after`. ZINC_PTX, ZINC_REQUIRE_GPU, ZINC_METAL, ZINC_ISA and
-    /// ZINC_KERN_LIST pass through (and key the cache); temp files go under the zig cache (on disk: /tmp may be a ramdisk).
+    /// `c` for one tier after `after`. ZINC_PTX, ZINC_REQUIRE_GPU, ZINC_METAL, ZINC_ISA,
+    /// ZINC_KERN_LIST, ZINC_GPU and the ZINC_VK_* switches pass through (and key the cache);
+    /// temp files go under the zig cache (on disk: /tmp may be a ramdisk).
     fn run(t: Tests, c: *std.Build.Step.Compile, x: []const u8, after: *std.Build.Step, rep: *std.Build.Step.Run) *std.Build.Step {
         const b = t.b;
         const r = b.addRunArtifact(c);
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
         r.step.dependOn(after);
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
-        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST" }) |k|
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
         const root = b.root.toString(b.allocator) catch @panic("oom");
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});
@@ -382,6 +406,8 @@ fn addUi(b: *std.Build, lib: *std.Build.Module) *std.Build.Step {
             break :blk packUi(b, pack, b.path("build/ui"), &get.step);
         },
     };
+    if (bundle == null and mode != .off and b.graph.release_mode != .off)
+        std.debug.print("warning: no web UI embedded: zn serve will show its fallback page; build with -Dui=on (needs bun)\n", .{});
     const stub = b.addWriteFiles().add("bundle.zig", "pub const files = .{};\n");
     lib.addImport("ui_bundle", b.createModule(.{ .root_source_file = bundle orelse stub }));
 

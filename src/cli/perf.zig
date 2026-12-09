@@ -21,6 +21,9 @@ const usage =
     \\  Appends to ~/.zinc/perf/history.jsonl; --compare prints the change vs the last valid
     \\  record of this machine and config. --dry: the tiny model (src/testdata/qwen4_tiny),
     \\  byte tokens, short counts, ~/.zinc/perf/dry.jsonl.
+    \\  Invalid when anonymous pages fault back from swap (--max-majflt) or pages are swapped
+    \\  out (--max-swap) while measuring, the run's cgroup's where the kernel counts them;
+    \\  file faults (the PLE rows) are by design.
     \\  Exit: 0 ok, 2 invalid (machine too loaded), 3 regression, 4 load failure.
     \\
 ;
@@ -124,12 +127,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var model = load.model(io, gpa, a, model_dir, &ckpt, &log.writer) catch return failLoad(out, &log);
     defer ckpt.deinit();
     defer model.deinit();
+    defer @import("../engine/xtier.zig").stop(); // --ram's tier driver ends before the model and the unmap
     // useExperts returns the experts' bytes, not their path: never print it.
     const xb = (load.useExperts(io, a, &ckpt, &model, o.experts, &log.writer) catch return failLoad(out, &log)) orelse "";
     r.experts_path = if (xb.len == 0) "" else load.expertsPath(io, a, o.experts) orelse "experts";
     if (xb.len == 0 and load.isPackage(&ckpt)) r.experts_path = "package";
     r.experts = if (r.experts_path.len == 0) "none" else load.experts_mode;
-    if (std.mem.eql(u8, r.experts, "mapped") and !o.force) {
+    if (std.mem.eql(u8, r.experts, "mapped") and !o.force and engine.ram_budget.current == null) {
         try out.print("{s}zn bench model: refused: the experts stayed file-mapped (not enough free RAM); free some RAM or pass --force\n", .{log.written()});
         try out.flush();
         return 2;

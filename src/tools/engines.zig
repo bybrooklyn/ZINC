@@ -1,7 +1,6 @@
-//! Where web_search asks: DuckDuckGo (no key) unless `<data>/search.json` names a SearXNG
-//! instance (the owner's: the private-address check is lifted for that URL only, with no
-//! redirects), Brave or Tavily (a key, sent to that API only, no redirects). A backend that
-//! fails falls back to DuckDuckGo, saying so. Nothing but DuckDuckGo is on by default.
+//! web_search's own backend from `<data>/search.json`: a SearXNG instance (the owner's: the
+//! private-address check is lifted for that URL only, with no redirects), Brave or Tavily (a
+//! key, sent to that API only, no redirects). chain.zig asks it first, then the keyless engines.
 const std = @import("std");
 const web = @import("web.zig");
 const ddg = @import("ddg.zig");
@@ -9,22 +8,32 @@ const dates = @import("dates.zig");
 const Hit = ddg.Hit;
 
 pub const Kind = enum { ddg, searxng, brave, tavily };
-pub const Config = struct { backend: Kind = .ddg, url: []const u8 = "", key: []const u8 = "" };
+pub const Config = struct {
+    backend: Kind = .ddg,
+    url: []const u8 = "",
+    key: []const u8 = "",
+    /// Public SearXNG instances once the others failed ("public": false turns them off).
+    public: bool = true,
+    /// Their list's cache file (serve: <data>/cache/searx-public.json); empty: none asked.
+    cache: []const u8 = "",
+};
 pub const Recency = enum { day, week, month, year };
 
 pub const Found = struct { hits: []Hit, engine: []const u8, status: u16 = 200, note: []const u8 = "" };
 
 /// search.json: {"backend":"searxng","url":"http://host:8888"} or {"backend":"brave","key":"…"}
-/// or {"backend":"tavily","key":"…"} (url: another endpoint). Missing or unusable: DuckDuckGo.
+/// or {"backend":"tavily","key":"…"} (url: another endpoint), and "public": false. Missing or
+/// unusable: the keyless engines only.
 pub fn load(a: std.mem.Allocator, io: std.Io, path: []const u8) Config {
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 10)) catch return .{};
     const c = std.json.parseFromSliceLeaky(Config, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return .{};
     const http = std.mem.startsWith(u8, c.url, "http://") or std.mem.startsWith(u8, c.url, "https://");
-    return switch (c.backend) {
-        .ddg => .{},
-        .searxng => if (http) c else .{},
-        .brave, .tavily => if (c.key.len > 0 and (c.url.len == 0 or http)) c else .{},
+    const usable = switch (c.backend) {
+        .ddg => false,
+        .searxng => http,
+        .brave, .tavily => c.key.len > 0 and (c.url.len == 0 or http),
     };
+    return if (usable) c else .{ .public = c.public };
 }
 
 pub fn name(k: Kind) []const u8 {
@@ -36,36 +45,7 @@ pub fn name(k: Kind) []const u8 {
     };
 }
 
-pub fn search(a: std.mem.Allocator, io: std.Io, cfg: Config, o: web.Options, query: []const u8, recency: ?Recency) !Found {
-    if (cfg.backend == .ddg) return duck(a, io, o, query, recency);
-    const why: []const u8 = if (other(a, io, cfg, o, query, recency)) |hs|
-        return .{ .hits = hs, .engine = name(cfg.backend) } // no results is an answer too
-    else |e|
-        @errorName(e);
-    var f = try duck(a, io, o, query, recency);
-    f.note = try std.fmt.allocPrint(a, "{s} failed ({s}); these are from DuckDuckGo", .{ name(cfg.backend), why });
-    return f;
-}
-
-fn duck(a: std.mem.Allocator, io: std.Io, o: web.Options, query: []const u8, recency: ?Recency) !Found {
-    const df: ?u8 = if (recency) |r| @tagName(r)[0] else null; // d w m y
-    const url = try ddg.searchUrl(a, o.search_url, query, df);
-    var page = try web.get(a, io, url, o);
-    // a 202/bot page: once more after a pause, then the lite page
-    if (ddg.refused(page.status, page.body)) {
-        std.Io.sleep(io, .fromMilliseconds(@intCast(o.retry_ms)), .awake) catch {};
-        page = try web.get(a, io, url, o);
-    }
-    if (ddg.refused(page.status, page.body)) {
-        const lite = try web.get(a, io, try ddg.searchUrl(a, o.lite_url, query, df), o);
-        if (ddg.refused(lite.status, lite.body) or lite.status != 200) return error.SearchRefused;
-        return .{ .hits = try ddg.parseLite(a, lite.body, 30), .engine = "DuckDuckGo", .note = "DuckDuckGo refused its html page; these are from its lite page" };
-    }
-    if (page.status != 200) return .{ .hits = &.{}, .engine = "DuckDuckGo", .status = page.status };
-    return .{ .hits = try ddg.parse(a, page.body, 30), .engine = "DuckDuckGo" };
-}
-
-fn other(a: std.mem.Allocator, io: std.Io, cfg: Config, o: web.Options, query: []const u8, recency: ?Recency) ![]Hit {
+pub fn other(a: std.mem.Allocator, io: std.Io, cfg: Config, o: web.Options, query: []const u8, recency: ?Recency) ![]Hit {
     var so = o;
     so.max_redirects = 0;
     so.accept = "application/json";

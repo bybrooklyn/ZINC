@@ -5,9 +5,19 @@ const cs = @import("../../server/conv_store.zig");
 const convo_zig = @import("convo.zig");
 const Chat = @import("repl.zig").Chat;
 const Value = std.json.Value;
+const tl = @import("../../tok/think_level.zig");
 
 /// A stored message: its id and a hash of what it says.
 pub const Saved = struct { id: []u8, hash: u64 };
+
+/// The level in the server's settings words (off, low, high, xhigh); "high" reads back as auto.
+fn storedLevel(l: tl.Level) []const u8 {
+    return switch (l) {
+        .off => "off",
+        .auto => "high",
+        .tokens => |n| if (n >= tl.xhigh) "xhigh" else if (n <= tl.low) "low" else "high",
+    };
+}
 
 fn hashOf(role: []const u8, content: []const u8, reasoning: []const u8) u64 {
     var h = std.hash.Wyhash.init(0);
@@ -50,7 +60,7 @@ pub fn persist(c: *Chat) !void {
         if (m.reasoning.len > 0) try v.object.put(a, "reasoning", .{ .string = m.reasoning });
         if (m.role == .user) { // the effort, as the server's turns record it
             var st: std.json.ObjectMap = .empty;
-            try st.put(a, "thinking", .{ .string = if (c.convo.effort == .off) "off" else @tagName(c.convo.effort) });
+            try st.put(a, "thinking", .{ .string = storedLevel(c.convo.think) });
             try v.object.put(a, "settings", .{ .object = st });
         }
         if (m.image) |img| {
@@ -108,7 +118,9 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
             continue;
         }
         if (o.get("settings")) |st| if (st == .object) if (cs.str(st.object, "thinking")) |t| {
-            c.convo.effort = std.meta.stringToEnum(@TypeOf(c.convo.effort), t) orelse c.convo.effort;
+            if (std.mem.eql(u8, t, "high")) c.convo.think = .auto else if (tl.parse(t)) |l| {
+                c.convo.think = l;
+            }
         };
         var msg: convo_zig.Msg = .{ .role = std.meta.stringToEnum(convo_zig.Role, role) orelse continue, .content = content, .reasoning = cs.str(o, "reasoning") orelse "" };
         if (o.get("attachments")) |atts| if (atts == .array) for (atts.array.items) |at| if (at == .object) {

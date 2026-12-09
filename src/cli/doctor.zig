@@ -149,9 +149,11 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
 fn gpu(r: *Report, pf: *const preflight.Result) !void {
     var vb: [16]u8 = undefined;
     const drv = chk.cudaVersion(&vb, pf.cuda.driver_version);
+    const vk = try vulkan(r, pf.cuda.gpu_available);
     if (!pf.cuda.gpu_available) {
-        try r.line(.warn, "GPU", "no CUDA GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
-        try r.fix("an NVIDIA GPU with compute 6.1+ (GTX 10-series or newer) and its driver (libcuda.so.1) speeds up decode and prefill", .{});
+        if (vk) return;
+        try r.line(.warn, "GPU", "no CUDA or Vulkan GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
+        try r.fix("an NVIDIA GPU with compute 6.1+ and its driver (libcuda.so.1), or an AMD or Intel GPU with a Vulkan 1.2 driver, speeds up decode and prefill", .{});
         return;
     }
     const cc = pf.cuda.cc_major * 10 + pf.cuda.cc_minor;
@@ -165,6 +167,19 @@ fn gpu(r: *Report, pf: *const preflight.Result) !void {
         },
     });
     if (k != .none and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
+}
+
+/// The first Vulkan GPU, as the Vulkan backend sees it; false if none (or on a Mac).
+fn vulkan(r: *Report, cuda: bool) !bool {
+    if (builtin.os.tag.isDarwin()) return false;
+    const V = @import("../gpu/vulkan.zig").Backend;
+    if (!V.init(0)) return false;
+    var buf: [640]u8 = undefined;
+    const m = V.memInfo() orelse return false;
+    const used = if (std.c.getenv("ZINC_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "vulkan") else !cuda;
+    try r.line(.ok, "Vulkan", "{s}; {d:.1} of {d:.1} GiB free{s}", .{ V.describe(&buf), gib(m.free), gib(m.total), if (used) " (in use)" else " (ZINC_GPU=vulkan uses it)" });
+    if (V.info()) |d| if (!d.has_int8_dot) try r.line(.warn, "Vulkan", "no int8 dot product: the int8 kernels take the slower path", .{});
+    return true;
 }
 
 fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8) !void {

@@ -7,6 +7,7 @@ const web = @import("web.zig");
 const pdf = @import("pdf.zig");
 const extract = @import("extract.zig");
 const engines = @import("engines.zig");
+const chain = @import("chain.zig");
 const rank = @import("rank.zig");
 const reader = @import("reader.zig");
 const passages = @import("passages.zig");
@@ -54,13 +55,12 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
         return .{ .text = out.items, .summary = "Same search again" };
     };
     const query = if (c.domains) |d| try d.query(a, asked) else asked;
-    const refused: tool.Result = .{ .ok = false, .text = "The search engine refused the request (too many searches). Answer from what you have, or try once more later.", .summary = "Search refused (rate limit)" };
-    var found = (try ask(a, io, c, query, recency)) orelse return refused;
+    var found = try chain.search(a, io, c.env.search, c.env.web, query, recency);
     if (auto and found.status == 200 and found.hits.len == 0) { // nothing that new: any date
         recency = null;
-        found = (try ask(a, io, c, query, null)) orelse return refused;
+        found = try chain.search(a, io, c.env.search, c.env.web, query, null);
     }
-    if (found.status != 200) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "search failed: HTTP {d}", .{found.status}), .summary = "Search failed" };
+    if (found.status != 200) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "No search engine answered ({s}). Answer from what you have, wait a minute before searching again, or read a known page with fetch_url.", .{found.note}), .summary = "Search refused (rate limits)" };
     var hits = found.hits;
     if (c.domains) |d| { // the engine may ignore site:
         var k: usize = 0;
@@ -91,13 +91,6 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     }
     if (r.junk + r.dupes > 0) try out.print(a, "\n(Left out: {d} listing, search or login pages; {d} duplicates or more from the same site.)\n", .{ r.junk, r.dupes });
     return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "Found {d} results", .{r.hits.len}), .sources = src, .preview = preview.items, .search = q };
-}
-
-fn ask(a: std.mem.Allocator, io: std.Io, c: *tool.Ctx, query: []const u8, recency: ?engines.Recency) !?engines.Found {
-    return engines.search(a, io, c.env.search, c.env.web, query, recency) catch |e| switch (e) {
-        error.SearchRefused => null,
-        else => e,
-    };
 }
 
 const fresh_words = [_][]const u8{ "latest", "newest", "recent", "recently", "today", "breaking", "upcoming" };

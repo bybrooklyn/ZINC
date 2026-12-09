@@ -229,6 +229,36 @@ test "GPU attention without room: some layers on the CPU, or all, the same logit
     try testing.expect(!t.gpu.failed);
 }
 
+test "a mirror's own cap (an MTP head's) holds where max_cap allows none, the same logits" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    defer attn_dev.max_cap = std.math.maxInt(usize);
+    const V = t.model.cfg.vocab_size;
+    const n = 40;
+    const want = try gpa.alloc(f32, n * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, n * V);
+    defer gpa.free(got);
+    var cpu = try t.run(.bf16, false, want);
+    defer cpu.deinit();
+    attn_dev.max_cap = 0; // the main mirror's plan: none
+    t.dev.ad_cap = 4096;
+    var own = try t.run(.bf16, true, got);
+    defer own.deinit();
+    const a = t.dev.ad.?;
+    try testing.expect(!a.off and a.cap >= n and a.full());
+    try testing.expect(worstRel(want, got) < 1e-4);
+    // without it: the CPU core (max_cap 0 builds nothing)
+    a.own_cap = null;
+    a.dropMirror();
+    var none = try t.run(.bf16, true, got);
+    defer none.deinit();
+    try testing.expect(a.cap == 0 and worstRel(want, got) < 1e-4);
+}
+
 /// Gaussian queries and keys; with ties, a quarter of the keys repeat an earlier one.
 fn keysAndQueries(r: std.Random, keys: []f32, iq: []f32, D: usize, ties: bool) void {
     for (iq) |*v| v.* = r.floatNorm(f32);

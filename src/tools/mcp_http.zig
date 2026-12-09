@@ -39,6 +39,38 @@ const Dog = struct {
     }
 };
 
+const Probe = union(enum) { conn: anyerror!void, tick: anyerror!void };
+
+fn connectOnce(io: std.Io, host: std.Io.net.HostName, port: u16) anyerror!void {
+    var s = try host.connect(io, port, .{ .mode = .stream }); // (std has no connect timeout yet: reach() cancels it)
+    s.close(io);
+}
+
+fn tick(io: std.Io, ms: i64) anyerror!void {
+    try io.sleep(.fromMilliseconds(ms), .awake);
+}
+
+/// DNS and connect have no deadline in std.http: try them first, bounded by `deadline`.
+/// (A server that is up then answers the real connect at once.)
+fn reach(h: *Http, deadline: i64) !void {
+    const uri = try std.Uri.parse(h.url);
+    var hb: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = try std.Io.net.HostName.fromUri(uri, &hb);
+    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    const port = uri.port orelse @as(u16, if (tls) 443 else 80);
+    const left = deadline - rpc.now(h.io);
+    if (left <= 0) return error.Timeout;
+    var buf: [2]Probe = undefined;
+    var sel = std.Io.Select(Probe).init(h.io, &buf);
+    sel.async(.conn, connectOnce, .{ h.io, host, port });
+    sel.async(.tick, tick, .{ h.io, left });
+    defer sel.cancelDiscard();
+    switch (try sel.await()) {
+        .conn => |r| try r,
+        .tick => return error.Timeout,
+    }
+}
+
 pub fn request(h: *Http, msg: []const u8, id: u64, deadline: i64) ![]u8 {
     return (try h.post(.POST, msg, id, deadline)) orelse error.NoResponse;
 }
@@ -49,6 +81,7 @@ pub fn notify(h: *Http, msg: []const u8, deadline: i64) !void {
 
 /// One request; with `want`, the matching response (owned) from a JSON or SSE body.
 fn post(h: *Http, method: std.http.Method, msg: []const u8, want: ?u64, deadline: i64) !?[]u8 {
+    try h.reach(deadline);
     var hdrs: std.ArrayList(std.http.Header) = .empty;
     defer hdrs.deinit(h.a);
     try hdrs.append(h.a, .{ .name = "Accept", .value = "application/json, text/event-stream" });

@@ -114,7 +114,12 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
                 st.timeDecode(.device, start);
             }
             if (profile) |timing| timing.device_calls += 1;
-            return @import("prefill_dev.zig").run(m, st, d, tokens, per, sink);
+            const pos0 = st.pos;
+            if (@import("prefill_dev.zig").run(m, st, d, tokens, per, sink)) |_| return else |e| {
+                // no VRAM even for small chunks, before any ran: the host path (per-matvec GPU)
+                if (e != error.NoVramForPrefill or st.pos != pos0) return e;
+                std.debug.print("zn: prefill: no VRAM for the GPU-resident trunk's buffers; the host path instead\n", .{});
+            }
         }
     }
     const c = &m.cfg;
@@ -149,6 +154,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             pre(c, st, &m.mixer, &ch, n, false);
             const V = c.vocab_size;
             const head_start = st.decodeNow();
+            if (m.qch) |*q| q.applyRows(n, ch.xs[0 .. n * H]);
             st.matmat(m.lm_head, n, ch.xs[0 .. n * H], all[done * V ..][0 .. n * V]);
             st.timeDecode(.head, head_start);
             @memcpy(st.x[0..H], row(ch.xs, n - 1, H));
@@ -262,7 +268,7 @@ pub fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleSt
     st.prof.ple += now() - t0;
     st.matmats(&.{ p.key, p.value }, n, ch.emb[0 .. n * E], &.{ ch.pkey[0 .. n * H4], ch.pval[0 .. n * H] });
     const t1 = now();
-    for (0..n) |t| ple.core(cfg, p, ps, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
+    ple.coreChunk(cfg, p, ps, st.pool, ch.streams[0 .. n * H4], ch.pkey[0 .. n * H4], ch.pval[0 .. n * H], n, ch.gate[0 .. n * H4]);
     st.prof.ple += now() - t1;
 }
 
@@ -288,7 +294,7 @@ fn gdnPart(cfg: *const Config, st: *State, li: usize, g: *const gdn.Gdn, gs: *gd
         d.gdnChunk(cfg, li, gs, n, ch.raw, ch.z, ch.ga, ch.gb, ch.o) catch break :blk false;
         break :blk true;
     } else false;
-    if (!on_gpu) for (0..n) |t| gdn.core(cfg, st.pool, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..cfg.v_head_dim], row(ch.o, t, vd));
+    if (!on_gpu) for (0..n) |t| gdn.core(cfg, st.pool, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], row(ch.o, t, vd));
     st.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
 }
 

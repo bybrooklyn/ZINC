@@ -88,7 +88,7 @@ pub fn gdnToken(c: *mc.Ctx) !void {
     var gs: gdn.GdnState = .{ .s = s, .hist = hist };
     const qkv = try c.a.alloc(f32, cd);
     const o = try c.a.alloc(f32, nv * dv);
-    gdn.core(&cfg, null, &g, &gs, raw, z, av, bv, qkv, qkv[0..0], o);
+    gdn.core(&cfg, null, &g, &gs, raw, z, av, bv, qkv, o);
 
     const dq = try B.alloc(cd * 4);
     const do_ = try B.alloc(nv * dv * 4);

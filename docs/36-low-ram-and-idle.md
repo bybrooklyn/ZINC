@@ -39,7 +39,7 @@ is the churn and two syscalls a row, not gigabytes.
 ## 2. Expert residency tiers (`xtier.zig`, `xtier_plan.zig`, `xtier_model.zig`)
 
 When the experts (12.97 GiB) do not fit with 2 GiB to spare, the plan keeps the hottest
-part in RAM: free - 2 GiB - one 32K conversation - 0.5 GiB for PLE. Experts start
+part in RAM: free - 4 GiB (the governor ladder's target, 2026-12-08: it was 2 GiB, so the governor sat at tight for good; a ladder rung now halves the tier under pressure) - one 32K conversation - 0.5 GiB for PLE. Experts start
 file-mapped; `bpx.experts` and `bpx.expertTokens` (prefill) count each use; every 2 s a
 helper thread moves at most 256 MB toward the hottest set (counts halved each round), in
 place (`warm.moveChunk`); cold ones go back by mapping the file over them. All or none (the
@@ -61,7 +61,7 @@ top of 42.5 tok/s. The range is wide; a run on the real model decides.
 
 | machine (free = total - 3 GiB) | experts | RAM: experts + 1 conversation + PLE | decode (modelled) |
 |---|---|---|---|
-| 16 GB | 75% hottest resident, 9.76 GiB | 9.76 + 0.74 + 0.5 = 11.0 GiB | 4-31 tok/s |
+| 16 GB | 60% hottest resident, 7.76 GiB | 7.76 + 0.74 + 0.5 = 9.0 GiB | `zn plan` prints it (the 4-31 tok/s above was for 9.76 GiB) |
 | 24 GB | all in RAM | 12.97 + 0.74 + 0.5 = 14.2 GiB | ~42 tok/s |
 | 32 GB | all in RAM | as 24 GB, more sessions | ~42 tok/s |
 
@@ -101,6 +101,47 @@ the governor's existing idle unlock.
 takes 1.65 s from the SSD (1.3 GB/s), 0.83 s from the page cache; releasing 40-50 ms. For
 12.97 GiB: ~5.4 s from the page cache, ~10.7 s from the SSD, with requests served (slower)
 meanwhile; release ~0.3 s. A partial tier comes back expert by expert, slower (not timed).
+
+## Lite mode: one RAM budget (`ram_budget.zig`)
+
+`zn serve|chat|gen|bench model|plan --ram N` (GB = GiB, resident RAM for the whole engine) or
+`--lite` (= `--ram 8`). Without either, nothing changes. The budget is split once, when the
+experts file is known, and printed at load:
+
+```
+zn: RAM budget 8.0 GB: experts 4.2 GB resident (83/256 per layer hot, the rest read from the file), PLE cache 0.5 GB, KV 0.5 GB before eviction, other conversations 0.2 GB, fixed 2.5 GB (context stays up to 1M)
+```
+
+| share | size | where it goes |
+|---|---|---|
+| fixed | 2.5 GB (modelled: int8 trunk 2.2 GB, runtime) | not enforced |
+| PLE row cache | N/16, 64 MB to 512 MB | `pleCache` (load.zig) |
+| KV, first conversation | N/16, from 8K tokens up to one 32K conversation | serve's session budget (with the next row) |
+| other conversations, prefix cache | N/32; all spare once the experts fit | serve's session budget |
+| experts resident | the rest, at most the file | `xtier` budget: the hottest by routing counts; the rest from the file |
+
+Every share grows with N and they sum to at most N. The minimum is 3.4 GB (fixed, 64 MB PLE,
+KV for 8K tokens, 512 MB of experts); below it `--ram` is refused with the figure, before
+anything loads. With a budget the experts are not locked, floored or scoped (`scope.maybe` is
+skipped): a partial tier is the point. If the budget holds the whole file the experts are
+copied as usual. `bench model` accepts a tiered run without `--force`.
+
+Not enforced: the fixed share; "KV before eviction" is the conversation budget (past it
+serve evicts conversations, it does not spill: the spill store is still not wired to
+`kv/pages.zig`, so the 1M context is reachable but its KV is in RAM); tiers are capped by
+`vm.max_map_count` (above); `--ram` plans RAM only, VRAM is planned as before.
+
+Plan at 8, 12 and 16 GB on the real model's sizes (12.97 GiB of experts; computed, modelled;
+`zn plan --ram N` prints the line; the fixed 2.5 GB is an assumption):
+
+| budget | experts resident | hot per layer | PLE cache | KV | other conversations | fixed |
+|---|---|---|---|---|---|---|
+| 8 GB | 4.25 GB | 83/256 | 0.50 GB | 0.50 GB | 0.25 GB | 2.5 GB |
+| 12 GB | 7.88 GB | 155/256 | 0.50 GB | 0.74 GB | 0.38 GB | 2.5 GB |
+| 16 GB | 11.76 GB | 232/256 | 0.50 GB | 0.74 GB | 0.50 GB | 2.5 GB |
+
+Measure (the main session; RSS and tok/s at the three budgets):
+`scripts/lite_bench.sh` (`just lite-bench`).
 
 ## Checks on the real model (not run here)
 

@@ -49,7 +49,14 @@ const Peer = struct {
         while (it.next()) |ev| {
             const k = ": keep-alive";
             const line = if (std.mem.lastIndexOf(u8, ev, k)) |at| ev[at + k.len ..] else ev;
-            if (std.mem.indexOf(u8, line, "timings") == null) try out.appendSlice(testing.allocator, line);
+            if (std.mem.indexOf(u8, line, "timings") != null) continue;
+            const c = "\"created\":"; // a clock reading: differs between two runs
+            if (std.mem.indexOf(u8, line, c)) |at| {
+                var end = at + c.len;
+                while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+                try out.appendSlice(testing.allocator, line[0 .. at + c.len]);
+                try out.appendSlice(testing.allocator, line[end..]);
+            } else try out.appendSlice(testing.allocator, line);
         }
     }
 };

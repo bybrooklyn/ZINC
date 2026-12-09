@@ -504,6 +504,46 @@ test "scheduler: drafts kept and cut per request in the batch, two branches alon
     }
 }
 
+test "scheduler: adaptive rounds alone pick drafts by expert cost (spec_sel), as plain greedy" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |on_gpu| {
+        var rig: Rig = undefined;
+        rig.init(gpa, on_gpu) catch |e| {
+            if (e == error.SkipZigTest) continue;
+            return e;
+        };
+        defer rig.deinit();
+        defer devstep.gpu_attn = false;
+        devstep.gpu_attn = on_gpu;
+        var c: Client = .{ .prompt = long[0..14], .max = 40 };
+        defer c.got.deinit(gpa);
+        const want = try alone(gpa, &rig, &c);
+        defer gpa.free(want);
+        var ps = [_][]const u32{c.prompt};
+        var rs = [_][]u32{want};
+        var first: Oracle = .{ .prompts = &ps, .replies = &rs, .wrong = 1 };
+        var second: Oracle = .{ .prompts = &ps, .replies = &rs, .wrong = 0 };
+        var set = rig.settings();
+        set.speculative = .{ .drafter = first.drafter(), .max_draft = 3, .alt = second.drafter(), .adapt = true };
+        var slots = try Slots.init(gpa, &rig.model, set, 2, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        var one = [_]Client{c};
+        one[0].got = .empty;
+        defer one[0].got.deinit(gpa);
+        try runAll(s, &rig.model, &one);
+        try testing.expectEqualSlices(u32, want, one[0].got.items);
+        var logged: u64 = 0; // solo rounds logged their rows' routing
+        for (slots.sessions) |*o| if (o.*) |*ss| if (ss.spec_sel) |sl| {
+            logged += sl.recall.rows;
+        };
+        try testing.expect(logged > 0);
+    }
+}
+
 test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
     if (std.c.getenv("ZINC_BENCH_BATCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;

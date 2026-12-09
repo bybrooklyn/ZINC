@@ -6,14 +6,29 @@ pub const Proc = struct { name: []const u8 = "", pid: u32 = 0, rss_mib: u64 = 0 
 
 /// Counters read before and after the measured window.
 pub const Counters = struct {
-    majflt: u64 = 0,
+    majflt: u64 = 0, // ours, file-backed too (the PLE rows are read from disk by design)
     swap_pages: u64 = 0, // pswpin + pswpout
+    swap_out: u64 = 0, // pswpout: our cgroup's, else the system's
+    anon_refault: u64 = 0, // anonymous pages faulted back in: our cgroup's, else the system's
 
     pub fn now(io: std.Io) Counters {
-        if (os.macMem()) |m| return .{ .majflt = majflt(), .swap_pages = m.swapins + m.swapouts };
+        if (os.macMem()) |m| return .{ .majflt = majflt(), .swap_pages = m.swapins + m.swapouts, .swap_out = m.swapouts };
         var buf: [16384]u8 = undefined;
         const vm = read(io, "/proc/vmstat", &buf);
-        return .{ .majflt = majflt(), .swap_pages = field(vm, "pswpin ") + field(vm, "pswpout ") };
+        var c: Counters = .{ .majflt = majflt(), .swap_pages = field(vm, "pswpin ") + field(vm, "pswpout "), .swap_out = field(vm, "pswpout ") };
+        c.anon_refault = field(vm, "workingset_refault_anon ");
+        var cb: [512]u8 = undefined;
+        const cg = std.mem.trimEnd(u8, read(io, "/proc/self/cgroup", &cb), "\n");
+        if (std.mem.startsWith(u8, cg, "0::/")) {
+            var pb: [600]u8 = undefined;
+            const p = std.fmt.bufPrint(&pb, "/sys/fs/cgroup{s}/memory.stat", .{cg[3..]}) catch return c;
+            var mb: [8192]u8 = undefined;
+            const ms = read(io, p, &mb);
+            if (std.mem.indexOf(u8, ms, "workingset_refault_anon ") != null) c.anon_refault = field(ms, "workingset_refault_anon ");
+            // (other jobs' swapping is load, not this run's pages)
+            if (std.mem.indexOf(u8, ms, "\npswpout ") != null) c.swap_out = field(ms, "pswpout ");
+        }
+        return c;
     }
 };
 

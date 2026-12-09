@@ -54,33 +54,35 @@ pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         const shrink = ms(t0);
         try out.print("expert cache {d} slots a layer ({d} MB in {d} MB slabs): grow {d:.1} ms, shrink {d:.1} ms, {d} MB back\n", .{ slots, L * slots * x.slot_bytes / MiB, x.region.slab / MiB, grow, shrink, (free() -| f1) / MiB });
     }
-    // a resident layer: allocate, fill (convert on the CPU, upload), drop
+    // a resident layer: allocate, fill (copy into the page-locked buffer, upload), drop
     const lay: bpx.Layout = .{ .layers = 1, .experts = E, .hidden = H, .inter = I };
     const bytes = try gpa.alignedAlloc(u8, .fromByteUnits(4096), lay.fileBytes());
     defer gpa.free(bytes);
     var prng = std.Random.DefaultPrng.init(5);
     prng.random().bytes(bytes);
     const bp = try bpx.layerAt(gpa, bytes, lay, 0, null);
-    const buf = try gpa.alloc(u8, x.slot_bytes);
-    defer gpa.free(buf);
+    const buf = x.rowbuf[0..x.slot_bytes]; // page-locked, as decode's fills
     t0 = Gpu.now();
     const p = try B.alloc(E * x.slot_bytes);
     const alloc_ms = ms(t0);
     var conv: f64 = 0;
+    var up: f64 = 0;
     t0 = Gpu.now();
     for (0..E) |e| {
         const c0 = Gpu.now();
-        x.convert(&bp.gu[e], &bp.dn[e], buf);
+        x.stage(&bp.gu[e], &bp.dn[e], buf);
         conv += ms(c0);
+        const t1 = Gpu.now();
         try B.upload(p + e * x.slot_bytes, buf, gpu.stream);
         try B.syncStream(gpu.stream);
+        up += ms(t1);
     }
     const fill = ms(t0);
     const f2 = free();
     t0 = Gpu.now();
     B.free(p);
     const drop = ms(t0);
-    try out.print("resident layer ({d} MB): alloc {d:.1} ms, fill {d:.0} ms ({d:.2} ms an expert to convert), free {d:.1} ms, {d} MB back\n", .{ E * x.slot_bytes / MiB, alloc_ms, fill, conv / E, drop, (free() -| f2) / MiB });
+    try out.print("resident layer ({d} MB): alloc {d:.1} ms, fill {d:.0} ms (an expert: {d:.1} us to copy, {d:.1} to upload), free {d:.1} ms, {d} MB back\n", .{ E * x.slot_bytes / MiB, alloc_ms, fill, 1e3 * conv / E, 1e3 * up / E, drop, (free() -| f2) / MiB });
     try out.print("a step fills {d} experts of a new layer (+{d:.1} ms of CPU on the step thread): {d} steps a layer; between requests {d} a chunk\n", .{ xadapt.fill_step, conv / E * @as(f64, @floatFromInt(xadapt.fill_step)), E / xadapt.fill_step, xadapt.fill_idle });
     return 0;
 }

@@ -123,7 +123,7 @@ pub const Filter = struct {
     }
 
     fn isWarning(s: []const u8) bool {
-        for ([_][]const u8{ "WARNING", "cannot", "failed", "unavailable", "not locked", "no GPU", "slow", "refused", "does not fit", "not a number", "stay file-mapped", "did not fit" }) |k|
+        for ([_][]const u8{ "WARNING", "cannot", "failed", "unavailable", "not locked", "no GPU", "slow", "refused", "does not fit", "not a number", "fallback page", "stay file-mapped", "did not fit" }) |k|
             if (std.mem.indexOf(u8, s, k) != null) return true;
         return false;
     }
@@ -149,7 +149,7 @@ pub const Filter = struct {
             return;
         }
         if (isWarning(body)) return f.warn(body);
-        const quiet = [_][]const u8{ "chat UI", "images", "the vision tower", "ASCII-only", " layers from " };
+        const quiet = [_][]const u8{ "web UI: built in", "web UI from", "images", "the vision tower", "ASCII-only", " layers from " };
         for (quiet) |q| if (std.mem.indexOf(u8, body, q) != null) return;
         f.put("zn serve: {s}\n", .{body}); // saving, restarting, ...: as they were
     }
@@ -340,6 +340,7 @@ test "quiet startup: header, rows, warning, ready; plain ASCII on a pipe" {
     try std.testing.expect(std.mem.indexOf(u8, s, "!  experts not locked") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "ready     http://127.0.0.1:8080") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "context 32K, 3 sessions, MTP on, batched") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "web UI") == null);
     try std.testing.expect(std.mem.indexOf(u8, s, "\x1b") == null);
     try std.testing.expect(std.mem.indexOf(u8, s, "matrices") == null);
 }
@@ -352,7 +353,7 @@ test "verbose passes every line through unchanged" {
 }
 
 const real_serve =
-    "zn serve: chat UI built in (285 files)\n" ++
+    "zn serve: web UI: built in (commit abc, 285 files)\n" ++
     "zn: experts residency: ram\n" ++
     "zn: experts from /home/brook/.zinc/models/experts.q4x: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), 12.97 GiB\n" ++
     "zn: experts copied to RAM on 2 MB pages in 4.9s\n" ++
@@ -391,4 +392,12 @@ test "demo: the real model's startup lines through the filter" {
         f.w.flush() catch {};
         ui.demo(l.tag, aw.written());
     }
+}
+
+test "the fallback web UI is a warning, a built-in one is quiet" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    run("zn serve: web UI: built in (commit abc, 3 files)\nzn serve: web UI: fallback page, rebuild with -Dui=on\nzn serve: listening on http://127.0.0.1:1 (x)\n", &aw.writer, false);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "built in") == null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "fallback page") != null);
 }
