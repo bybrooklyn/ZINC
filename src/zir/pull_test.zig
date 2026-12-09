@@ -10,6 +10,7 @@ const sign = @import("sign.zig");
 const stamp = @import("stamp.zig");
 const pull = @import("pull.zig");
 const Server = @import("test_server.zig").Server;
+const load = @import("../cli/load.zig");
 const Ed = std.crypto.sign.Ed25519;
 
 const Env = struct {
@@ -216,6 +217,40 @@ test "pull: from a directory with variants; no room is refused before any shard"
     try loads(&e, "dl");
     o.variant = "nope";
     try testing.expectError(error.NoVariant, pull.run(io, testing.allocator, &o));
+}
+
+test "pull --from: a directory mirror installs, verifies, stamps and mounts (no checkpoint)" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e); // built + signed at pkg/, served (unused here: --from reads the directory)
+    defer e.srv.stop();
+    const io = testing.io;
+    const a = e.f.arena.allocator();
+    // the mirror is the built package itself, moved aside like a copied macpkg
+    try std.Io.Dir.cwd().rename(e.f.path("pkg"), std.Io.Dir.cwd(), e.f.path("mirror"), io);
+    std.Io.Dir.cwd().deleteFile(io, e.f.path("mirror/" ++ stamp.file_name)) catch {}; // build wrote no stamp; a fresh mirror has none either
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, e.f.path("mirror/" ++ stamp.file_name), .{}));
+    // pre-seed one shard's .part with garbage bytes: the pull hashes it, finds it bad, refetches it
+    const pm = try mf.parse(testing.allocator, e.raw);
+    defer pm.deinit();
+    const victim = pm.value.shards[2].sha256;
+    const dest = e.f.path("dl");
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{dest}));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/shards/{s}.part", .{ dest, victim }), .data = "garbage-part" });
+    var o: pull.Options = .{ .dest = dest, .source = .{ .dir = e.f.path("mirror") }, .keys = &e.keys, .free = 1 << 40 };
+    const r = try pull.run(io, testing.allocator, &o);
+    try testing.expect(r.shards > 8 and r.fetched > 0);
+    try loads(&e, "dl"); // verify has run inside pull and written the stamp
+    // mount it the way serve/gen do (mount.open checks the stamp); gen on it is mount_test's
+    var pkg_ck = try @import("mount.zig").open(io, testing.allocator, dest);
+    defer pkg_ck.deinit();
+    try testing.expect(load.isPackage(&pkg_ck));
+    try testing.expect(pkg_ck.get("lm_head.weight") != null);
+    // the missing-model hint names zn pull (serve/gen share load.model's open path)
+    var sink: std.Io.Writer.Allocating = .init(a);
+    var ck2: @import("../engine/model.zig").Checkpoint = undefined;
+    try testing.expectError(error.FileNotFound, load.model(io, testing.allocator, a, e.f.path("nowhere"), &ck2, &sink.writer));
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "zn pull") != null);
 }
 
 test "zir CLI: keygen, sign, verify against the built-in keys, publish dry run" {

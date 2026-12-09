@@ -8,14 +8,47 @@ const preflight = @import("../preflight.zig");
 
 /// The official package repository. TODO(owner): set it once the package is published
 /// (and the release key is in zir/sign.zig); until then `zn pull` with no repository and
-/// `zn setup` keep to the raw checkpoint.
+/// `zn setup` keep to the raw checkpoint. The staging name waits for the owner's rename
+/// decision: bybrooklyn/<name>-Qwen4-35B-A3B, published --private first (docs/23).
 pub const official_repo = "";
+
+/// A package variant offered for publication (docs/23, "Published variants"). `bytes`
+/// and `min_ram_gib` are modelled from the checkpoint headers and the measured macpkg
+/// (lite without its optional MTP slot: 27.12 GiB); the build's own manifest is exact.
+pub const PublishedVariant = struct {
+    name: []const u8,
+    path: []const u8,
+    ple_codec: []const u8,
+    vision: bool,
+    mtp: bool,
+    bytes: u64,
+    min_ram_gib: f64,
+};
+
+const experts_bytes: u64 = 13_925_093_376; // experts-mix128k.q4x, the shared trunk file
+const ple_default_bytes: u64 = 21_986_780_764; // 160,003,584 rows q8g32 (136 B) + hot rows
+const ple_lite_bytes: u64 = 11_746_551_388; // q4g32 rows (72 B) + hot rows; measured shard sum
+
+pub const published_variants = [_]PublishedVariant{
+    .{ .name = "default", .path = "default", .ple_codec = "q8g32", .vision = true, .mtp = true, .bytes = 41_969_395_588, .min_ram_gib = zir.pull.minRamGib(experts_bytes, ple_default_bytes) },
+    .{ .name = "lite", .path = "lite", .ple_codec = "q4g32", .vision = false, .mtp = true, .bytes = 30_836_023_716, .min_ram_gib = zir.pull.minRamGib(experts_bytes, ple_lite_bytes) },
+};
+
+test "published variants: default first, lite smaller and lighter" {
+    try std.testing.expectEqualStrings("default", published_variants[0].name);
+    try std.testing.expectEqualStrings("lite", published_variants[1].name);
+    try std.testing.expect(published_variants[0].vision and !published_variants[1].vision);
+    try std.testing.expect(published_variants[0].bytes > published_variants[1].bytes);
+    try std.testing.expect(published_variants[0].min_ram_gib > published_variants[1].min_ram_gib);
+    try std.testing.expect(published_variants[1].min_ram_gib < 23);
+}
 
 const usage =
     \\usage: zn pull [REPO|URL] [--revision REV] [--from DIR] [--out DIR] [--variant NAME]
     \\               [--no-vision] [--no-mtp] [--jobs N] [--allow-unsigned]
     \\  a ZIR package from Hugging Face (owner/name), a URL or a mirror directory; resumable,
     \\  every shard checked against the signed manifest. Default --out ~/.zinc/models/zir.
+    \\  With several variants: --variant NAME (default|lite), else the best the RAM and disk allow.
     \\  zn pull --run: the raw BF16 checkpoint instead; zn pull --mtp: the MTP head only.
     \\
 ;
@@ -64,7 +97,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
-    try out.print("zn pull: done: {d} shards in {s}{s}. Next: zn chat (or zn serve --model {s})\n", .{ r.shards, o.dest, if (r.absent > 0) " (optional parts left out)" else "", o.dest });
+    try out.print("zn pull: done: {d} shards{s} in {s}{s}. Next: zn chat (or zn serve --model {s})\n", .{ r.shards, if (r.variant()) |v| try std.fmt.allocPrint(arena, " (variant {s})", .{v}) else "", o.dest, if (r.absent > 0) " (optional parts left out)" else "", o.dest });
     try out.flush();
     return 0;
 }

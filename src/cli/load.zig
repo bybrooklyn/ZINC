@@ -66,9 +66,12 @@ pub fn needRaw(ckpt: *const engine.Checkpoint, what: []const u8, out: *std.Io.Wr
 }
 
 /// Open the checkpoint in `dir` and build the model; on failure says why on `out`.
+/// A missing model points at `zn pull` (the ready-made package), not only at `zn setup`.
 pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *engine.Checkpoint, out: *std.Io.Writer) !engine.Model {
     ckpt.* = open(io, gpa, dir) catch |e| {
+        const absent = !mount.isPackage(io, dir);
         try out.print("zn: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), engine.diag.last });
+        if (absent) try out.print("zn: no model there: `zn pull` downloads the ready-made package (no 104 GiB checkpoint or quant run needed), or `zn setup` for the raw checkpoint\n", .{});
         return e;
     };
     errdefer ckpt.deinit();

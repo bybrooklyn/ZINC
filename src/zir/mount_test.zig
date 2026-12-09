@@ -813,3 +813,35 @@ test "zir load: capResident hands back pages past the budget without reading" {
     mount.capResident(.{ .ptr = m2.ptr, .len = len, .budget = page * 8 });
     if (residentPages(m2.ptr, len)) |rp| try testing.expectEqual(@as(usize, 0), rp);
 }
+
+test "zir pull --from: a directory mirror mounts and gens with no checkpoint present" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const o = opts(&f, "pkg", true);
+    _ = try zb.build(io, gpa, &o, null);
+    try cwd.rename(o.out_dir, cwd, f.path("mirror"), io); // the built tree is the mirror
+    const pull = @import("pull.zig");
+    const dest = f.path("dl/zir");
+    var po: pull.Options = .{ .dest = dest, .source = .{ .dir = f.path("mirror") }, .allow_unsigned = true, .free = 1 << 40 };
+    _ = try pull.run(io, gpa, &po); // downloads, hash-checks, verifies, stamps
+    // no checkpoint is named from here on: gen opens only the pulled tree
+    var sink: std.Io.Writer.Allocating = .init(a);
+    var ck: Checkpoint = undefined;
+    var model = try load.model(io, gpa, a, dest, &ck, &sink.writer);
+    defer ck.deinit();
+    defer model.deinit();
+    try testing.expect(load.isPackage(&ck));
+    const args = [_][]const u8{ "--model", dest, "--prompt", "hi go", "--max-tokens", "3", "--gpu", "off", "--threads", "1", "--no-ascii-only" };
+    sink.clearRetainingCapacity();
+    try testing.expectEqual(0, try gen.run(io, gpa, &args, &sink.writer));
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "experts from the package") != null);
+    // and with no model at all, the hint is zn pull
+    var ck2: Checkpoint = undefined;
+    sink.clearRetainingCapacity();
+    try testing.expectError(error.FileNotFound, load.model(io, gpa, a, f.path("nowhere"), &ck2, &sink.writer));
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "zn pull") != null);
+}

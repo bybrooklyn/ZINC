@@ -197,8 +197,10 @@ fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: 
     };
     const fs = chk.fsName(st.magic);
     const none = size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null;
-    const need: u64 = if (!none) 0 else if (mac) 30 * GiB else 125 * GiB;
-    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) (if (mac) " (a ZIR package needs ~25-30 GiB)" else " (the checkpoint and experts need ~120 GiB)") else "" });
+    const official = @import("zir_pull.zig").official_repo;
+    const pkg_here = mount.isPackage(io, raw);
+    const need: u64 = if (pkg_here or !none) 0 else if (official.len > 0) 42 * GiB else if (mac) 30 * GiB else 125 * GiB;
+    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) (if (pkg_here) "" else if (official.len > 0) " (a ZIR package needs ~29-42 GiB; `zn pull` picks lite on a small disk)" else if (mac) " (a ZIR package needs ~25-30 GiB)" else " (the checkpoint and experts need ~120 GiB; or `zn pull` for a ~29-42 GiB ZIR package)") else "" });
     if (st.magic != fsinfo.btrfs_magic) return;
     const mi = readAll(io, a, "/proc/self/mountinfo", 1 << 20) orelse return;
     const m = chk.mountFor(mi, at) orelse return;
@@ -233,7 +235,8 @@ fn files(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Report, d
             return;
         } else if (cfg_raw == null or (idx == null and !single)) {
             try r.line(.block, "checkpoint", "not downloaded in {s} (~104 GiB)", .{dir});
-            try r.fix("zn setup   (or: zn pull --run)", .{});
+            try r.fix("zn pull   (ready-made ZIR package, ~29-42 GiB; no checkpoint or quant run)", .{});
+            try r.fix("zn setup   (or: zn pull --run for the raw checkpoint)", .{});
         } else {
             const one: []const []const u8 = &.{"model.safetensors"};
             const shards: []const []const u8 = if (idx) |x| pull.parseShardIndex(a, x) catch &.{} else one;
@@ -246,6 +249,7 @@ fn files(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Report, d
             }
             if (bad > 0 or shards.len == 0) {
                 try r.line(.block, "checkpoint", "{d} of {d} shards missing or incomplete in {s}", .{ bad, shards.len, dir });
+                try r.fix("zn pull   (ready-made ZIR package, ~29-42 GiB)", .{});
                 try r.fix("zn pull --run   (resumes; complete shards are kept)", .{});
             } else try r.line(.ok, "checkpoint", "{d} shards, {d:.1} GiB, all complete ({s})", .{ shards.len, gib(bytes), dir });
             if (ecfg.Config.parse(a, cfg_raw.?)) |c| {

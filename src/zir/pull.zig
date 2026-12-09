@@ -45,9 +45,13 @@ pub fn minRamGib(experts_bytes: u64, ple_bytes: u64) f64 {
     return @as(f64, @floatFromInt(b)) / (1 << 30);
 }
 
-/// The best variant this machine has the RAM for, else the smallest (the last).
-pub fn choose(vs: []const Variant, ram_gib: f64) ?*const Variant {
-    for (vs) |*v| if (v.min_ram_gib <= ram_gib) return v;
+/// The best variant this machine has the RAM and disk for, else the smallest (the last).
+/// `bytes` is the variant's full package size; 0 means unknown (disk not considered).
+pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64) ?*const Variant {
+    for (vs) |*v| {
+        const disk_ok = v.bytes == 0 or v.bytes + (1 << 30) <= free_bytes;
+        if (v.min_ram_gib <= ram_gib and disk_ok) return v;
+    }
     return if (vs.len > 0) &vs[vs.len - 1] else null;
 }
 
@@ -221,6 +225,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     const cp: ?*fetch.Client = if (client) |*c| c else null;
     var r: Result = .{};
 
+    // the destination exists before the variant is picked: its free space counts
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{o.dest}));
+    const free_at_dest = o.free orelse freeAt(a, o.dest);
+
     // the variant, if the source has several (they share root shards/)
     var prefix: []const u8 = "";
     if (try get(a, io, cp, o.source, "variants.json", 1 << 20)) |vj| {
@@ -231,7 +240,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
         } else {
             diag.set("no variant '{s}' in this repository", .{name});
             return error.NoVariant;
-        } else choose(vs.variants, o.ram_gib orelse 64) orelse return bad("variants.json lists none");
+        } else choose(vs.variants, o.ram_gib orelse 64, free_at_dest) orelse return bad("variants.json lists none");
         if (v.name.len == 0 or v.name.len > r.name_buf.len) return bad("variants.json: bad variant name");
         @memcpy(r.name_buf[0..v.name.len], v.name);
         r.name_len = v.name.len;
@@ -254,8 +263,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     const use = try stamp.used(a, m, set);
 
     // what is left to fetch, and room for it
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{o.dest}));
     var todo: std.ArrayList(u32) = .empty;
     var need: u64 = 0;
     var total: u64 = 0;
@@ -270,7 +277,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
         need += s.bytes -| (if (part) |p| p.size else 0);
         try todo.append(a, @intCast(i));
     }
-    const free = o.free orelse freeAt(a, o.dest);
+    const free = free_at_dest;
     if (o.log) |w| try w.print("zn pull: {d} shards, {d:.2} GiB ({d:.2} GiB to fetch), {d:.1} GiB free{s}{s}\n", .{ r.shards, gib(total), gib(need), gib(free), if (r.name_len > 0) ", variant " else "", r.name_buf[0..r.name_len] });
     if (need + (1 << 30) > free) {
         diag.set("needs {d:.2} GiB + 1 GiB spare in '{s}', {d:.2} GiB free", .{ gib(need), o.dest, gib(free) });
@@ -351,14 +358,20 @@ fn gib(b: u64) f64 {
     return @as(f64, @floatFromInt(b)) / (1 << 30);
 }
 
-test "variants: the best one the RAM allows, else the smallest; URLs" {
+test "variants: the best one the RAM and disk allow, else the smallest; URLs" {
     const vs = [_]Variant{
-        .{ .name = "q8g32", .path = "q8g32", .min_ram_gib = minRamGib(13 << 30, 22 << 30) },
-        .{ .name = "q4g32", .path = "q4g32", .min_ram_gib = minRamGib(13 << 30, 11 << 30) },
+        .{ .name = "default", .path = "default", .bytes = 42 << 30, .min_ram_gib = minRamGib(13 << 30, 22 << 30) },
+        .{ .name = "lite", .path = "lite", .bytes = 31 << 30, .min_ram_gib = minRamGib(13 << 30, 11 << 30) },
     };
-    try std.testing.expectEqualStrings("q8g32", choose(&vs, 30).?.name);
-    try std.testing.expectEqualStrings("q4g32", choose(&vs, 24).?.name);
-    try std.testing.expectEqualStrings("q4g32", choose(&vs, 16).?.name);
+    const plenty: u64 = 1 << 40;
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, plenty).?.name);
+    try std.testing.expectEqualStrings("lite", choose(&vs, 24, plenty).?.name);
+    try std.testing.expectEqualStrings("lite", choose(&vs, 16, plenty).?.name);
+    // 35 GiB free: default (42+1) does not fit, lite (31+1) does
+    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 35 << 30).?.name);
+    // neither fits: the smallest, and the exact need check below refuses it
+    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 1 << 30).?.name);
+    try std.testing.expectEqual(null, choose(&.{}, 30, plenty));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

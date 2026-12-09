@@ -159,13 +159,14 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const pkg_dir = try std.fmt.allocPrint(a, "{s}/zir", .{models});
     var have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
     const official = @import("zir_pull.zig").official_repo;
-    if (!have_pkg and !have_model and official.len > 0 and try ask.yes(out, "Download the ready-made package (signed, ~38 GB: no checkpoint or experts build needed)?", true)) {
+    if (!have_pkg and !have_model and official.len > 0 and try ask.yes(out, "Download the ready-made package (signed, ~29-42 GiB: no checkpoint or experts build needed)?", true)) {
         if (!runSelf(io, a, &.{ "pull", official }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
         have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
     }
     if (have_pkg) try out.print("  {s}package         {s} (zn chat and zn serve use it)\n", .{ mark(true), pkg_dir });
     if (!have_pkg and !have_model) {
-        if (free < 125) try out.print("  {s}only {d:.0} GiB free: the checkpoint and experts need ~120 GiB{s}\n", .{ yellow, free, reset });
+        try out.writeAll("  no package and no checkpoint: `zn pull` downloads the ready-made ZIR package (~29-42 GiB, no quant run)\n");
+        if (free < 125) try out.print("  {s}only {d:.0} GiB free: the checkpoint and experts need ~120 GiB (or ~29 GiB for the lite package){s}\n", .{ yellow, free, reset });
         // only a typed yes or --yes downloads; Enter and EOF do not
         if (try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", false)) {
             if (!runSelf(io, a, &.{ "pull", "--run", "--out", p.model }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
@@ -227,21 +228,22 @@ test "runArgv passes arguments as-is and reports the exit status" {
 /// A 10-token reply through the whole stack; skipped when it passed with this experts file.
 pub fn smokeTest(io: std.Io, a: std.mem.Allocator, data_dir: []const u8, out: *std.Io.Writer) !bool {
     const p = try Paths.init(a, data_dir);
-    if ((steps.badShards(io, a, p.model) orelse 1) != 0) {
-        try out.writeAll("\nNot ready yet: the checkpoint is not complete. `zn setup` resumes where it stopped.\n");
+    const pkg_dir = try std.fmt.allocPrint(a, "{s}/zir", .{std.fs.path.dirname(p.model) orelse p.model});
+    if ((steps.badShards(io, a, p.model) orelse 1) != 0 and !@import("../zir/mount.zig").isPackage(io, pkg_dir)) {
+        try out.writeAll("\nNot ready yet: no ZIR package and no complete checkpoint. `zn pull` downloads the ready-made package; `zn setup` fetches the raw checkpoint.\n");
         try out.flush();
         return false;
     }
     const stamp = try std.fmt.allocPrint(a, "{s}/smoke.ok", .{data_dir});
     var want_buf: [96]u8 = undefined;
-    const want = steps.stampFor(io, &want_buf, p.experts);
+    const want = steps.stampFor(io, &want_buf, if (@import("../zir/mount.zig").isPackage(io, pkg_dir)) pkg_dir else p.experts);
     var have_buf: [96]u8 = undefined;
     if (std.Io.Dir.cwd().readFile(io, stamp, &have_buf)) |have| {
         if (std.mem.eql(u8, have, want)) return true;
     } else |_| {}
     try out.print("\n{s}Smoke test{s} {s}(loads the model and writes 10 tokens){s}\n", .{ cyan, reset, dim, reset });
     try out.flush();
-    if (!runSelf(io, a, &.{ "gen", "--model", p.model, "--user", "Say hello in five words.", "--max-tokens", "10" }, out)) {
+    if (!runSelf(io, a, &.{ "gen", "--model", if (@import("../zir/mount.zig").isPackage(io, pkg_dir)) pkg_dir else p.model, "--user", "Say hello in five words.", "--max-tokens", "10" }, out)) {
         try out.writeAll("zn: the smoke test failed; `zn doctor` explains what is missing\n");
         return false;
     }
