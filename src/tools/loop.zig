@@ -296,7 +296,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         o.truncated = r.truncated;
         o.stop = r.stop;
         if (r.answered_now) o.answered_now = true; // its thinking was closed: an answer, not a tool round
-        if (r.truncated or r.calls.len == 0 or last) break;
+        if (r.calls.len == 0 or last) break;
+        // a truncated generation that already completed calls still runs them (below),
+        // then ends: dropping completed calls would lose their tool_start/tool_end.
         // "Answer now" while this step generated: its calls are cancelled (pairing kept
         // below), never run; the answer follows with no tools.
         const now_flag = out.answer_now != null and out.answer_now.?.load(.acquire);
@@ -338,6 +340,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
         }
         try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
+        if (r.truncated) break; // the calls ran; no room for another generation
         const tail = try env.tok.encodeSegments(a, segs.items);
         ids = try std.mem.concat(a, u32, &.{ history, tail });
     }

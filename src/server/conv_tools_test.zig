@@ -52,7 +52,7 @@ test "conversation turns with tools: the step is stored and sent again next turn
 
     const id = try store.create(a, ""); // untitled: the title and the prefix prime run
     const path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{id});
-    const first = try post(a, cfg, path, "{\"content\":\"hi\",\"settings\":{\"thinking\":\"off\",\"seed\":3,\"tool_choice\":\"required\"}}");
+    const first = try post(a, cfg, path, "{\"content\":\"hi\",\"settings\":{\"thinking\":\"off\",\"seed\":3,\"temperature\":0,\"tool_choice\":\"required\"}}");
     try testing.expect(std.mem.indexOf(u8, first, "event: zinc\ndata: {\"type\":\"tool_start\"") != null);
     try testing.expect(std.mem.endsWith(u8, first, "data: [DONE]\n\n"));
     var c = try store.load(gpa, id);
