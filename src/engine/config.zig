@@ -222,8 +222,12 @@ pub const Config = struct {
         if (c.rotary_dim == 0 or c.rotary_dim % 2 != 0 or c.rotary_dim > c.head_dim) return bad;
         if (c.idx_group == 0 or c.idx_budget == 0 or c.idx_budget % c.idx_group != 0) return bad;
         if (c.idx_heads == 0 or c.rotary_dim > c.idx_head_dim) return bad;
+        // indexer.zig's per-block query tile holds 1024 floats (max_qd)
+        const idx_qd = std.math.mul(usize, c.idx_heads, c.idx_head_dim) catch return bad;
+        if (idx_qd > 1024) return bad;
         if ((try int(o, "indexer_kv_heads")) != 1) return Error.UnsupportedConfig;
-        if (c.top_k == 0 or c.top_k > c.num_experts or c.top_k > 64 or c.v_head_dim > 512 or c.ngram_size > 17) return bad;
+        // moe.zig's sortSlots and batchChosen hold one cursor per expert in a [1024] array
+        if (c.top_k == 0 or c.top_k > c.num_experts or c.num_experts > 1024 or c.top_k > 64 or c.v_head_dim > 512 or c.ngram_size > 17) return bad;
         for (c.ple_layer_ids) |id| {
             if (c.layer_kinds[id - 1] != .linear_attention) return bad;
         }
@@ -305,4 +309,28 @@ test "a config refused after its layer list frees what it allocated" {
         try std.testing.expectError(Error.InvalidConfig, Config.parse(fa.allocator(), bad));
         try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
     }
+}
+
+test "config: an indexer wider than the CPU kernel's block is refused" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const ok = try Config.parse(a, tiny);
+    a.free(ok.layer_kinds);
+    a.free(ok.ple_layer_ids);
+    // 3 heads * 512 = 1536 > 1024, the indexer's per-block query tile (indexer.zig max_qd)
+    const bad = try std.mem.replaceOwned(u8, a, tiny, "\"indexer_head_dim\": 16", "\"indexer_head_dim\": 512");
+    defer a.free(bad);
+    try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
+}
+
+test "config: more experts than the CPU router's tables hold are refused" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const ok = try Config.parse(a, tiny);
+    a.free(ok.layer_kinds);
+    a.free(ok.ple_layer_ids);
+    // moe.zig sortSlots and batchChosen hold one u32 cursor per expert in a [1024] array
+    const bad = try std.mem.replaceOwned(u8, a, tiny, "\"num_experts\": 8", "\"num_experts\": 1025");
+    defer a.free(bad);
+    try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
 }
