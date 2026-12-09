@@ -17,9 +17,24 @@ pub const Header = extern struct {
     src: u32 = 0, // the token stream's hash: a resume must see the same text
 };
 
+/// Bytes of one record (unchecked: use recordBytesChecked on a header read from a file).
 pub fn recordBytes(h: Header) usize {
     const n: usize = h.n;
     return n * 4 + n * h.k * 8 + n * @as(usize, h.width) * 2;
+}
+
+/// recordBytes for a header read from a file: error.BadData if it overflows or is over 1 TiB.
+pub fn recordBytesChecked(h: Header) !usize {
+    const n: usize = h.n;
+    const nk = std.math.mul(usize, n, h.k) catch return error.BadData;
+    const nw = std.math.mul(usize, n, h.width) catch return error.BadData;
+    const a = std.math.mul(usize, n, 4) catch return error.BadData;
+    const b = std.math.mul(usize, nk, 8) catch return error.BadData;
+    const c = std.math.mul(usize, nw, 2) catch return error.BadData;
+    const ab = std.math.add(usize, a, b) catch return error.BadData;
+    const total = std.math.add(usize, ab, c) catch return error.BadData;
+    if (total > 1 << 40) return error.BadData;
+    return total;
 }
 
 /// One window, decoded: hid[n][width] f32, tok1[n], ids/lq[n][k] (ids[0] the argmax).
@@ -48,9 +63,10 @@ pub const Reader = struct {
         if (try f.readPositionalAll(io, &hb, 0) != hb.len) return error.BadData;
         const h = std.mem.bytesToValue(Header, &hb);
         if (!std.mem.eql(u8, &h.magic, "ZMTD") or h.version != 1 or h.n == 0 or h.k == 0 or h.k > 256) return error.BadData;
+        const rb = try recordBytesChecked(h);
         var hh = h;
         hh.windows = try records(io, f, h);
-        return .{ .file = f, .io = io, .h = hh, .buf = try a.alloc(u8, recordBytes(h)) };
+        return .{ .file = f, .io = io, .h = hh, .buf = try a.alloc(u8, rb) };
     }
 
     pub fn close(r: *Reader) void {
@@ -68,7 +84,8 @@ pub const Reader = struct {
 pub fn records(io: std.Io, f: std.Io.File, h: Header) !u32 {
     const size = (try f.stat(io)).size;
     if (size < @sizeOf(Header)) return error.BadData;
-    return @intCast((size - @sizeOf(Header)) / recordBytes(h));
+    const rb = try recordBytesChecked(h);
+    return std.math.cast(u32, (size - @sizeOf(Header)) / rb) orelse error.BadData;
 }
 
 /// Held-out windows: every 20th (so each part of a joined text has some), else the last.
@@ -100,6 +117,21 @@ fn decode(h: Header, b: []const u8, w: *Window) void {
     @memcpy(std.mem.sliceAsBytes(w.lq), b[n * 4 + nk * 4 ..][0 .. nk * 4]);
     const hb = b[n * 4 + nk * 8 ..];
     for (w.hid, 0..) |*v, i| v.* = bf.bf16ToF32(std.mem.readInt(u16, hb[i * 2 ..][0..2], .little));
+}
+
+test "train data: a header whose record size overflows is BadData" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const h: Header = .{ .n = 0xFFFFFFFF, .width = 0x80000000, .vocab = 1, .k = 1, .windows = 0, .src = 0 };
+    var bytes = std.mem.zeroes([@sizeOf(Header) + 4]u8);
+    @memcpy(bytes[0..@sizeOf(Header)], std.mem.asBytes(&h));
+    try tmp.dir.writeFile(io, .{ .sub_path = "d.bin", .data = &bytes });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.allocPrint(gpa, "{s}/d.bin", .{buf[0..try tmp.dir.realPath(io, &buf)]});
+    defer gpa.free(path);
+    try std.testing.expectError(error.BadData, Reader.open(io, gpa, path));
 }
 
 /// The k largest logits, best first, as log-probabilities.
