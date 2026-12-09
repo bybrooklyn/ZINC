@@ -1105,6 +1105,255 @@ pub fn quantRowQ8G(w: []const f32, out: []u8, gs: usize) void {
     }
 }
 
+/// Q6G row layout (CPU reference; not used by upload or the kernels yet).
+/// Codes are 6-bit two's complement in -31..31. Four codes c0..c3 pack into 3 bytes,
+/// little-endian: v = (c0 & 63) | (c1 & 63) << 6 | (c2 & 63) << 12 | (c3 & 63) << 18, stored
+/// as v, v >> 8, v >> 16. A row is cols * 3 / 4 packed code bytes, then cols / gs f16 scales
+/// (little-endian u16 bit patterns), then zero padding up to a multiple of 16 bytes.
+/// Requires cols % gs == 0 and gs % 4 == 0.
+pub fn q6gRowBytes(cols: usize, gs: usize) usize {
+    return std.mem.alignForward(usize, cols / 4 * 3 + 2 * (cols / gs), 16);
+}
+
+/// quantRowQ8G with 31 in place of 127 (q6gRowBytes layout, scale = max |w| / 31).
+pub fn quantRowQ6G(w: []const f32, out: []u8, gs: usize) void {
+    const cols = w.len;
+    std.debug.assert(cols % gs == 0 and gs % 4 == 0);
+    const rb = q6gRowBytes(cols, gs);
+    std.debug.assert(out.len >= rb);
+    const scales_at = cols / 4 * 3;
+    var g: usize = 0;
+    while (g * gs < cols) : (g += 1) {
+        const ws = w[g * gs ..][0..gs];
+        var amax: f32 = 0;
+        for (ws) |v| amax = @max(amax, @abs(v));
+        const sc: f16 = @floatCast(amax / 31.0);
+        const scf: f32 = sc;
+        const inv: f32 = if (scf > 0) 1.0 / scf else 0;
+        var j: usize = 0;
+        while (j < gs) : (j += 4) {
+            var v: u32 = 0;
+            for (0..4) |k| {
+                const q = std.math.clamp(@round(ws[j + k] * inv), -31.0, 31.0);
+                const c: u32 = @as(u6, @bitCast(@as(i6, @intFromFloat(q))));
+                v |= c << @intCast(6 * k);
+            }
+            const off = (g * gs + j) / 4 * 3;
+            out[off] = @truncate(v);
+            out[off + 1] = @truncate(v >> 8);
+            out[off + 2] = @truncate(v >> 16);
+        }
+        std.mem.writeInt(u16, out[scales_at + 2 * g ..][0..2], @bitCast(sc), .little);
+    }
+    @memset(out[scales_at + 2 * (cols / gs) .. rb], 0);
+}
+
+/// Code i of a q6g row (see q6gRowBytes).
+fn q6Code(row: []const u8, i: usize) i8 {
+    const b = i / 4 * 3;
+    const v: u32 = @as(u32, row[b]) | (@as(u32, row[b + 1]) << 8) | (@as(u32, row[b + 2]) << 16);
+    const c: u6 = @truncate(v >> @intCast(6 * (i % 4)));
+    return @as(i6, @bitCast(c));
+}
+
+/// Scale of group g of a q6g row with `cols` weights (f16 bits, widened to f32).
+fn q6Scale(row: []const u8, cols: usize, g: usize) f32 {
+    const bits = std.mem.readInt(u16, row[cols / 4 * 3 + 2 * g ..][0..2], .little);
+    const sc: f16 = @bitCast(bits);
+    return sc;
+}
+
+/// Unpack codes.len codes (a multiple of 4) from the packed prefix of a q6g row.
+pub fn unpackQ6(row: []const u8, codes: []i8) void {
+    std.debug.assert(codes.len % 4 == 0);
+    for (codes, 0..) |*c, i| c.* = q6Code(row, i);
+}
+
+/// Dequantize a q6g row of out.len weights: out[i] = code_i * scale of group i / gs.
+pub fn dequantRowQ6G(row: []const u8, gs: usize, out: []f32) void {
+    const cols = out.len;
+    std.debug.assert(cols % gs == 0 and gs % 4 == 0);
+    for (out, 0..) |*o, i| {
+        o.* = @as(f32, @floatFromInt(q6Code(row, i))) * q6Scale(row, cols, i / gs);
+    }
+}
+
+/// CPU reference matvec on q6g rows: y[r] = sum_i dequant(w_ri) * x[i], accumulated in f64.
+pub fn matvecQ6G(rows: []const u8, n_rows: usize, cols: usize, gs: usize, x: []const f32, y: []f32) void {
+    std.debug.assert(cols % gs == 0 and gs % 4 == 0);
+    const rb = q6gRowBytes(cols, gs);
+    std.debug.assert(rows.len >= n_rows * rb and x.len >= cols and y.len >= n_rows);
+    for (0..n_rows) |r| {
+        const row = rows[r * rb ..][0..rb];
+        var acc: f64 = 0;
+        for (0..cols) |i| {
+            const w = @as(f64, q6Code(row, i)) * @as(f64, q6Scale(row, cols, i / gs));
+            acc += w * @as(f64, x[i]);
+        }
+        y[r] = @floatCast(acc);
+    }
+}
+
+test "q6: pack and unpack round trip" {
+    // Every code -31..31 (then 0 padding), scale exactly 1 because the group holds +-31.
+    var w: [64]f32 = @splat(0);
+    var c: i32 = -31;
+    var i: usize = 0;
+    while (c <= 31) : (c += 1) {
+        w[i] = @floatFromInt(c);
+        i += 1;
+    }
+    var row: [q6gRowBytes(64, 64)]u8 = undefined;
+    quantRowQ6G(&w, &row, 64);
+    var codes: [64]i8 = undefined;
+    unpackQ6(&row, &codes);
+    for (w, codes) |wv, cv| try std.testing.expectEqual(@as(i8, @intFromFloat(wv)), cv);
+
+    // Random codes; +-31 in each group keeps the scale at exactly 1.
+    var prng = std.Random.DefaultPrng.init(0x6a7);
+    const rnd = prng.random();
+    var rw: [128]f32 = undefined;
+    for (&rw) |*v| v.* = @floatFromInt(rnd.intRangeAtMost(i32, -31, 31));
+    rw[0] = 31;
+    rw[1] = -31;
+    rw[64] = 31;
+    rw[65] = -31;
+    var rrow: [q6gRowBytes(128, 64)]u8 = undefined;
+    quantRowQ6G(&rw, &rrow, 64);
+    var rcodes: [128]i8 = undefined;
+    unpackQ6(&rrow, &rcodes);
+    for (rw, rcodes) |wv, cv| try std.testing.expectEqual(@as(i8, @intFromFloat(wv)), cv);
+}
+
+test "q6: known bytes for codes 1 -1 31 -31" {
+    // 6-bit fields: 1 = 000001, -1 = 111111, 31 = 011111, -31 = 100001 (33).
+    // v = 1 | 63 << 6 | 31 << 12 | 33 << 18 = 0x85FFC1, so the bytes are C1 FF 85.
+    const expected = [_]u8{ 0xC1, 0xFF, 0x85 };
+    var w = [_]f32{ 1, -1, 31, -31 };
+    var row: [q6gRowBytes(4, 4)]u8 = undefined;
+    quantRowQ6G(&w, &row, 4);
+    try std.testing.expectEqualSlices(u8, &expected, row[0..3]);
+    var codes: [4]i8 = undefined;
+    unpackQ6(&expected, &codes);
+    try std.testing.expectEqualSlices(i8, &.{ 1, -1, 31, -31 }, &codes);
+}
+
+/// Test-local copy of quantRowQ8G's rule with 31 in place of 127: expected codes and scale bits.
+fn q6TestRef(w: []const f32, gs: usize, codes: []i8, scales: []u16) void {
+    const cols = w.len;
+    var g: usize = 0;
+    while (g * gs < cols) : (g += 1) {
+        const ws = w[g * gs ..][0..gs];
+        var amax: f32 = 0;
+        for (ws) |v| amax = @max(amax, @abs(v));
+        const sc: f16 = @floatCast(amax / 31.0);
+        const scf: f32 = sc;
+        const inv: f32 = if (scf > 0) 1.0 / scf else 0;
+        for (ws, 0..) |v, i| {
+            const q = std.math.clamp(@round(v * inv), -31.0, 31.0);
+            codes[g * gs + i] = @intFromFloat(q);
+        }
+        scales[g] = @bitCast(sc);
+    }
+}
+
+test "q6: codes and scales follow the q8 rule with 31" {
+    var prng = std.Random.DefaultPrng.init(0x6b6);
+    const rnd = prng.random();
+    const shapes = [_][2]usize{ .{ 64, 64 }, .{ 256, 32 }, .{ 128, 16 } };
+    for (shapes) |sh| {
+        const cols = sh[0];
+        const gs = sh[1];
+        for (0..3) |variant| { // 0: normal, 1: an all-zero group, 2: one huge outlier
+            const w = try std.testing.allocator.alloc(f32, cols);
+            defer std.testing.allocator.free(w);
+            for (w) |*v| v.* = rnd.floatNorm(f32);
+            if (variant == 1) @memset(w[0..gs], 0);
+            if (variant == 2) w[cols - 1] = 1e4;
+
+            const rb = q6gRowBytes(cols, gs);
+            const row = try std.testing.allocator.alloc(u8, rb);
+            defer std.testing.allocator.free(row);
+            @memset(row, 0xAA); // quantRowQ6G must overwrite the codes, scales and padding
+            quantRowQ6G(w, row, gs);
+
+            const ecodes = try std.testing.allocator.alloc(i8, cols);
+            defer std.testing.allocator.free(ecodes);
+            const escales = try std.testing.allocator.alloc(u16, cols / gs);
+            defer std.testing.allocator.free(escales);
+            q6TestRef(w, gs, ecodes, escales);
+
+            const codes = try std.testing.allocator.alloc(i8, cols);
+            defer std.testing.allocator.free(codes);
+            unpackQ6(row, codes);
+            try std.testing.expectEqualSlices(i8, ecodes, codes);
+            for (escales, 0..) |s, g| {
+                const got = std.mem.readInt(u16, row[cols / 4 * 3 + 2 * g ..][0..2], .little);
+                try std.testing.expectEqual(s, got);
+            }
+            for (row[cols / 4 * 3 + 2 * (cols / gs) ..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+        }
+    }
+}
+
+/// Scale of group g of a q6g row, as f64 (test helper).
+fn q6TestScale(row: []const u8, cols: usize, g: usize) f64 {
+    const bits = std.mem.readInt(u16, row[cols / 4 * 3 + 2 * g ..][0..2], .little);
+    const sc: f16 = @bitCast(bits);
+    return sc;
+}
+
+test "q6: matvec stays within the rounding bound of the float product" {
+    var prng = std.Random.DefaultPrng.init(0x3a7);
+    const rnd = prng.random();
+    const n_rows = 37;
+    const cols = 256;
+    for ([_]usize{ 64, 32 }) |gs| {
+        const w = try std.testing.allocator.alloc(f32, n_rows * cols);
+        defer std.testing.allocator.free(w);
+        for (w) |*v| v.* = rnd.floatNorm(f32);
+        const x = try std.testing.allocator.alloc(f32, cols);
+        defer std.testing.allocator.free(x);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+
+        const rb = q6gRowBytes(cols, gs);
+        const mat = try std.testing.allocator.alloc(u8, n_rows * rb);
+        defer std.testing.allocator.free(mat);
+        for (0..n_rows) |r| quantRowQ6G(w[r * cols ..][0..cols], mat[r * rb ..][0..rb], gs);
+
+        const y = try std.testing.allocator.alloc(f32, n_rows);
+        defer std.testing.allocator.free(y);
+        matvecQ6G(mat, n_rows, cols, gs, x, y);
+
+        const dq = try std.testing.allocator.alloc(f32, cols);
+        defer std.testing.allocator.free(dq);
+        for (0..n_rows) |r| {
+            const row = mat[r * rb ..][0..rb];
+            var yf: f64 = 0;
+            var bound: f64 = 0;
+            for (0..cols) |i| {
+                yf += @as(f64, w[r * cols + i]) * @as(f64, x[i]);
+                bound += @abs(@as(f64, x[i])) * q6TestScale(row, cols, i / gs) / 2;
+            }
+            try std.testing.expect(@abs(@as(f64, y[r]) - yf) <= bound + 1e-4 * (1 + @abs(yf)));
+
+            dequantRowQ6G(row, gs, dq);
+            var ed: f64 = 0;
+            for (dq, x) |d, xv| ed += @as(f64, d) * @as(f64, xv);
+            try std.testing.expect(@abs(@as(f64, y[r]) - ed) <= 1e-4 * (1 + @abs(ed)));
+        }
+    }
+}
+
+test "q6: row sizes" {
+    // 64/64: 48 + 2 = 50 -> 64. 4096/64: 3072 + 128 = 3200. 256/32: 192 + 16 = 208 -> 208.
+    try std.testing.expectEqual(@as(usize, 64), q6gRowBytes(64, 64));
+    try std.testing.expectEqual(@as(usize, 3200), q6gRowBytes(4096, 64));
+    try std.testing.expectEqual(@as(usize, 208), q6gRowBytes(256, 32));
+    // Gpu.q8gRowBytes(4096, 6) = 4096 + 2 * 64 = 4224.
+    try std.testing.expect(q6gRowBytes(4096, 64) < Gpu.q8gRowBytes(4096, 6));
+}
+
 test "kernel parameter sizes come from the PTX" {
     if (hal.metal) return error.SkipZigTest;
     const ps = ptxParams(ptx, "mv_warp_bf16").?;
