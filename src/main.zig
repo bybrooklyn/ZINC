@@ -61,7 +61,7 @@ fn run(init: std.process.Init) !u8 {
             try stderr.flush();
         }
     }
-    if (rb.request) |n| {
+    if (rb.effective()) |n| {
         const z = zinc.engine.placement.qwen4;
         if (rb.split(z, n, 1 << 20, .{})) |_| {} else |_| {
             try rb.refusal(z, n, .{}, stderr);
@@ -70,9 +70,9 @@ fn run(init: std.process.Init) !u8 {
         }
     }
     // serve/chat: re-run in a memory-floored user scope when that keeps the experts best
-    if (rb.request == null) zinc.scope.maybe(io, arena, init.environ_map, args, zinc.engine.placement.qwen4.experts_file);
+    if (rb.effective() == null) zinc.scope.maybe(io, arena, init.environ_map, args, zinc.engine.placement.qwen4.experts_file);
     if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, rest, stdout, stderr);
-    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, if (rb.request != null) try withLocal(arena, rest) else rest, stdout, stderr);
+    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, if (rb.effective() != null) try withLocal(arena, rest) else rest, stdout, stderr);
 
     if (std.mem.eql(u8, cmd, "setup") or std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
         var list_only = std.mem.eql(u8, cmd, "devices");
@@ -224,6 +224,8 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 2 and std.mem.eql(u8, args[2], "pick")) return zinc.pick_bench.main(arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "recycle")) return zinc.recycle_bench.run(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xcache")) return zinc.xcache_bench.run(io, init.gpa, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "xtier")) return zinc.xtier_bench.run(io, init.gpa, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "xtier-kl")) return zinc.xtier_kl.run(init.gpa, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "dma")) return zinc.dma_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xhot")) return zinc.xhot_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);

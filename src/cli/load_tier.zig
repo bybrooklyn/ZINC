@@ -26,6 +26,7 @@ pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io
     }
     const t = try xtier.Tiers.create(std.heap.page_allocator, layers, bytes, budget, copied);
     t.willneed = uncompressed(bytes) or std.c.getenv("ZINC_XTIER_WILLNEED") != null;
+    t.hyst = if (std.c.getenv("ZINC_XTIER_HYST")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else xtier.hyst_default;
     xtier.current = t;
     if (mapped) {
         xtier.startDriver(2000);

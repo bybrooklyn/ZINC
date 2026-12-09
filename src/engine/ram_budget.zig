@@ -101,6 +101,28 @@ pub fn refusal(z: placement.Sizes, n: u64, p: Params, out: *std.Io.Writer) !void
 /// The requested budget (flags), and its plan once the experts file is known (load.zig).
 pub var request: ?u64 = null;
 pub var current: ?Budget = null;
+/// `--ram auto` (docs/38): the budget is free RAM at load (the whole box minus the OS's
+/// share, so 16 GB total sizes like `--ram 16` minus what the desktop already holds).
+pub var auto: bool = false;
+
+/// Free RAM (the same source placement/load use), or 0 if unknown.
+pub fn freeRam() u64 {
+    if (@import("../sys/os.zig").macMem()) |m| return m.avail;
+    var buf: [8192]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(std.Io.Threaded.global_single_threaded.io(), "/proc/meminfo", &buf) catch return 0;
+    const m = @import("../gov/psi.zig").meminfo(text) orelse return 0;
+    return m.avail;
+}
+
+/// The effective request: --ram N, else --ram auto's free RAM, else null.
+pub fn effective() ?u64 {
+    if (request) |r| return r;
+    if (auto) {
+        const f = freeRam();
+        return if (f > 0) f else null;
+    }
+    return null;
+}
 
 /// Take `--ram N` and `--lite` out of `args`, set `request`. Null: a bad value (said on `err`).
 pub fn strip(a: std.mem.Allocator, args: []const []const u8, err: *std.Io.Writer) !?[]const []const u8 {
@@ -111,10 +133,15 @@ pub fn strip(a: std.mem.Allocator, args: []const []const u8, err: *std.Io.Writer
             if (request == null) request = lite;
         } else if (std.mem.eql(u8, args[i], "--ram")) {
             i += 1;
-            request = if (i < args.len) parse(args[i]) else null;
-            if (request == null) {
-                try err.writeAll("zn: --ram needs a size in GB (for example --ram 8)\n");
-                return null;
+            if (i < args.len and std.mem.eql(u8, args[i], "auto")) {
+                auto = true;
+                request = null;
+            } else {
+                request = if (i < args.len) parse(args[i]) else null;
+                if (request == null) {
+                    try err.writeAll("zn: --ram needs a size in GB (for example --ram 8, or --ram auto)\n");
+                    return null;
+                }
             }
         } else try v.append(a, args[i]);
     }

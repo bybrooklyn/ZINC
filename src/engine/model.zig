@@ -79,6 +79,7 @@ pub const startup = @import("startup.zig");
 pub const trunk_cache = @import("trunk_cache.zig");
 pub const warm = @import("warm.zig");
 pub const xtier = @import("xtier.zig");
+pub const xtier3 = @import("xtier3.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;

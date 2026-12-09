@@ -142,6 +142,22 @@ pub fn scanOnce(ptr: [*]const u8, len: usize) void {
 
 pub const At = struct { fd: c_int, off: usize };
 
+/// Async read-ahead of b's pages (POSIX_FADV_WILLNEED on its mapping's fd, else
+/// madvise WILLNEED): the caller is a helper thread, so a synchronous read there is
+/// tolerable -- the step thread never waits on it (xtier/prefetch SSD tier, docs/38).
+pub fn advise(b: []const u8) void {
+    if (b.len == 0) return;
+    if (@import("builtin").os.tag == .linux) {
+        if (lookup(@intFromPtr(b.ptr))) |a| {
+            _ = std.os.linux.fadvise(a.fd, @intCast(a.off), @intCast(b.len), std.os.linux.POSIX_FADV.WILLNEED);
+            return;
+        }
+    }
+    const page = std.heap.pageSize();
+    const lo = std.mem.alignBackward(usize, @intFromPtr(b.ptr), page);
+    std.posix.madvise(@ptrFromInt(lo), @intFromPtr(b.ptr) + b.len - lo, std.posix.MADV.WILLNEED) catch {};
+}
+
 /// The registered file and offset behind address `p` (the fd lives with the mapping).
 pub fn lookup(p: usize) ?At {
     acquire();

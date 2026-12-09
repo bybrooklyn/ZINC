@@ -178,7 +178,7 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
             try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
             return error.InvalidArgument;
         };
-    } else if (engine.ram_budget.request != null) {
+    } else if (engine.ram_budget.effective() != null) {
         mb = try plePlanned(out);
     } else {
         const avail = availableRam(io);
@@ -386,7 +386,7 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
 
 /// `--ram` / `--lite`: split the budget for an experts file of `len` bytes and say how.
 fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
-    const n = engine.ram_budget.request orelse return;
+    const n = engine.ram_budget.effective() orelse return;
     var z = engine.placement.qwen4;
     z.experts_file = len;
     const b = engine.ram_budget.split(z, n, engine.placement.want.ctx, .{}) catch {

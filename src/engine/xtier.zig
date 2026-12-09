@@ -27,6 +27,12 @@ pub const Tiers = struct {
     max_hot: usize, // experts a partial tier may hold apart (mapping count)
     /// WILLNEED on route: only on an uncompressed file (compressed, it reads synchronously).
     willneed: bool = false,
+    /// An expert already resident stays until its decayed count falls below this share of
+    /// the budget's cutoff count (hysteresis: a fluid conversation must not thrash the
+    /// boundary). 0 disables. Set from ZINC_XTIER_HYST or by load_tier (docs/38).
+    hyst: f32 = 0,
+    /// Experts at whose last move the count was sampled (the swap test's memory).
+    moved_at: []u32 = &.{},
 
     pub fn create(gpa: std.mem.Allocator, layers: []const bpx.Layer, span: []const u8, budget: u64, all_hot: bool) !*Tiers {
         const ne = layers[0].gu.len;
@@ -35,6 +41,8 @@ pub const Tiers = struct {
         t.* = .{ .layers = layers, .span = span, .max_hot = maxHot(), .counts = try gpa.alloc(std.atomic.Value(u32), n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget) };
         @memset(t.counts, .init(0));
         @memset(t.hot, all_hot);
+        t.moved_at = try gpa.alloc(u32, n);
+        @memset(t.moved_at, 0);
         var total: u64 = 0;
         for (layers, 0..) |l, li| for (0..ne) |e| {
             var rs: [4][]const u8 = undefined;
@@ -66,6 +74,7 @@ pub const Tiers = struct {
         gpa.free(t.counts);
         gpa.free(t.hot);
         gpa.free(t.expert_bytes);
+        if (t.moved_at.len != 0) gpa.free(t.moved_at);
         gpa.destroy(t);
     }
 
@@ -94,10 +103,7 @@ pub const Tiers = struct {
     fn willNeed(l: bpx.Layer, e: u32) void {
         var rs: [4][]const u8 = undefined;
         _ = prefetch.ranges(l, &.{e}, &rs);
-        for (rs) |r| {
-            const lo = std.mem.alignBackward(usize, @intFromPtr(r.ptr), std.heap.pageSize());
-            std.posix.madvise(@ptrFromInt(lo), @intFromPtr(r.ptr) + r.len - lo, std.posix.MADV.WILLNEED) catch {};
-        }
+        for (rs) |r| filemap.advise(r);
     }
 
     /// Keep the hottest experts within `budget` bytes resident (0: none); waits for a
@@ -149,7 +155,10 @@ pub const Tiers = struct {
             }
         }.hotter);
         const budget = t.budget.load(.acquire);
-        // the wanted set: hottest first while it fits (never-routed experts too, if room)
+        // the wanted set: hottest first while it fits (never-routed experts too, if room).
+        // Hysteresis (docs/38): a resident expert past the cutoff stays while its count is
+        // at least hyst * (the cutoff count) and the budget still holds it -- swapping two
+        // near-equal experts every round costs a copy each way and gains nothing.
         const want = std.heap.page_allocator.alloc(bool, n) catch return;
         defer std.heap.page_allocator.free(want);
         @memset(want, false);
@@ -160,6 +169,27 @@ pub const Tiers = struct {
             sum += t.expert_bytes[i];
             nw += 1;
         };
+        if (t.hyst > 0 and nw > 0 and nw < n) {
+            const cut = cutoff(t, order, nw);
+            if (cut > 0) {
+                const floor: f32 = @as(f32, @floatFromInt(cut)) * t.hyst;
+                for (0..n) |i| {
+                    if (want[i] or !t.hot[i]) continue;
+                    const c: f32 = @floatFromInt(t.counts[i].load(.monotonic));
+                    if (c < floor or sum + t.expert_bytes[i] > budget) continue;
+                    // swap out the coldest non-resident want whose count is below this one
+                    var victim: ?u32 = null;
+                    for (order[0..nw]) |j| if (want[j] and !t.hot[j] and @as(f32, @floatFromInt(t.counts[j].load(.monotonic))) < c) {
+                        victim = j;
+                    };
+                    const v = victim orelse continue;
+                    want[v] = false;
+                    sum -= t.expert_bytes[v];
+                    want[i] = true;
+                    sum += t.expert_bytes[i];
+                }
+            }
+        }
         var moved: u64 = 0;
         for (0..n) |i| if (t.hot[i] and !want[i]) {
             if (t.apply(i, false)) moved += t.expert_bytes[i];
@@ -183,6 +213,7 @@ pub const Tiers = struct {
         }
         if (!ok) return false;
         t.hot[i] = hot;
+        if (i < t.moved_at.len) t.moved_at[i] = t.counts[i].load(.monotonic);
         if (hot) {
             _ = t.resident.fetchAdd(t.expert_bytes[i], .acq_rel);
             t.moves += 1;
@@ -199,6 +230,20 @@ pub const Tiers = struct {
         try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"max_hot\":{d},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.max_hot, t.moves, t.drops });
     }
 };
+
+/// The count of the last (coldest) of the first `nw` in sorted order (the cutoff).
+fn cutoff(t: *Tiers, order: []const u32, nw: usize) u32 {
+    if (nw == 0 or nw > order.len) return 0;
+    return t.counts[order[nw - 1]].load(.monotonic);
+}
+
+pub const hyst_default: f32 = 0.5;
+
+/// Whether a resident expert with count `c` may stay over a wanted non-resident with
+/// count `v` at hysteresis `h` (the cutoff is `v`'s count when it is the boundary expert).
+pub fn keeps(c: u32, v: u32, h: f32) bool {
+    return h > 0 and @as(f32, @floatFromInt(c)) >= @as(f32, @floatFromInt(v)) * h;
+}
 
 /// The whole pages inside r (edge pages hold a neighbour's bytes: they stay as they are).
 fn interior(r: []const u8) [2]usize {
@@ -271,4 +316,13 @@ pub fn note(l: bpx.Layer, sel: []const u32) void {
 
 test {
     _ = @import("xtier_test.zig");
+}
+
+test "hysteresis: a near-cutoff resident expert is not swapped for a barely hotter one" {
+    const t = std.testing;
+    // cutoff count 100, hyst 0.5: a resident expert at 60 stays; at 40 it goes
+    try t.expect(keeps(60, 100, 0.5));
+    try t.expect(keeps(50, 100, 0.5));
+    try t.expect(!keeps(49, 100, 0.5));
+    try t.expect(!keeps(1000, 1, 0)); // disabled: always the strict hottest set
 }

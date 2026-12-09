@@ -3,8 +3,10 @@
 //! times x_L, both on the host) and read their bitplane bytes into the caches, so the
 //! expert run finds them in L3. Layer 0 gets the last token's layer-0 experts. Reads only:
 //! results never change. ZINC_PREFETCH=1 turns it on (ZINC_PF_THREADS, ZINC_PF_MODE=load|
-//! hint, ZINC_PF_MIN: % hit rate under which it pauses); ZINC_ROUTE_PREDICT=1 prints, at
-//! exit, how well the prediction and the last token's experts matched (route_stats.zig).
+//! hint|advise, ZINC_PF_MIN: % hit rate under which it pauses); with a partial RAM tier
+//! (xtier.current) it turns itself on in advise mode (fadvise WILLNEED of the predicted
+//! ranges: the SSD tier, docs/38). ZINC_ROUTE_PREDICT=1 prints, at exit, how well the
+//! prediction and the last token's experts matched (route_stats.zig).
 const std = @import("std");
 const prio = @import("../gov/prio.zig");
 const bpx = @import("bpx.zig");
@@ -23,7 +25,7 @@ const max_ranges = 4 * max_k;
 const window = 32; // tokens between hit-rate checks
 const probe = 16; // paused: predict one token in this many
 
-pub const Mode = enum { load, hint };
+pub const Mode = enum { load, hint, advise };
 
 /// threads 0: predict on the caller, touch nothing (stats only).
 pub const Opts = struct { threads: usize = 3, mode: Mode = .load, min_pct: u32 = 50, stats: bool = false };
@@ -54,6 +56,7 @@ pub fn touch(b: []const u8, mode: Mode) u64 {
             s +%= @as(*const volatile u8, &b[i]).*;
         },
         .hint => while (i < b.len) : (i += 64) @prefetch(b.ptr + i, .{ .locality = 1 }),
+        .advise => {}, // whole ranges are advised at publish (see Ahead.publish)
     }
     return s;
 }
@@ -314,6 +317,7 @@ pub const Ahead = struct {
         a.tseq.store(0, .seq_cst);
         while (a.active.load(.seq_cst) != 0) std.atomic.spinLoopHint();
         a.n_rg = ranges(a.layers[li], sel, &a.rg);
+        if (a.o.mode == .advise) for (a.rg[0..a.n_rg]) |r| @import("filemap.zig").advise(r); // SSD tier: the kernel reads them in parallel while this layer runs (docs/38)
         a.first[0] = 0;
         for (a.rg[0..a.n_rg], 0..) |r, i| a.first[i + 1] = a.first[i] + (r.len + unit - 1) / unit;
         a.next.store(0, .monotonic);
@@ -391,7 +395,7 @@ pub fn envOpts() ?Opts {
     if (!on and !stats) return null;
     var o: Opts = .{ .stats = stats, .threads = if (on) num("ZINC_PF_THREADS") orelse 3 else 0 };
     o.min_pct = @intCast(num("ZINC_PF_MIN") orelse o.min_pct);
-    if (std.c.getenv("ZINC_PF_MODE")) |v| o.mode = if (std.mem.eql(u8, std.mem.span(v), "hint")) .hint else .load;
+    if (std.c.getenv("ZINC_PF_MODE")) |v| o.mode = if (std.mem.eql(u8, std.mem.span(v), "hint")) .hint else if (std.mem.eql(u8, std.mem.span(v), "advise")) .advise else .load;
     return o;
 }
 
@@ -414,7 +418,14 @@ pub const Slot = struct {
         if (st.bf16_experts) return null;
         if (s.tried) return s.a;
         s.tried = true;
-        const o = force orelse envOpts() orelse return null;
+        // Anti-regret (docs/38): with a partial RAM tier the SSD tail is on the critical
+        // path, so the layer-ahead prefetch turns itself on in advise mode when no
+        // ZINC_PREFETCH/ZINC_ROUTE_PREDICT is set. ZINC_PREFETCH=0 still turns it off.
+        const tiered = @import("xtier.zig").current != null;
+        const o = force orelse envOpts() orelse blk: {
+            if (!tiered or flag("ZINC_PREFETCH_OFF")) return null;
+            break :blk Opts{ .mode = .advise };
+        };
         const c = &model.cfg;
         const L = model.layers.len;
         if (L < 2) return null; // (an MTP head)
