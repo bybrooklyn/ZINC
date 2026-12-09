@@ -179,3 +179,51 @@ test "tiers + advise prefetch: tokens equal all-in-RAM; hysteresis keeps the bou
     }
     t.setBudget(0);
 }
+
+test "round: hysteresis keeps a resident expert the byte budget cannot re-add (budget binds)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const rt = @import("rot_test.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ck = mz.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try rt.widen(a));
+    var model = try mz.Model.init(gpa, &ck, try rt.wideConfig(a));
+    defer model.deinit();
+    const l = bpx.Layout.forModel(&model);
+    const bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), l.fileBytes());
+    var sink: bpx.MemSink = .{ .bytes = bytes };
+    _ = try bpx.fillRot(gpa, null, &model, null, rot.default_seed, false, &sink, null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "x.q4x", .data = bytes });
+    const mapped = try ck.mapFile(testing.io, try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/x.q4x", .{tmp.sub_path}));
+    try bpx.attach(&model, mapped);
+    const layers = try a.alloc(bpx.Layer, model.layers.len);
+    for (layers, model.layers) |*d, ly| d.* = ly.moe.bp.?;
+    const t = try xtier.Tiers.create(gpa, layers, mapped, 0, false);
+    defer t.destroy(gpa);
+    const n = t.counts.len;
+    // expert 0 of layer 0 is resident with a just-above-cutoff count; every other expert
+    // is hotter but not resident. The budget fits exactly one expert, so the wanted set
+    // offers swapping the resident one out for the hottest. Hysteresis must keep it:
+    // its count clears hyst * cutoff. (The audit form would also keep it; this round()
+    // test pins the behaviour either way and exercises the swap branch.)
+    @memset(t.hot, false);
+    t.hot[0] = true;
+    for (t.counts, 0..) |*c, i| c.store(if (i == 0) 60 else 100, .monotonic); // cut=100, floor=50
+    t.hyst = 0.5;
+    t.max_hot = n;
+    const keep = t.expert_bytes[0];
+    t.budget.store(keep, .release);
+    t.round(std.math.maxInt(u64));
+    try testing.expect(t.hot[0]); // the resident expert survived the round
+    var resident_bytes: u64 = 0;
+    for (t.expert_bytes, t.hot) |b, h| if (h) {
+        resident_bytes += b;
+    };
+    try testing.expect(resident_bytes <= keep);
+    t.setBudget(0);
+}

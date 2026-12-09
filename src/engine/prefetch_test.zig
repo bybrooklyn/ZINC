@@ -5,7 +5,16 @@ const bpx = @import("bpx.zig");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
 const Mat = @import("mat.zig").Mat;
+const filemap = @import("filemap.zig");
 const safetensors = @import("../pack/safetensors.zig");
+const xtier = @import("xtier.zig");
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+fn envGuard(name: [*:0]const u8, value: ?[*:0]const u8) void {
+    if (value) |v| _ = setenv(name, v, 1) else _ = unsetenv(name);
+}
 
 test "predict picks the router's top experts, best first" {
     inline for (.{ 96, 128 }) |H| try predictCase(H); // matvec, then the bf16 kernel
@@ -112,4 +121,88 @@ test "the helpers read the given experts, score them, and pause when they miss" 
     try testing.expect(s.hit8 >= 4 * 30 and s.hit8 <= 4 * 32); // the first 32 tokens' predictions hit
     try testing.expect(!ah.on); // the last 32 missed: paused
     try testing.expect(ah.sink.load(.monotonic) != 0);
+}
+
+test "advise: the ranges are advised at handoff, before the layer's experts run" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const L = 3;
+    var ls: [L]bpx.Layer = undefined;
+    for (&ls) |*l| l.* = try layer(a, 16, 256, 128);
+    var buf: [4096]u8 = undefined;
+    @memset(&buf, 0);
+    filemap.add(&buf, -2, 0); // not a real fd: fadvise fails harmlessly, lookup routes to it
+    defer filemap.remove(&buf);
+    const ah = try pf.Ahead.create(testing.allocator, testing.io, &ls, &.{}, 4, 256, .{ .threads = 2, .mode = .advise });
+    defer ah.destroy();
+    const sel = [_]u32{ 1, 2, 3, 4 };
+    ah.handoff(0, null, &sel, &sel); // posts layer 1; no release() yet
+    var spins: usize = 0;
+    while (ah.tseq.load(.seq_cst) != ah.gen.load(.acquire) and spins < 10_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    try testing.expect(spins < 10_000_000); // published while layer 0 has not released
+}
+
+test "auto-enable: a whole-copy tier stays off, a partial tier advises, ZINC_PREFETCH=0 wins" {
+    const gpa = testing.allocator;
+    const rot = @import("rot_test.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ck = @import("model.zig").Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try rot.widen(a));
+    var model = try @import("model.zig").Model.init(gpa, &ck, try rot.wideConfig(a));
+    defer model.deinit();
+    const l = bpx.Layout.forModel(&model);
+    const bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), l.fileBytes());
+    var sink: bpx.MemSink = .{ .bytes = bytes };
+    const r = @import("rot.zig");
+    _ = try bpx.fillRot(gpa, null, &model, null, r.default_seed, false, &sink, null);
+    try bpx.attach(&model, bytes);
+    const pool = try @import("pool.zig").Pool.create(gpa, testing.io, 2);
+    defer pool.destroy();
+    var st = try @import("model.zig").State.init(gpa, &model);
+    defer st.deinit();
+    st.pool = pool;
+    const layers = try a.alloc(bpx.Layer, model.layers.len);
+    for (layers, model.layers) |*d, ly| d.* = ly.moe.bp.?;
+    const t = try xtier.Tiers.create(gpa, layers, bytes, 0, false);
+    defer t.destroy(gpa);
+    const saved_tier = xtier.current;
+    const saved_force = pf.force;
+    defer xtier.current = saved_tier;
+    defer pf.force = saved_force;
+    const saved_pf = std.c.getenv("ZINC_PREFETCH");
+    const saved_off = std.c.getenv("ZINC_PREFETCH_OFF");
+    const saved_rp = std.c.getenv("ZINC_ROUTE_PREDICT");
+    defer {
+        envGuard("ZINC_PREFETCH", saved_pf);
+        envGuard("ZINC_PREFETCH_OFF", saved_off);
+        envGuard("ZINC_ROUTE_PREDICT", saved_rp);
+    }
+    _ = unsetenv("ZINC_PREFETCH_OFF");
+    _ = unsetenv("ZINC_ROUTE_PREDICT");
+    pf.force = null;
+    var total: u64 = 0;
+    for (t.expert_bytes) |b| total += b;
+    // fully copied ('ram'): no auto advise prefetcher, no futex wakes on the decode thread
+    t.setBudget(total);
+    xtier.current = t;
+    _ = unsetenv("ZINC_PREFETCH");
+    var slot: pf.Slot = .{};
+    try testing.expect(slot.get(gpa, &model, &st, null) == null);
+    slot.deinit();
+    // partial tier: advise prefetcher turns itself on
+    t.setBudget(total / 4);
+    var slot2: pf.Slot = .{};
+    const got = slot2.get(gpa, &model, &st, null);
+    try testing.expect(got != null);
+    defer slot2.deinit();
+    try testing.expectEqual(pf.Mode.advise, got.?.o.mode);
+    // ZINC_PREFETCH=0 is the documented off switch, even with a partial tier
+    _ = setenv("ZINC_PREFETCH", "0", 1);
+    var slot3: pf.Slot = .{};
+    try testing.expect(slot3.get(gpa, &model, &st, null) == null);
+    slot3.deinit();
 }

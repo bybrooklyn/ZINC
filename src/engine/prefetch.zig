@@ -291,7 +291,7 @@ pub const Ahead = struct {
             const pr = a.pred[j.li * max_k ..][0..max_k];
             if (j.n > 0) copySet(pr, j.set[0..j.n]) else predictAll(a.routers[j.li], x[0..a.x.len], a.logits, pr);
             a.tag[j.li].store(j.gen, .release);
-            if (!j.touch or !a.waitRelease(j.gen)) continue;
+            if (!j.touch or !(a.o.mode == .advise or a.waitRelease(j.gen))) continue;
             var go: [max_k]u32 = undefined; // the top k, less experts the GPU runs
             var n: usize = 0;
             for (pr[0..a.k]) |e| if (e < max_e and j.skip[e / 64] >> @intCast(e % 64) & 1 == 0) {
@@ -404,6 +404,11 @@ fn flag(name: [*:0]const u8) bool {
     return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
+fn flag_is(name: [*:0]const u8, want: []const u8) bool {
+    const v = std.c.getenv(name) orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), want);
+}
+
 fn num(name: [*:0]const u8) ?usize {
     const v = std.c.getenv(name) orelse return null;
     return std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
@@ -420,11 +425,17 @@ pub const Slot = struct {
         s.tried = true;
         // Anti-regret (docs/38): with a partial RAM tier the SSD tail is on the critical
         // path, so the layer-ahead prefetch turns itself on in advise mode when no
-        // ZINC_PREFETCH/ZINC_ROUTE_PREDICT is set. ZINC_PREFETCH=0 still turns it off.
-        const tiered = @import("xtier.zig").current != null;
-        const o = force orelse envOpts() orelse blk: {
-            if (!tiered or flag("ZINC_PREFETCH_OFF")) return null;
-            break :blk Opts{ .mode = .advise };
+        // ZINC_PREFETCH/ZINC_ROUTE_PREDICT is set. A whole-copy tier (budget >= total) gets
+        // none of it. ZINC_PREFETCH=0 still turns it off (including an explicit =1 request
+        // being replaced by =0; force, used by tests, wins over the environment).
+        const tier = @import("xtier.zig").current;
+        const partial = if (tier) |t| t.budget.load(.acquire) < t.total else false;
+        const o = force orelse blk: {
+            if (flag_is("ZINC_PREFETCH", "0")) return null; // the documented off switch, even with a tier
+            break :blk envOpts() orelse blk2: {
+                if (!partial or flag("ZINC_PREFETCH_OFF")) return null;
+                break :blk2 Opts{ .mode = .advise };
+            };
         };
         const c = &model.cfg;
         const L = model.layers.len;

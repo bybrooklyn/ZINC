@@ -139,7 +139,7 @@ pub const Tiers = struct {
 
     /// Drop the cold first, then copy the hot, at most max_hot experts (each splits the
     /// mapping into up to 8 pieces: vm.max_map_count). Halves the counts after.
-    fn round(t: *Tiers, max_move: u64) void {
+    pub fn round(t: *Tiers, max_move: u64) void {
         if (!os.linux) return;
         const n = t.counts.len;
         // from a whole copy, cold holes would split the mapping as badly: start from none
@@ -176,13 +176,15 @@ pub const Tiers = struct {
                 for (0..n) |i| {
                     if (want[i] or !t.hot[i]) continue;
                     const c: f32 = @floatFromInt(t.counts[i].load(.monotonic));
-                    if (c < floor or sum + t.expert_bytes[i] > budget) continue;
-                    // swap out the coldest non-resident want whose count is below this one
+                    if (c < floor) continue;
+                    // swap out the coldest wanted non-resident (it is the boundary expert:
+                    // near-equal counts are exactly what hysteresis protects against)
                     var victim: ?u32 = null;
-                    for (order[0..nw]) |j| if (want[j] and !t.hot[j] and @as(f32, @floatFromInt(t.counts[j].load(.monotonic))) < c) {
+                    for (order[0..nw]) |j| if (want[j] and !t.hot[j]) {
                         victim = j;
                     };
                     const v = victim orelse continue;
+                    if (sum - t.expert_bytes[v] + t.expert_bytes[i] > budget) continue;
                     want[v] = false;
                     sum -= t.expert_bytes[v];
                     want[i] = true;

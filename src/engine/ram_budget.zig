@@ -104,6 +104,7 @@ pub var current: ?Budget = null;
 /// `--ram auto` (docs/38): the budget is free RAM at load (the whole box minus the OS's
 /// share, so 16 GB total sizes like `--ram 16` minus what the desktop already holds).
 pub var auto: bool = false;
+var auto_sampled: ?u64 = null; // free RAM at the first effective() (--ram auto, sampled once)
 
 /// Free RAM (the same source placement/load use), or 0 if unknown.
 pub fn freeRam() u64 {
@@ -114,12 +115,16 @@ pub fn freeRam() u64 {
     return m.avail;
 }
 
-/// The effective request: --ram N, else --ram auto's free RAM, else null.
+/// The effective request: --ram N, else --ram auto's free RAM sampled once (the first
+/// call; every later call returns the same number, so startup, attach and plan agree
+/// on one budget instead of re-reading /proc/meminfo as RAM moves).
 pub fn effective() ?u64 {
     if (request) |r| return r;
     if (auto) {
+        if (auto_sampled) |s| return s;
         const f = freeRam();
-        return if (f > 0) f else null;
+        auto_sampled = if (f > 0) f else null;
+        return auto_sampled;
     }
     return null;
 }
@@ -136,6 +141,7 @@ pub fn strip(a: std.mem.Allocator, args: []const []const u8, err: *std.Io.Writer
             if (i < args.len and std.mem.eql(u8, args[i], "auto")) {
                 auto = true;
                 request = null;
+                auto_sampled = null;
             } else {
                 request = if (i < args.len) parse(args[i]) else null;
                 if (request == null) {
@@ -184,4 +190,24 @@ test "budget: lite is a real plan; strip and parse" {
     try t.expectEqual(@as(usize, 2), out.len);
     try t.expectEqual(@as(?u64, 12 * GiB), request);
     try t.expect((try strip(arena.allocator(), &[_][]const u8{"--ram"}, &w)) == null);
+}
+
+test "budget: --ram auto samples free RAM once; explicit and unset requests are untouched" {
+    const saved = .{ request, auto, auto_sampled };
+    defer request = saved[0];
+    defer auto = saved[1];
+    defer auto_sampled = saved[2];
+    request = null;
+    auto = true;
+    auto_sampled = null;
+    const a = effective();
+    const b = effective();
+    try t.expectEqual(a, b); // one sample, reused by every caller
+    try t.expectEqual(auto_sampled, a);
+    if (a) |n| try t.expect(n > 0);
+    request = 12 * GiB;
+    try t.expectEqual(@as(?u64, 12 * GiB), effective());
+    request = null;
+    auto = false;
+    try t.expectEqual(@as(?u64, null), effective());
 }
