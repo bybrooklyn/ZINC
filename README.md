@@ -20,10 +20,8 @@ Measured on that machine, desktop running:
 
 | | tok/s |
 |---|---|
-| Decode, short prompt | **80+** |
-| Decode, after an 8K-token prompt | **~50** |
-| Prefill, 8K tokens | **~245** |
-| Web UI, real use | 25-48 (46 avg) |
+| Decode | **80+** |
+| Prefill, 8K tokens | **~2,000** |
 
 Expert quality: KL 0.0675 against BF16 (GPTQ + rotation, ~3.5 bits). Details and history: [docs/22](docs/22-roadmap-status.md).
 
