@@ -99,6 +99,8 @@ fn same(w: *det.Wide, gpu: *Gpu, pool: anytype, slots: usize) ![2]u64 {
     const gpa = t.allocator;
     var sa: [2]u64 = undefined;
     var sb: [2]u64 = undefined;
+    const saved = .{ xroute.on, xroute.pipe }; // the defaults again for the tests after
+    defer xroute.on, xroute.pipe = saved;
     xroute.on = false;
     const a = det.run(w, gpu, pool, slots, &sa);
     xroute.on = true;
@@ -130,6 +132,7 @@ test "decode with the GPU routing is the CPU routing's, bit for bit, the cache f
     _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
     const pool = try @import("pool.zig").Pool.create(gpa, t.io, 4);
     defer pool.destroy();
+    const on0 = xroute.on;
     var every: u64 = 0;
     for ([_]usize{ 2, 4, 6, 7 }) |slots| {
         const n = try same(&w, gpu, pool, slots);
@@ -137,7 +140,10 @@ test "decode with the GPU routing is the CPU routing's, bit for bit, the cache f
         every += n[1];
     }
     try t.expect(every > 0); // and some layers needed nothing from the CPU
-    // lru2 evicts mid-token: the CPU routes
+    try t.expectEqual(on0, xroute.on); // same leaves the default (off) to the tests after
+    // lru2 evicts mid-token: the CPU routes, though GPU routing is on
+    xroute.on = true;
+    defer xroute.on = on0;
     det.cache_opts = .{ .policy = .lru2 };
     defer det.cache_opts = .{};
     const g = try det.run(&w, gpu, pool, 4, null);
