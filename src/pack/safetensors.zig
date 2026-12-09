@@ -70,6 +70,7 @@ pub inline fn bf16ToF32(b: u16) f32 {
 
 pub inline fn f32ToBf16(f: f32) u16 {
     const bits: u32 = @bitCast(f);
+    if (std.math.isNan(f)) return @truncate((bits >> 16) | 0x0040);
     // Round to nearest even
     const lsb = (bits >> 16) & 1;
     return @truncate((bits + 0x7FFF + lsb) >> 16);
@@ -250,7 +251,7 @@ test "M4 safetensors: BF16 header parsing and exact streaming decode" {
 }
 
 test "f32ToBf16: a NaN with high mantissa bits stays a NaN and does not overflow" {
-    const nan_bits = [_]u32{ 0xFFFF8000, 0x7FFF8000, 0xFFFFFFFF, 0x7FFFFFFF, 0x7FC00000, 0xFFC00000 };
+    const nan_bits = [_]u32{ 0xFFFF8000, 0x7FFF8000, 0xFFFFFFFF, 0x7FFFFFFF, 0x7FC00000, 0xFFC00000, 0x7F800001 };
     for (nan_bits) |bits| {
         const f: f32 = @bitCast(bits);
         const b = f32ToBf16(f);
@@ -263,6 +264,8 @@ test "f32ToBf16: a NaN with high mantissa bits stays a NaN and does not overflow
     try std.testing.expectEqual(@as(u16, 0x3F80), f32ToBf16(@bitCast(@as(u32, 0x3F808000))));
     try std.testing.expectEqual(@as(u16, 0x3F82), f32ToBf16(@bitCast(@as(u32, 0x3F818000))));
     try std.testing.expectEqual(@as(u16, 0x7F80), f32ToBf16(std.math.inf(f32)));
+    try std.testing.expectEqual(@as(u16, 0xFF80), f32ToBf16(-std.math.inf(f32)));
+    try std.testing.expectEqual(@as(u16, 0x7F80), f32ToBf16(@bitCast(@as(u32, 0x7F7FFFFF))));
 }
 
 fn expectBadHeader(json: []const u8, payload: u64) !void {
