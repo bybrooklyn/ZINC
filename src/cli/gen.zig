@@ -477,6 +477,9 @@ pub fn vocabFor(io: std.Io, gpa: std.mem.Allocator, head: []const u8, V: usize, 
     return v;
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -506,6 +509,9 @@ test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" 
     var speculative: std.Io.Writer.Allocating = .init(gpa);
     defer speculative.deinit();
     try testing.expectEqual(@as(u8, 0), try run(io, gpa, &(args ++ .{ "--spec", "0" }), &plain.writer));
+    // Fixed depth: acceptance, not the wall-clock Depth/spec_pick gates (spec_sel_test).
+    _ = setenv("ZINC_SPEC_FIXED", "1", 1);
+    defer _ = unsetenv("ZINC_SPEC_FIXED");
     try testing.expectEqual(@as(u8, 0), try runWith(io, gpa, &args, &speculative.writer, false));
 
     const profile = "\nprefill breakdown: ";
