@@ -288,6 +288,8 @@ pub fn build(b: *std.Build) void {
     nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
     nvcc.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     nvcc.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
+    nvcc.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
+    nvcc.addFileInput(b.path("src/gpu/vision.cu"));
     nvcc.addArgs(&.{ "-o", "src/gpu/matvec.ptx" });
     // compute_80 (Ampere+): int8 mma m16n8k32, cp.async; loaded beside matvec.ptx on cc >= 8.0
     const nvcc80 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_80", "-O3" });
@@ -300,6 +302,8 @@ pub fn build(b: *std.Build) void {
     clang.addFileArg(b.path("src/gpu/matvec.cu"));
     clang.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     clang.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
+    clang.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
+    clang.addFileInput(b.path("src/gpu/vision.cu"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
     const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
     ptx.dependOn(&nvcc.step);
