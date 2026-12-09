@@ -808,11 +808,23 @@ fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
 
 /// Encode the prompt's images (under the model lock) and expand each pad to its patch count.
 /// Null when there are none; deinit the result after the request (the session's images
-/// point into it).
+/// point into it). `abort` (a draft's preempt flag) ends it between encoder layers.
 pub fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
+    return withImagesHook(alloc, cfg, tok, prompt, null);
+}
+
+/// withImages with an extra per-layer abort check (read-ahead: the scheduler's preempt).
+pub fn withImagesHook(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt, abort: ?*const std.atomic.Value(bool)) !?engine.vision_input.Out {
     var p = try planImages(alloc, cfg, tok, prompt) orelse return null;
     defer p.deinit(alloc);
-    return try encodeImages(alloc, cfg, tok, prompt, &p, null);
+    const hook: ?engine.Hook = if (abort) |flag| .{ .ctx = @constCast(flag), .f = abortCheck } else null;
+    return try encodeImages(alloc, cfg, tok, prompt, &p, hook);
+}
+
+fn abortCheck(ctx: *anyopaque) anyerror!void {
+    const flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ctx));
+    if (flag.load(.acquire)) return error.ClientDisconnected;
+    try shutdown.chunkCheck(ctx);
 }
 
 /// withImages after planImages; `hook` runs after each encoder layer.
@@ -2311,6 +2323,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         return;
     }
     if (conv_turn.route(req)) |r| if (verdict(cfg, req, fd) == .ok) return conv_turn.serve(alloc, cfg, req, fd, r.kind, r.id);
+    if (@import("draft.zig").route(req)) |id| if (verdict(cfg, req, fd) == .ok) return @import("draft.zig").serve(alloc, cfg, req, fd, id);
     if (std.mem.startsWith(u8, req, "GET ")) if (conv_api.split(std.mem.sliceTo(requestPath(req), '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stream") and verdict(cfg, req, fd) == .ok)
         return conv_turn.follow(fd, sp.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
@@ -3326,6 +3339,7 @@ test {
     _ = @import("idle_api_test.zig");
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");
+    _ = @import("draft.zig");
     _ = @import("conv_live.zig");
     _ = @import("conv_ids.zig");
     _ = @import("conv_tools.zig");

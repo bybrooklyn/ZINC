@@ -2,7 +2,7 @@
 	import { ChatForm } from '#lib/components/app/index.ts';
 	import { offered, takePrompt } from '#lib/components/app/zinc/rich/rich-prompt.svelte.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
-	import { deviceStore } from '#lib/stores/index.ts';
+	import { chatStore, deviceStore } from '#lib/stores/index.ts';
 	import type { ChatUploadedFile } from '#lib/types/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
@@ -75,6 +75,11 @@
 
 	function handleFilesAdd(files: File[]) {
 		onFileUpload?.(files);
+		// read-ahead: once uploaded, zn pre-reads the attachment (image encode + prefill)
+		chatStore.attachReadAhead(
+			files.map((file) => ({ file, id: '', name: file.name, size: file.size, type: file.type }) as ChatUploadedFile),
+			message
+		).catch(() => {});
 	}
 
 	async function handleSubmit() {
@@ -137,6 +142,19 @@
 		tick().then(() => chatFormRef?.focus());
 	});
 
+	// ZInC: read ahead while typing (src/server/draft.zig): after a pause, or at once on a paste
+	let pasted = false;
+	function markPaste() {
+		pasted = true;
+		setTimeout(() => (pasted = false), 300); // a paste that changes nothing (a file) must not mark the next key
+	}
+	$effect(() => {
+		const text = message;
+		const p = pasted;
+		pasted = false;
+		chatStore.readAhead(text, p);
+	});
+
 	$effect(() => {
 		if (previousIsLoading && !isLoading) {
 			setTimeout(focusFormUnlessCaptured, 10);
@@ -145,7 +163,7 @@
 	});
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onpaste={markPaste} />
 
 <div bind:this={formWrapperEl} class="chat-screen-form-wrapper">
 	<ChatForm

@@ -233,6 +233,7 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 		convs.set(c.id, c);
 		return J({ id: c.id });
 	}
+	if (p.match(/^\/zinc\/conversations\/[^/]+\/draft$/) && m === 'POST') return J({ status: 'skipped', reason: 'mock' }); // read ahead
 	const cm = p.match(/^\/zinc\/conversations\/([^/]+)(?:\/(\w+))?$/);
 	const conv = cm && convs.get(cm[1]);
 	if (!cm) return null;

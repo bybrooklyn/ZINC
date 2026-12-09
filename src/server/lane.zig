@@ -22,6 +22,12 @@ pub const Ticket = struct {
     constraint: ?*Constraint = null,
     /// Its stop strings (Session.stops): the scheduler's until done, freed at retire.
     watch: @import("stops.zig").Watch = .{},
+    /// A draft (docs/29, read-ahead): prefill only, in the free time of an idle server. It
+    /// ends at the next chunk once `preempt` is set (a real request came in).
+    spec: bool = false,
+    preempt: ?*const std.atomic.Value(bool) = null,
+    /// Its conversation (a hash of the id): its prefix-cache checkpoints are kept per it.
+    conv: u64 = 0,
     // shared, under lock
     lock: std.atomic.Mutex = .unlocked,
     out: std.ArrayList(u32) = .empty, // tokens not yet taken (the scheduler's gpa)

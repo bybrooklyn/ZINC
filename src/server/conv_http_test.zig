@@ -65,7 +65,7 @@ pub const Fixture = struct {
     }
 };
 
-fn stats(msg: std.json.Value) std.json.ObjectMap {
+pub fn stats(msg: std.json.Value) std.json.ObjectMap {
     return msg.object.get("stats").?.object;
 }
 

@@ -132,7 +132,19 @@ pub const Governor = struct {
     }
 
     pub fn hook(g: *Governor) @import("../server/slots.zig").Slots.Hook {
-        return .{ .ctx = g, .enter = enterHook, .leave = leaveHook };
+        return .{ .ctx = g, .enter = enterHook, .leave = leaveHook, .spare = spareHook };
+    }
+
+    fn spareHook(p: *anyopaque) bool {
+        return spare(@ptrCast(@alignCast(p)));
+    }
+
+    /// Whether speculative work (a draft prefill) may start: pressure level ok, the
+    /// server awake (a draft never wakes a paused or released one) and no governor action.
+    pub fn spare(g: *Governor) bool {
+        if (g.level.load(.monotonic) != @backingInt(Level.ok)) return false;
+        if (g.o.idle) |i| if (i.state.load(.acquire) != .active) return false;
+        return g.gate.load(.monotonic) != gov_held;
     }
 
     fn enterHook(p: *anyopaque) void {
