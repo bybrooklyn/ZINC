@@ -55,6 +55,7 @@ pub const Options = struct {
     write: bool = true,
     /// Quantize only layers [first, last): one chunk of a longer build, resumed into the
     /// same file. The walk still runs the layers before them (they feed the later ones).
+    /// The header is not written: the caller writes it once its record lists every layer.
     layers: ?[2]usize = null,
     /// The GPU-resident trunk for the walk (walk_dev.zig), or null: the CPU.
     dev: ?*@import("devstep.zig").Dev = null,
@@ -516,7 +517,8 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 }
 
 /// Walk ids through the model (teacher-forced) and write every layer's GPTQ experts to
-/// sink (`put(offset, bytes)`), then the header. st must run bf16 experts.
+/// sink (`put(offset, bytes)`), then the header: only a run without `layers`, which writes
+/// the whole file. st must run bf16 experts.
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
     defer walk.deinit();
@@ -565,7 +567,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
             try w.flush();
         }
     }
-    if (o.write) {
+    if (o.write and o.layers == null) {
         var hbuf: [header_max]u8 = undefined;
         try sink.put(0, header(o, target, xfile.fingerprint(m), &hbuf));
     }
@@ -574,7 +576,9 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
 
 pub const header_max = @max(@sizeOf(bpx.Header), @sizeOf(xfile.Header));
 
-/// The file's header, the last thing `fill` writes (a file without it is an unfinished build).
+/// The file's header, the last thing written to it: a file without it is an unfinished build,
+/// which the loader refuses. `fill` writes it after a whole run; the caller of a chunk writes
+/// it once its record lists every layer.
 pub fn header(o: Options, target: Target, fp: u64, buf: *[header_max]u8) []const u8 {
     switch (target) {
         .bpx => |l| {

@@ -153,3 +153,38 @@ test "a mixed-format experts file loads, decodes and prefills; legacy plans keep
     try testing.expectEqualSlices(u8, old, new);
     try testing.expectEqual(@as(u32, 1), std.mem.bytesToValue(bpx.Header, new[0..@sizeOf(bpx.Header)]).version);
 }
+
+test "bitplane chunks: the loader refuses the file until the header, then it is one run's bytes" {
+    const gpa = testing.allocator;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const L = f.model.layers.len;
+    const seed: u64 = @import("rot.zig").default_seed;
+    var prng = std.Random.DefaultPrng.init(78);
+    const ids = try a.alloc(u32, 512);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(f.model.cfg.vocab_size));
+    var st = try qwen4.State.init(gpa, &f.model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    const l = bpx.Layout.forModel(&f.model);
+    const one = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(one, 0);
+    var s1: bpx.MemSink = .{ .bytes = one };
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .rot_seed = seed }, .{ .bpx = l }, &s1, null);
+    const two = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(two, 0);
+    var s2: bpx.MemSink = .{ .bytes = two };
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .rot_seed = seed, .layers = .{ 0, 2 } }, .{ .bpx = l }, &s2, null);
+    try testing.expectError(error.BadExpertsFile, bpx.attach(&f.model, two)); // layers 2+ are still zero
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .rot_seed = seed, .layers = .{ 2, L } }, .{ .bpx = l }, &s2, null);
+    // every layer is in: the header is still the caller's to write (its record lists every layer)
+    const hs = @sizeOf(bpx.Header);
+    try testing.expect(std.mem.allEqual(u8, two[0..hs], 0));
+    try testing.expectError(error.BadExpertsFile, bpx.attach(&f.model, two));
+    var hb: [gl.header_max]u8 = undefined;
+    @memcpy(two[0..hs], gl.header(.{ .rot_seed = seed }, .{ .bpx = l }, @import("xfile.zig").fingerprint(&f.model), &hb));
+    try testing.expectEqualSlices(u8, one, two);
+    try bpx.attach(&f.model, two);
+}
