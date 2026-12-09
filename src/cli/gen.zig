@@ -534,3 +534,47 @@ test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" 
     const acc_end = std.mem.indexOfScalar(u8, accepted, ' ') orelse return error.MissingSpecStats;
     try testing.expect(try std.fmt.parseInt(u64, accepted[0..acc_end], 10) > 0);
 }
+
+test "ZINC_TRACE_DUMP records a tiny trace gen can score (predict lab)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const testdata = @import("../engine/testdata.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = testdata.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = testdata.model });
+    var tokenizer: std.Io.Writer.Allocating = .init(gpa);
+    defer tokenizer.deinit();
+    try tokenizer.writer.writeAll("{\"model\":{\"vocab\":{\"g\":103");
+    for (0..320) |id| {
+        if (id != 103) try tokenizer.writer.print(",\"\\u{x:0>4}\":{d}", .{ 0x4e00 + id, id });
+    }
+    try tokenizer.writer.writeAll("},\"merges\":[]}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = tokenizer.written() });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const dump = try std.fmt.allocPrint(gpa, "{s}/traces\x00", .{path});
+    defer gpa.free(dump);
+    const setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    }.setenv;
+    const dumpz: [*:0]const u8 = @ptrCast(dump.ptr);
+    _ = setenv("ZINC_TRACE_DUMP", dumpz, 1);
+    @import("../engine/predict_trace.zig").resetEnabledForTest();
+    const prompt = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg";
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &.{ "--model", path, "--prompt", prompt, "--gpu", "off", "--experts", "none", "--threads", "1", "--no-ascii-only", "--max-tokens", "16", "--spec", "0" }, &w.writer));
+    const clean = dump[0 .. dump.len - 1];
+    const read_path = try std.fmt.allocPrint(gpa, "{s}/trace-0.zpt", .{clean});
+    defer gpa.free(read_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, read_path, gpa, .limited(1 << 20));
+    defer gpa.free(bytes);
+    try testing.expect(bytes.len > 36 and std.mem.eql(u8, bytes[0..4], "ZPT1"));
+    // header: L=5 E=8 K=3 H=48 hc=4 (tiny config)
+    try testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, bytes[4..][0..2], .little));
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[8..][0..2], .little));
+    try testing.expect(std.mem.indexOf(u8, bytes, "T") != null);
+    @import("../engine/predict_trace.zig").resetEnabledForTest();
+}

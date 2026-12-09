@@ -132,6 +132,8 @@ pub const State = struct {
     route_hist: ?[]u32 = null,
     /// Each row's routed experts while a speculative loop logs them (spec_sel.zig).
     routes: ?*@import("spec_route.zig").Log = null,
+    /// ZINC_TRACE_DUMP: trace this state's decode steps (predict_trace.zig).
+    ptrace: bool = false,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// How the KV cache is stored when not kv_f32; set before the first token.
@@ -243,6 +245,7 @@ pub const State = struct {
         var self: State = .{
             .allocator = gpa,
             .kv_codec = kvCodecEnv(),
+            .ptrace = @import("predict_trace.zig").enabled(),
             .arena = undefined,
             .layers = layers,
             .inv_freq = model.inv_freq,
