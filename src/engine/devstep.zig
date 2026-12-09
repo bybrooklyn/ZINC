@@ -111,6 +111,10 @@ pub const Dev = struct {
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
     greedy_rounds: bool = false, // rounds bring back each row's argmax, not the rows (session)
     k_argmax: ?[2]hal.Func = null,
+    greedy_step: bool = false, // stepFused argmaxes on the device, id only down (stepArgmax)
+    step_id: u32 = 0, // that id
+    am_part: Ptr = 0, // k_argmax stage one for one row: [argmax_split][2]
+    am_ids: Ptr = 0, // k_argmax's id for one row (as f32 bits)
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
@@ -155,6 +159,10 @@ pub const Dev = struct {
         d.dfr = null;
         d.greedy_rounds = false;
         d.k_argmax = null;
+        d.greedy_step = false;
+        d.step_id = 0;
+        d.am_part = 0;
+        d.am_ids = 0;
         d.xr = null;
         d.xr_off = false;
         // everything deinit reads, empty until made (deinit also destroys d)
@@ -197,6 +205,8 @@ pub const Dev = struct {
         d.scale = off(d.xl, H + c.num_experts);
         d.shy = try A.f(d, H);
         d.logits = try A.f(d, c.vocab_size);
+        d.am_part = try A.f(d, 2 * @import("round_dev.zig").argmax_split); // k_argmax stage one, one row
+        d.am_ids = try A.f(d, 1); // its chosen id (f32 bits)
         const q_dim = c.num_heads * c.head_dim;
         const kv_dim = c.num_kv_heads * c.head_dim;
         const idn = (c.idx_heads + 1) * c.idx_head_dim;
@@ -740,6 +750,16 @@ pub const Dev = struct {
         return d.stepFused(model, st, token, want_logits, output, null);
     }
 
+    /// One decode step returning the greedy (argmax) token: the trunk runs as in step
+    /// with logits, but k_argmax picks on the device and only the id (4 bytes) comes
+    /// down; st.logits is left stale (nobody may read it for this step's row).
+    pub fn stepArgmax(d: *Dev, model: *const Model, st: *State, token: u32) !u32 {
+        d.greedy_step = true;
+        defer d.greedy_step = false;
+        _ = try d.stepFused(model, st, token, true, null, null);
+        return d.step_id;
+    }
+
     /// An MTP head's input: its normed embedding [H] and normed hidden streams [hc * H],
     /// fused on the GPU as fc_e(emb) + fc_h(each stream) instead of the token's embedding.
     pub const Fuse = struct { emb: []const f32, hid: []const f32, fc_e: Mat, fc_h: Mat };
@@ -952,6 +972,18 @@ pub const Dev = struct {
         };
         if (ga) |a| try a.send();
         const lg = st.logits[0..model.lm_head.rows]; // (an MTP head's draft vocabulary: fewer)
+        if (d.greedy_step) {
+            // stepArgmax: k_argmax over the row on the device, the id only down
+            // (output is null on that path). st.logits stays stale.
+            try @import("round_dev.zig").argmax(d, d.logits, model.lm_head.rows, 1, d.am_part, d.am_ids);
+            var id_bits: [1]f32 = undefined;
+            try gpu.get(&id_bits, d.am_ids);
+            d.step_id = @as(u32, @bitCast(id_bits[0]));
+            try d.streamsOut(st);
+            if (ga) |a| try a.land(st, pos);
+            try d.fill(st);
+            return null;
+        }
         try gpu.get(lg, d.logits);
         try d.streamsOut(st);
         if (ga) |a| try a.land(st, pos);
