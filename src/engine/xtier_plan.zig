@@ -6,9 +6,9 @@ const xm = @import("xtier_model.zig");
 
 const GiB = 1 << 30;
 const MiB = 1 << 20;
-/// Kept free beside a partial copy (smaller than placement.ram_margin: the rest of the
-/// experts lives in the page cache the kernel can take back).
-pub const margin: u64 = 2 * GiB;
+/// Kept free beside a partial copy: the governor ladder's target (gov/ladder.zig), or it
+/// would sit at tight/critical and shrink the caches forever.
+pub const margin: u64 = placement.ram_margin;
 /// Room left for the PLE row cache and its hot rows.
 pub const ple_room: u64 = 512 * MiB;
 /// Below this a partial copy is not worth the moves.
@@ -58,6 +58,11 @@ pub fn table(out: *std.Io.Writer) !void {
             try out.writeAll("\n");
         } else try out.print("experts file-mapped (page cache only), ~{d:.0}-{d:.0} tok/s modelled\n", .{ tokS(0, z)[0], tokS(0, z)[1] });
     }
+}
+
+test "tier margin is at least the governor ladder's target" {
+    try std.testing.expect(margin >= @import("../gov/ladder.zig").Config.target_default);
+    try std.testing.expectEqual(@as(u64, 0), tierBytes(GiB, margin, 0));
 }
 
 test "tiers: 16 GB keeps part, 32 GB all; speed grows with RAM" {

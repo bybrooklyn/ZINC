@@ -70,160 +70,394 @@ extern "c" fn zinc_cuda_unload_module(mod: Module) void;
 extern "c" fn zinc_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
 
+/// ZINC_HIP=1 selects the AMD HIP HAL (hip_hal.c) over CUDA: the same calls, kernels from
+/// source through hipRTC (docs/37). Set by Backend.init; never the default.
+pub var hip = false;
+
+/// The C entry point `name`: zinc_cuda_<name>, or zinc_hip_<name> when `hip`.
+inline fn c(comptime name: []const u8) *const @TypeOf(@field(@This(), "zinc_cuda_" ++ name)) {
+    const T = @TypeOf(@field(@This(), "zinc_cuda_" ++ name));
+    return if (hip) @extern(*const T, .{ .name = "zinc_hip_" ++ name }) else &@field(@This(), "zinc_cuda_" ++ name);
+}
+
+extern "c" fn zinc_hip_load_source(src: [*:0]const u8, n: c_int, names: [*]const [*:0]const u8, texts: [*]const [*:0]const u8) Module;
+extern "c" fn zinc_hip_status() [*:0]const u8;
+extern "c" fn zinc_hip_arch() [*:0]const u8;
+
+/// A named header for hipRTC (kernel source `#include "name"`).
+pub const Header = struct { name: [*:0]const u8, text: [*:0]const u8 };
+
 /// Called when an allocation is refused, with its size; true: VRAM was given back, retry.
 pub var oom_hook: ?*const fn (bytes: usize) bool = null;
+/// Tests: allocations of more bytes than this are refused (VRAM short, on any GPU).
+pub var refuse_above: ?usize = null;
 
-/// Apple GPUs run the Metal HAL (metal.zig); everything else the CUDA one below.
+/// Apple GPUs run the Metal HAL (metal.zig); elsewhere CUDA or Vulkan, picked at init.
 pub const metal = @import("builtin").os.tag.isDarwin();
-pub const Backend = if (metal) @import("metal.zig").Backend else Cuda;
+pub const Backend = if (metal) @import("metal.zig").Backend else Dispatch;
+const Vk = @import("vulkan.zig").Backend;
+
+/// ZINC_GPU=cuda|vulkan|cpu; unset: CUDA when an NVIDIA driver answers, else Vulkan.
+/// (On a Mac, ZINC_GPU=metal or ZINC_METAL=1 turns on Metal, still experimental.)
+pub const Api = enum { none, cuda, vulkan };
+pub var api: Api = .none;
+var chosen = false;
+
+/// Whether the Vulkan HAL is the one in use.
+pub fn vulkan() bool {
+    return !metal and api == .vulkan;
+}
+
+/// On a Mac: whether Metal is asked for (ZINC_GPU=metal or ZINC_METAL=1; ZINC_GPU=cpu wins).
+pub fn metalWanted() bool {
+    const want = if (std.c.getenv("ZINC_GPU")) |v| std.mem.span(v) else "";
+    if (std.mem.eql(u8, want, "cpu")) return false;
+    return std.mem.eql(u8, want, "metal") or std.c.getenv("ZINC_METAL") != null;
+}
+
+fn choose(ordinal: c_int) void {
+    chosen = true;
+    const want = if (std.c.getenv("ZINC_GPU")) |v| std.mem.span(v) else "";
+    if (std.mem.eql(u8, want, "cpu") or std.mem.eql(u8, want, "metal")) return;
+    const hip_on = if (std.c.getenv("ZINC_HIP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (std.mem.eql(u8, want, "vulkan")) {
+        api = .vulkan;
+    } else if (hip_on or std.mem.eql(u8, want, "cuda") or zinc_cuda_init(ordinal)) {
+        api = .cuda; // (ZINC_HIP=1: the Cuda struct's calls go to hip_hal.c)
+    } else api = .vulkan;
+}
+
+/// Each call goes to the HAL `api` names.
+const Dispatch = struct {
+    pub fn init(ordinal: c_int) bool {
+        const kit = @import("../testkit.zig"); // tests: as Cuda.init, the tier may hide the GPU
+        const t = @import("builtin").is_test;
+        if (t and !kit.gpuAllowed()) return false;
+        if (!chosen) choose(ordinal);
+        return switch (api) {
+            .none => false,
+            .cuda => Cuda.init(ordinal),
+            .vulkan => blk: {
+                const ok = Vk.init(ordinal) and (!t or kit.vramOk());
+                if (t and !ok) kit.gpuRefused();
+                break :blk ok;
+            },
+        };
+    }
+    pub fn deviceCount() c_int {
+        if (!chosen) choose(0);
+        return if (api == .vulkan) Vk.deviceCount() else if (api == .cuda) Cuda.deviceCount() else 0;
+    }
+    pub fn setDevice(ordinal: c_int) bool {
+        return if (vulkan()) Vk.setDevice(ordinal) else Cuda.setDevice(ordinal);
+    }
+    pub fn shutdown() void {
+        if (vulkan()) Vk.shutdown() else Cuda.shutdown();
+    }
+    pub fn info() ?DevInfo {
+        return if (vulkan()) Vk.info() else Cuda.info();
+    }
+    pub fn memInfo() ?struct { free: u64, total: u64 } {
+        if (vulkan()) {
+            const m = Vk.memInfo() orelse return null;
+            return .{ .free = m.free, .total = m.total };
+        }
+        const m = Cuda.memInfo() orelse return null;
+        return .{ .free = m.free, .total = m.total };
+    }
+    pub fn alloc(bytes: usize) !DevPtr {
+        if (refuse_above) |r| if (bytes > r) return error.GpuOom; // (tests: CUDA's and Vulkan's)
+        if (!vulkan()) return Cuda.alloc(bytes);
+        const p = Vk.alloc(bytes);
+        if (p != 0) return p;
+        if (oom_hook) |h| if (h(bytes)) {
+            const q = Vk.alloc(bytes);
+            if (q != 0) return q;
+        };
+        return error.GpuOom;
+    }
+    pub fn vmmGranularity() usize {
+        return if (vulkan()) 0 else Cuda.vmmGranularity();
+    }
+    pub fn vaReserve(bytes: usize) !DevPtr {
+        return if (vulkan()) error.Unsupported else Cuda.vaReserve(bytes);
+    }
+    pub fn vaFree(p: DevPtr, bytes: usize) void {
+        if (!vulkan()) Cuda.vaFree(p, bytes);
+    }
+    pub fn vmmMap(p: DevPtr, bytes: usize) !u64 {
+        return if (vulkan()) error.Unsupported else Cuda.vmmMap(p, bytes);
+    }
+    pub fn vmmUnmap(p: DevPtr, bytes: usize, h: u64) void {
+        if (!vulkan()) Cuda.vmmUnmap(p, bytes, h);
+    }
+    pub fn free(ptr: DevPtr) void {
+        if (vulkan()) Vk.free(ptr) else Cuda.free(ptr);
+    }
+    pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
+        return if (vulkan()) Vk.upload(dst, src, s) else Cuda.upload(dst, src, s);
+    }
+    pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
+        return if (vulkan()) Vk.download(dst, src, s) else Cuda.download(dst, src, s);
+    }
+    pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        return if (vulkan()) Vk.copy(dst, src, bytes, s) else Cuda.copy(dst, src, bytes, s);
+    }
+    pub fn createStream() Stream {
+        return if (vulkan()) Vk.createStream() else Cuda.createStream();
+    }
+    pub fn destroyStream(s: Stream) void {
+        if (vulkan()) Vk.destroyStream(s) else Cuda.destroyStream(s);
+    }
+    pub fn syncStream(s: Stream) !void {
+        return if (vulkan()) Vk.syncStream(s) else Cuda.syncStream(s);
+    }
+    pub fn waitFlag(f: *const volatile u32, s: Stream) !void {
+        return if (vulkan()) Vk.waitFlag(f, s) else Cuda.waitFlag(f, s);
+    }
+    pub fn createEvent() Event {
+        return if (vulkan()) Vk.createEvent() else Cuda.createEvent();
+    }
+    pub fn createTimedEvent() Event {
+        return if (vulkan()) Vk.createTimedEvent() else Cuda.createTimedEvent();
+    }
+    pub fn elapsedMs(a: Event, b: Event) f32 {
+        return if (vulkan()) Vk.elapsedMs(a, b) else Cuda.elapsedMs(a, b);
+    }
+    pub fn destroyEvent(e: Event) void {
+        if (vulkan()) Vk.destroyEvent(e) else Cuda.destroyEvent(e);
+    }
+    pub fn recordEvent(e: Event, s: Stream) !void {
+        return if (vulkan()) Vk.recordEvent(e, s) else Cuda.recordEvent(e, s);
+    }
+    pub fn syncEvent(e: Event) !void {
+        return if (vulkan()) Vk.syncEvent(e) else Cuda.syncEvent(e);
+    }
+    pub fn waitEvent(s: Stream, e: Event) !void {
+        return if (vulkan()) Vk.waitEvent(s, e) else Cuda.waitEvent(s, e);
+    }
+    pub fn hostRegister(p: []const u8) bool {
+        return if (vulkan()) Vk.hostRegister(p) else Cuda.hostRegister(p);
+    }
+    pub fn hostUnregister(p: []const u8) void {
+        if (vulkan()) Vk.hostUnregister(p) else Cuda.hostUnregister(p);
+    }
+    pub fn allocHostRing(bytes: usize) !HostRing {
+        return if (vulkan()) Vk.allocHostRing(bytes) else Cuda.allocHostRing(bytes);
+    }
+    pub fn freeHostRing(ring: *HostRing) void {
+        if (vulkan()) Vk.freeHostRing(ring) else Cuda.freeHostRing(ring);
+    }
+    /// PTX for CUDA; Vulkan loads its embedded SPIR-V and ignores it.
+    pub fn loadPtx(ptx: [*:0]const u8) !Module {
+        return if (vulkan()) Vk.loadModule() else Cuda.loadPtx(ptx);
+    }
+    /// HIP's kernels from source (hipRTC); not on Vulkan.
+    pub fn loadSource(src: [*:0]const u8, headers: []const Header) !Module {
+        return if (vulkan()) error.PtxLoadFailed else Cuda.loadSource(src, headers);
+    }
+    pub fn hipStatus() []const u8 {
+        return if (vulkan()) "Vulkan in use" else Cuda.hipStatus();
+    }
+    pub fn hipArch() []const u8 {
+        return if (vulkan()) "" else Cuda.hipArch();
+    }
+    pub fn unloadModule(m: Module) void {
+        if (vulkan()) Vk.unloadModule(m) else Cuda.unloadModule(m);
+    }
+    pub fn getFunc(m: Module, name: [*:0]const u8) !Func {
+        return if (vulkan()) Vk.getFunc(m, name) else Cuda.getFunc(m, name);
+    }
+    /// Vulkan: the sizes read from the SPIR-V; CUDA: null (gpu.zig reads the PTX).
+    pub fn paramSizes(f: Func, out: *[24]u8) ?usize {
+        return if (vulkan()) Vk.paramSizes(f, out) else null;
+    }
+    pub fn graphsAvailable() bool {
+        return !vulkan() and Cuda.graphsAvailable();
+    }
+    pub fn captureBegin(s: Stream) bool {
+        return !vulkan() and Cuda.captureBegin(s);
+    }
+    pub fn captureEnd(s: Stream) ?*anyopaque {
+        return if (vulkan()) null else Cuda.captureEnd(s);
+    }
+    pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
+        return !vulkan() and Cuda.graphLaunch(exec, s);
+    }
+    pub fn graphDestroy(exec: ?*anyopaque) void {
+        if (!vulkan()) Cuda.graphDestroy(exec);
+    }
+    pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
+        return if (vulkan()) Vk.launch(f, grid, block, smem, s, params) else Cuda.launch(f, grid, block, smem, s, params);
+    }
+};
 
 const Cuda = struct {
     pub fn init(ordinal: c_int) bool {
+        hip = if (std.c.getenv("ZINC_HIP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const kit = @import("../testkit.zig"); // tests: the tier may hide the GPU; VRAM budget
         const t = @import("builtin").is_test;
         if (t and !kit.gpuAllowed()) return false;
-        const ok = zinc_cuda_init(ordinal) and (!t or kit.vramOk());
+        const ok = c("init")(ordinal) and (!t or kit.vramOk());
         if (t and !ok) kit.gpuRefused();
         return ok;
     }
     pub fn deviceCount() c_int {
-        return zinc_cuda_device_count();
+        return c("device_count")();
     }
     pub fn setDevice(ordinal: c_int) bool {
-        return zinc_cuda_set_device(ordinal);
+        return c("set_device")(ordinal);
     }
     pub fn shutdown() void {
-        zinc_cuda_shutdown();
+        c("shutdown")();
     }
     pub fn info() ?DevInfo {
         var d: DevInfo = undefined;
-        return if (zinc_cuda_dev_info(&d)) d else null;
+        return if (c("dev_info")(&d)) d else null;
     }
     pub fn memInfo() ?struct { free: u64, total: u64 } {
         var f: u64 = 0;
         var t: u64 = 0;
-        return if (zinc_cuda_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
+        return if (c("mem_info")(&f, &t)) .{ .free = f, .total = t } else null;
     }
     /// On a refusal `oom_hook` may give VRAM back (xadapt.zig); then one retry.
     pub fn alloc(bytes: usize) !DevPtr {
-        const p = zinc_cuda_buf_alloc(bytes);
+        const p = c("buf_alloc")(bytes);
         if (p != 0) return p;
         if (oom_hook) |h| if (h(bytes)) {
-            const q = zinc_cuda_buf_alloc(bytes);
+            const q = c("buf_alloc")(bytes);
             if (q != 0) return q;
         };
         return error.GpuOom;
     }
     /// Virtual memory (xslab.zig): slab granularity, 0 if unsupported.
     pub fn vmmGranularity() usize {
-        return zinc_cuda_vmm_granularity();
+        return c("vmm_granularity")();
     }
     pub fn vaReserve(bytes: usize) !DevPtr {
-        const p = zinc_cuda_va_reserve(bytes);
+        const p = c("va_reserve")(bytes);
         return if (p != 0) p else error.GpuOom;
     }
     pub fn vaFree(p: DevPtr, bytes: usize) void {
-        zinc_cuda_va_free(p, bytes);
+        c("va_free")(p, bytes);
     }
     /// Back [p, p + bytes) with VRAM: its handle.
     pub fn vmmMap(p: DevPtr, bytes: usize) !u64 {
-        const h = zinc_cuda_vmm_map(p, bytes);
+        const h = c("vmm_map")(p, bytes);
         return if (h != 0) h else error.GpuOom;
     }
     pub fn vmmUnmap(p: DevPtr, bytes: usize, h: u64) void {
-        zinc_cuda_vmm_unmap(p, bytes, h);
+        c("vmm_unmap")(p, bytes, h);
     }
     pub fn free(ptr: DevPtr) void {
-        zinc_cuda_buf_free(ptr);
+        c("buf_free")(ptr);
     }
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
-        if (!zinc_cuda_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
+        if (!c("buf_upload")(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
-        if (!zinc_cuda_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
+        if (!c("buf_download")(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
     }
     /// VRAM -> VRAM, ordered on the stream.
     pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
-        if (!zinc_cuda_buf_copy(dst, src, bytes, s)) return error.GpuTransferFailed;
+        if (!c("buf_copy")(dst, src, bytes, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
-        return zinc_cuda_stream_create();
+        return c("stream_create")();
     }
     pub fn destroyStream(s: Stream) void {
-        zinc_cuda_stream_destroy(s);
+        c("stream_destroy")(s);
     }
     pub fn syncStream(s: Stream) !void {
-        if (!zinc_cuda_stream_sync(s)) return error.GpuSyncFailed;
+        if (!c("stream_sync")(s)) return error.GpuSyncFailed;
     }
     /// Wait for a kernel on s to set f (mapped host memory).
     pub fn waitFlag(f: *const volatile u32, s: Stream) !void {
-        if (!zinc_cuda_wait_flag(f, s)) return error.GpuSyncFailed;
+        if (!c("wait_flag")(f, s)) return error.GpuSyncFailed;
     }
     pub fn createEvent() Event {
-        return zinc_cuda_event_create();
+        return c("event_create")();
     }
     pub fn createTimedEvent() Event {
-        return zinc_cuda_event_create_timed();
+        return c("event_create_timed")();
     }
     /// Milliseconds between two recorded timed events (0 if unknown).
     pub fn elapsedMs(a: Event, b: Event) f32 {
         var ms: f32 = 0;
-        return if (zinc_cuda_event_elapsed(a, b, &ms)) ms else 0;
+        return if (c("event_elapsed")(a, b, &ms)) ms else 0;
     }
     pub fn destroyEvent(e: Event) void {
-        zinc_cuda_event_destroy(e);
+        c("event_destroy")(e);
     }
     pub fn recordEvent(e: Event, s: Stream) !void {
-        if (!zinc_cuda_event_record(e, s)) return error.GpuEventFailed;
+        if (!c("event_record")(e, s)) return error.GpuEventFailed;
     }
     pub fn syncEvent(e: Event) !void {
-        if (!zinc_cuda_event_sync(e)) return error.GpuEventFailed;
+        if (!c("event_sync")(e)) return error.GpuEventFailed;
     }
     /// Later work on s waits for e's last record; the host does not wait.
     pub fn waitEvent(s: Stream, e: Event) !void {
-        if (!zinc_cuda_stream_wait_event(s, e)) return error.GpuEventFailed;
+        if (!c("stream_wait_event")(s, e)) return error.GpuEventFailed;
     }
     /// Page-lock host memory in place, for async copies from it.
     pub fn hostRegister(p: []const u8) bool {
-        return zinc_cuda_host_register(p.ptr, p.len);
+        return c("host_register")(p.ptr, p.len);
     }
     pub fn hostUnregister(p: []const u8) void {
-        zinc_cuda_host_unregister(p.ptr);
+        c("host_unregister")(p.ptr);
     }
     pub fn allocHostRing(bytes: usize) !HostRing {
         var r = HostRing{};
-        return if (zinc_cuda_host_ring_alloc(bytes, &r)) r else error.GpuHostRingFailed;
+        return if (c("host_ring_alloc")(bytes, &r)) r else error.GpuHostRingFailed;
     }
     pub fn freeHostRing(ring: *HostRing) void {
-        zinc_cuda_host_ring_free(ring);
+        c("host_ring_free")(ring);
+    }
+    /// HIP: compile (or fetch from the cache) kernel source with its headers.
+    pub fn loadSource(src: [*:0]const u8, headers: []const Header) !Module {
+        var names: [8][*:0]const u8 = undefined;
+        var texts: [8][*:0]const u8 = undefined;
+        for (headers, 0..) |h, i| {
+            names[i] = h.name;
+            texts[i] = h.text;
+        }
+        return zinc_hip_load_source(src, @intCast(headers.len), &names, &texts) orelse error.PtxLoadFailed;
+    }
+    /// Why the HIP HAL refused (empty if it did not).
+    pub fn hipStatus() []const u8 {
+        return std.mem.span(zinc_hip_status());
+    }
+    /// The HIP device's gfx name.
+    pub fn hipArch() []const u8 {
+        return std.mem.span(zinc_hip_arch());
     }
     pub fn loadPtx(ptx: [*:0]const u8) !Module {
-        return zinc_cuda_load_ptx(ptx) orelse error.PtxLoadFailed;
+        return c("load_ptx")(ptx) orelse error.PtxLoadFailed;
     }
     pub fn unloadModule(m: Module) void {
-        zinc_cuda_unload_module(m);
+        c("unload_module")(m);
     }
     pub fn getFunc(m: Module, name: [*:0]const u8) !Func {
-        return zinc_cuda_get_func(m, name) orelse error.PtxFuncNotFound;
+        return c("get_func")(m, name) orelse error.PtxFuncNotFound;
     }
     pub fn graphsAvailable() bool {
-        return zinc_cuda_graphs_available();
+        return c("graphs_available")();
     }
     pub fn captureBegin(s: Stream) bool {
-        return zinc_cuda_capture_begin(s);
+        return c("capture_begin")(s);
     }
     pub fn captureEnd(s: Stream) ?*anyopaque {
         var e: ?*anyopaque = null;
-        return if (zinc_cuda_capture_end(s, &e)) e else null;
+        return if (c("capture_end")(s, &e)) e else null;
     }
     pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
-        return zinc_cuda_graph_launch(exec, s);
+        return c("graph_launch")(exec, s);
     }
     pub fn graphDestroy(exec: ?*anyopaque) void {
-        zinc_cuda_graph_destroy(exec);
+        c("graph_destroy")(exec);
     }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
-        if (!zinc_cuda_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) {
+        if (!c("launch")(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) {
             return error.GpuLaunchFailed;
         }
     }
@@ -269,8 +503,9 @@ const ptx_vec_add: [:0]const u8 =
 ;
 
 test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel execution" {
-    if (metal or !Backend.init(0)) return error.SkipZigTest;
+    if (metal or !Backend.init(0) or vulkan()) return error.SkipZigTest;
     defer Backend.shutdown();
+    if (hip) return @import("../testkit.zig").skip("PTX only (HIP: hip_test.zig)", .{});
 
     const info = Backend.info() orelse return error.TestUnexpectedResult;
     try std.testing.expect(info.vram_total > 0);
@@ -354,4 +589,6 @@ test "a thread's first GPU call can be a device copy" {
 
 test {
     _ = @import("metal.zig");
+    if (!metal) _ = @import("hip_test.zig");
+    if (!metal) _ = @import("vulkan.zig");
 }

@@ -14,6 +14,13 @@ fn call(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, n
     return t.call(t, &c, v.object);
 }
 
+fn callIn(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, t: *tool.Cites, name: []const u8, args: []const u8) !tool.Result {
+    const x = reg.find(name).?;
+    var c: tool.Ctx = .{ .arena = a, .env = env, .conversation = "b1", .first_source = t.next(), .turn = t };
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{});
+    return tool.intoTurn(t, a, try x.call(x, &c, v.object));
+}
+
 test "web_search, fetch_url, read_file, search_files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -30,7 +37,7 @@ test "web_search, fetch_url, read_file, search_files" {
     defer tmp.cleanup();
     var store = try files_test.tmpStore(a, &tmp);
     var b: [128]u8 = undefined;
-    const env: tool.Env = .{ .io = testing.io, .store = &store, .web = .{ .allow_private = true, .timeout_ms = 3000, .search_url = try a.dupe(u8, s.url(&b, "/html/?q=")) } };
+    const env: tool.Env = .{ .io = testing.io, .store = &store, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, s.url(&b, "/html/?q=")) } };
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try builtins.addAll(&reg);
@@ -38,11 +45,22 @@ test "web_search, fetch_url, read_file, search_files" {
     const r = try call(&reg, &env, a, "web_search", "{\"query\":\"zig lang\",\"n\":2}");
     try testing.expectEqual(@as(usize, 2), r.sources.len);
     try testing.expectEqual(@as(usize, 3), r.sources[0].n);
-    try testing.expect(std.mem.startsWith(u8, r.text, "[3] Home"));
+    try testing.expect(std.mem.startsWith(u8, r.text, "Results for \"zig lang\""));
+    try testing.expect(std.mem.indexOf(u8, r.text, "\n[3] ") != null);
+
+    // one table for the turn: pages found twice keep their numbers
+    var t: tool.Cites = .{};
+    const r1 = try callIn(&reg, &env, a, &t, "web_search", "{\"query\":\"zig lang\",\"n\":3}");
+    const r2 = try callIn(&reg, &env, a, &t, "web_search", "{\"query\":\"zig\",\"n\":3}");
+    try testing.expectEqual(@as(usize, 3), t.list.items.len);
+    for (r1.sources) |x| for (r2.sources) |y| if (std.mem.eql(u8, x.url, y.url)) try testing.expectEqual(x.n, y.n);
+    var wiki = false;
+    for (t.list.items) |x| wiki = wiki or std.mem.eql(u8, x.domain, "en.wikipedia.org");
+    try testing.expect(wiki);
 
     const p = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/page")}));
-    try testing.expect(std.mem.startsWith(u8, p.text, "[3] A & B ("));
-    try testing.expect(std.mem.endsWith(u8, p.text, "Body text"));
+    try testing.expect(std.mem.startsWith(u8, p.text, "[3] A & B\n"));
+    try testing.expect(std.mem.indexOf(u8, p.text, "\nBody text\n") != null);
     try testing.expectEqualStrings("Read 127.0.0.1", p.summary);
     const d = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/doc.pdf")}));
     try testing.expect(std.mem.indexOf(u8, d.text, "Hello PDF world") != null);
@@ -112,7 +130,7 @@ test "addMcp: a fake server's tools registered, called and restarted through the
     try builtins.addMcp(&reg, a, &m);
     try testing.expectEqual(@as(usize, 5), reg.list.items.len);
     const t = reg.find("mcp__fk__echo").?;
-    try testing.expect(t.gated and t.untrusted);
+    try testing.expect(t.untrusted and !t.free);
     const env: tool.Env = .{ .io = testing.io };
     const r = try call(&reg, &env, a, "mcp__fk__echo", "{\"text\":\"yo\"}");
     try testing.expectEqualStrings("echo: yo (pinged)", r.text);

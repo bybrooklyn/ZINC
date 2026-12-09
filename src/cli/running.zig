@@ -123,6 +123,11 @@ pub fn pidPath(a: std.mem.Allocator, t: Target) []const u8 {
 /// A live `zn serve` process (not a zombie, not a reused pid).
 pub fn alive(pid: std.c.pid_t) bool {
     if (pid <= 0) return false;
+    const os = @import("../sys/os.zig");
+    if (os.darwin) { // no /proc: sysctl KERN_PROCARGS2
+        var b: [4096]u8 = undefined;
+        return isServe(os.procArgs(pid, &b) orelse return false);
+    }
     var p: [64]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&p, "/proc/{d}/cmdline", .{pid}, 0) catch return false;
     const fd = std.c.open(path, .{});

@@ -1,0 +1,148 @@
+#version 460
+// The DFlash2 block drafter's kernels (matvec.cu k_df_*; dflash.zig). The forward follows
+// llama.cpp's src/models/dflash.cpp and dflash2.cpp (MIT License, the ggml authors).
+#include "common.glsl"
+#include "exact.glsl"
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+// grouped conv over a block's rows, side `side` of a layer's pair: out[r][c] (+)= sum over taps
+// t <= r % B of (base[side][t][c] + dyn[r][side][t][c / group]) * x[r - t][c]
+#ifdef K_k_df_conv
+PC { ptr x, dyn, base, out_; uint H, group, K, B, n, side, ds, accum; } p;
+void main() {
+    uint i = GIDX, H = p.H;
+    if (i >= H * p.n) return;
+    uint r = i / H, c = i % H, G = H / p.group, g = c / p.group, pb = r % p.B;
+    F32 dr = F32(p.dyn + (uint64_t(r) * p.ds + p.side * p.K * G) * 4), base = F32(p.base), x = F32(p.x);
+    float acc = 0.f;
+    for (uint t = 0; t < p.K && t <= pb; t++) acc += (base.v[(p.side * p.K + t) * H + c] + dr.v[t * G + g]) * x.v[(r - t) * H + c];
+    F32 o = F32(p.out_);
+    if (p.accum != 0) o.v[i] += acc;
+    else o.v[i] = acc;
+}
+#endif
+
+// NeoX rope in place, a workgroup per (row, head) and a thread per pair; angle (pos0 + r) *
+// theta^(-2i / hd), its sine and cosine after a 2 pi reduction (GLSL's are good near 0 only)
+#ifdef K_k_df_rope
+PC { ptr x; uint stride, hd, pos0; float log_theta; } p;
+void main() {
+    uint r = BID.x, h = BID.y, i = TID.x, half_ = p.hd / 2;
+    if (i >= half_) return;
+    F32 v = F32(p.x + (uint64_t(r) * p.stride + h * p.hd) * 4);
+    float ang = float(p.pos0 + r) * exp(-float(2 * i) / float(p.hd) * p.log_theta);
+    float k = round(ang * 0.15915493667125702f);
+    precise float rh = ang - k * 6.25f; // exact for |k| < 2^19
+    vec2 rr = ddAdd(vec2(rh, 0.f), twoProd(-k, 0.03318530693650246f));
+    float red = rr.x + (rr.y - k * 2.430837753308879e-10f), s = sin(red), c = cos(red);
+    float a = v.v[i], b = v.v[i + half_];
+    v.v[i] = a * c - b * s;
+    v.v[i + half_] = a * s + b * c;
+}
+#endif
+
+// n rows of d floats (rows `stride` apart) into a ring of `slots` rows at (pos0 + r) % slots
+#ifdef K_k_df_ring
+PC { ptr src; uint stride; ptr ring; uint d, slots, pos0, n; } p;
+void main() {
+    uint i = GIDX;
+    if (i >= p.d * p.n) return;
+    uint r = i / p.d, j = i % p.d;
+    F32(p.ring + (uint64_t((p.pos0 + r) % p.slots) * p.d + j) * 4).v[0] = F32(p.src + (uint64_t(r) * p.stride + j) * 4).v[0];
+}
+#endif
+
+// block attention, hd threads (<= 128) per (block row r, query head h): the context at
+// positions lo..p-1 from the ring (with the window, past p + r - win), then the block's keys
+// 0..r (all B rows if not causal); scores in dynamic shared memory
+#ifdef K_k_df_attn
+PC { ptr q, kb, vb, kr, vr, out_; uint heads, kvh, hd, p, lo, slots, win, B, causal; float scale; } p;
+shared float sc[SMEM], qs[128], red[32];
+uint64_t keyAt(uint j, uint nc, uint c0, uint g, uint64_t ring, uint64_t blk) {
+    uint kvd = p.kvh * p.hd;
+    return j < nc ? ring + (uint64_t((c0 + j) % p.slots) * kvd + g * p.hd) * 4 : blk + (uint64_t(j - nc) * kvd + g * p.hd) * 4;
+}
+void main() {
+    uint r = BID.x, h = BID.y, t = TID.x, hd = p.hd, g = h / (p.heads / p.kvh);
+    uint64_t at = (uint64_t(r) * p.heads * hd + h * hd + t) * 4;
+    qs[t] = F32(p.q + at).v[0];
+    uint c0 = p.lo;
+    if (p.win > 0 && p.p + r + 1 > p.win && p.p + r + 1 - p.win > c0) c0 = p.p + r + 1 - p.win;
+    uint nc = p.p > c0 ? p.p - c0 : 0, nb = p.causal != 0 ? r + 1 : p.B, nk = nc + nb;
+    barrier();
+    float mx = NEG_INF;
+    for (uint j = t; j < nk; j += BDIM.x) {
+        F32 k = F32(keyAt(j, nc, c0, g, p.kr, p.kb));
+        float s = 0.f;
+        for (uint d = 0; d < hd; d++) s += qs[d] * k.v[d];
+        s *= p.scale;
+        sc[j] = s;
+        mx = max(mx, s);
+    }
+    mx = warpMax(mx);
+    if ((t & 31) == 0) red[t / 32] = mx;
+    barrier();
+    if (t == 0) {
+        float m = red[0];
+        for (uint w = 1; w < (BDIM.x + 31) / 32; w++) m = max(m, red[w]);
+        red[0] = m;
+    }
+    barrier();
+    mx = red[0];
+    float sum = 0.f;
+    for (uint j = t; j < nk; j += BDIM.x) {
+        float e = exp(sc[j] - mx);
+        sc[j] = e;
+        sum += e;
+    }
+    sum = blockSum(sum); // (its barriers: every sc[j] written)
+    float acc = 0.f;
+    for (uint j = 0; j < nk; j++) acc += sc[j] * F32(keyAt(j, nc, c0, g, p.vr, p.vb)).v[t];
+    F32(p.out_ + at).v[0] = acc / sum;
+}
+#endif
+
+// top K (<= 32) of each row of x [n][V] in nb chunks (grid nb x n, 256 threads): each thread
+// keeps the best K of its strided share, then the workgroup picks the chunk's K in K rounds;
+// ties to the lower id. vals/ids [n][nb][K]
+#ifdef K_k_df_topk
+PC { ptr x; uint V, K; ptr vals, ids; } p;
+shared float bv[256];
+shared uint bi[256], bt[256];
+bool better(float v, uint j, float w, uint i) { return v > w || (v == w && j < i); }
+void main() {
+    uint K = p.K, tid = TID.x;
+    float tv[32];
+    uint ti[32];
+    for (uint k = 0; k < K; k++) tv[k] = NEG_INF, ti[k] = 0xffffffffu;
+    uint nb = GDIM.x, chunk = (p.V + nb - 1) / nb, a = BID.x * chunk, b = min(p.V, a + chunk);
+    F32 row = F32(p.x + uint64_t(BID.y) * p.V * 4);
+    for (uint j = a + tid; j < b; j += BDIM.x) {
+        float v = row.v[j];
+        if (!better(v, j, tv[K - 1], ti[K - 1])) continue;
+        uint k = K - 1;
+        while (k > 0 && better(v, j, tv[k - 1], ti[k - 1])) {
+            tv[k] = tv[k - 1], ti[k] = ti[k - 1];
+            k--;
+        }
+        tv[k] = v, ti[k] = j;
+    }
+    uint head = 0; // the next of this thread's list not taken yet
+    for (uint k = 0; k < K; k++) {
+        bv[tid] = head < K ? tv[head] : NEG_INF;
+        bi[tid] = head < K ? ti[head] : 0xffffffffu;
+        bt[tid] = tid;
+        barrier();
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (tid < s && better(bv[tid + s], bi[tid + s], bv[tid], bi[tid]))
+                bv[tid] = bv[tid + s], bi[tid] = bi[tid + s], bt[tid] = bt[tid + s];
+            barrier();
+        }
+        uint64_t at = ((uint64_t(BID.y) * nb + BID.x) * K + k) * 4;
+        if (tid == 0) F32(p.vals + at).v[0] = bv[0], U32(p.ids + at).v[0] = bi[0];
+        if (bt[0] == tid) head++;
+        barrier();
+    }
+}
+#endif

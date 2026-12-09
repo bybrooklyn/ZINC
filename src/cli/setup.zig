@@ -118,9 +118,8 @@ fn runArgv(io: std.Io, argv: []const []const u8) !std.process.Child.Term {
 /// Run this zn binary with `args`; true on success, else says how it ended.
 pub fn runSelf(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.c.readlink("/proc/self/exe", &buf, buf.len);
     const argv = a.alloc([]const u8, args.len + 1) catch return false;
-    argv[0] = if (n > 0) buf[0..@intCast(n)] else "zn";
+    argv[0] = @import("../sys/os.zig").selfExe(&buf) orelse "zn";
     @memcpy(argv[1..], args);
     const term = runArgv(io, argv) catch |e| {
         out.print("zn: cannot run zn {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
@@ -267,7 +266,9 @@ pub fn execWeb(out: *std.Io.Writer) !void {
     try out.flush();
     const argv = [_:null]?[*:0]const u8{ "zn", "setup", "--web", null };
     const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
-    _ = std.c.execve("/proc/self/exe", &argv, envp);
+    const os = @import("../sys/os.zig");
+    var eb: [std.fs.max_path_bytes]u8 = undefined;
+    if (os.selfExe(&eb)) |exe| _ = std.c.execve(if (os.darwin) exe.ptr else "/proc/self/exe", &argv, envp);
     try out.writeAll("  could not start it; continuing here\n\n");
     try out.flush();
 }

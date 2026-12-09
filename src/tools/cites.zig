@@ -1,0 +1,241 @@
+//! A turn's sources: one [n] per page across its searches and fetches, keyed by canonical URL.
+const std = @import("std");
+
+pub const Source = struct {
+    n: usize = 0,
+    title: []const u8,
+    url: []const u8, // exactly as shown to the model (fetch_url's allow list matches it)
+    domain: []const u8 = "",
+    date: []const u8 = "", // published, YYYY-MM-DD when known
+};
+
+pub const Cites = struct {
+    base: usize = 1,
+    list: std.ArrayList(Source) = .empty,
+    keys: std.ArrayList([]const u8) = .empty,
+    /// The turn's searches (normalized) and the numbers each showed.
+    searches: std.ArrayList(Search) = .empty,
+
+    pub const Search = struct { query: []const u8, ns: []const usize };
+
+    /// `s` numbered: the page's earlier entry (title and date filled in if missing), else a new one.
+    pub fn add(c: *Cites, a: std.mem.Allocator, s: Source) !Source {
+        const k = try key(a, s.url);
+        for (c.keys.items, c.list.items) |x, *e| if (std.mem.eql(u8, x, k)) {
+            if (e.title.len == 0 or std.mem.eql(u8, e.title, e.url)) e.title = s.title;
+            if (e.date.len == 0) e.date = s.date;
+            return e.*;
+        };
+        var n = s;
+        n.n = c.next();
+        if (n.domain.len == 0) n.domain = domain(s.url);
+        try c.list.append(a, n);
+        try c.keys.append(a, k);
+        return n;
+    }
+
+    pub const Merged = struct { text: []const u8, preview: []const u8, sources: []Source };
+
+    /// A call's own numbers (it numbers alone, so calls can run at once) made the turn's, on
+    /// the loop's thread in call order: a known page keeps its number, a new one takes the
+    /// next. The "[n] " opening a source's line in `text`, and "[n]" in `preview`, follow.
+    /// Sources keep the URL the call showed (the fetch allow list matches it).
+    pub fn merge(c: *Cites, a: std.mem.Allocator, text: []const u8, preview: []const u8, sources: []const Source, search: []const u8) !Merged {
+        const out = try a.alloc(Source, sources.len);
+        const from = try a.alloc(usize, sources.len);
+        for (sources, out, from) |s, *o, *f| {
+            const g = try c.add(a, s);
+            f.* = s.n;
+            o.* = s;
+            o.n = g.n;
+            if (o.domain.len == 0) o.domain = g.domain;
+            if (o.date.len == 0) o.date = g.date;
+        }
+        if (search.len > 0) {
+            const ns = try a.alloc(usize, out.len);
+            for (out, ns) |s, *n| n.* = s.n;
+            try c.searched(a, search, ns);
+        }
+        return .{ .text = try renumber(a, text, from, out, true), .preview = try renumber(a, preview, from, out, false), .sources = out };
+    }
+
+    pub fn next(c: *const Cites) usize {
+        var n = c.base;
+        for (c.list.items) |s| n = @max(n, s.n + 1);
+        return n;
+    }
+
+    /// The numbers an identical earlier search showed.
+    pub fn repeated(c: *const Cites, query: []const u8) ?[]const usize {
+        var b: [512]u8 = undefined;
+        const q = norm(&b, query);
+        for (c.searches.items) |s| if (std.mem.eql(u8, s.query, q)) return s.ns;
+        return null;
+    }
+
+    pub fn searched(c: *Cites, a: std.mem.Allocator, query: []const u8, ns: []const usize) !void {
+        var b: [512]u8 = undefined;
+        try c.searches.append(a, .{ .query = try a.dupe(u8, norm(&b, query)), .ns = try a.dupe(usize, ns) });
+    }
+
+    /// The last search's query: what fetch_url looks for when not told.
+    pub fn lastQuery(c: *const Cites) []const u8 {
+        return if (c.searches.items.len > 0) c.searches.items[c.searches.items.len - 1].query else "";
+    }
+};
+
+/// `s` with "[from[i]]" as "[to[i].n]": in `lines` mode only a "[k] " that opens a line,
+/// once per source (the tool's own markers, not page text), else every one.
+fn renumber(a: std.mem.Allocator, s: []const u8, from: []const usize, to: []const Source, lines: bool) ![]const u8 {
+    for (from, to) |f, t| {
+        if (f != t.n) break;
+    } else return s;
+    const done = try a.alloc(bool, from.len);
+    @memset(done, false);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '[' and (!lines or i == 0 or s[i - 1] == '\n')) if (std.mem.indexOfScalarPos(u8, s[0..@min(s.len, i + 8)], i, ']')) |e| {
+            const k = std.fmt.parseInt(usize, s[i + 1 .. e], 10) catch 0;
+            const spaced = e + 1 < s.len and s[e + 1] == ' ';
+            const hit: ?usize = for (from, done, 0..) |f, d, j| {
+                if (k > 0 and f == k and !d and (spaced or !lines)) break j;
+            } else null;
+            if (hit) |j| {
+                try out.print(a, "[{d}]", .{to[j].n});
+                done[j] = lines;
+                i = e + 1;
+            } else {
+                try out.append(a, s[i]);
+                i += 1;
+            }
+            continue;
+        };
+        try out.append(a, s[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+/// Lower case, single spaces.
+fn norm(buf: []u8, s: []const u8) []const u8 {
+    var n: usize = 0;
+    var it = std.mem.tokenizeAny(u8, s, " \t\r\n");
+    while (it.next()) |w| {
+        if (n + w.len + 1 > buf.len) break;
+        if (n > 0) {
+            buf[n] = ' ';
+            n += 1;
+        }
+        for (w, buf[n..][0..w.len]) |ch, *o| o.* = std.ascii.toLower(ch);
+        n += w.len;
+    }
+    return buf[0..n];
+}
+
+/// The host without "www.".
+pub fn domain(url: []const u8) []const u8 {
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    const end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+    var h = after[0..end];
+    if (std.mem.lastIndexOfScalar(u8, h, '@')) |at| h = h[at + 1 ..];
+    if (h.len > 0 and h[0] == '[') {
+        if (std.mem.indexOfScalar(u8, h, ']')) |e| h = h[0 .. e + 1];
+    } else if (std.mem.indexOfScalar(u8, h, ':')) |c| h = h[0..c];
+    return if (std.ascii.startsWithIgnoreCase(h, "www.")) h[4..] else h;
+}
+
+const tracking = [_][]const u8{ "utm_", "fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "spm" };
+
+/// The dedupe key: no scheme, lower-case host without www., no fragment, no tracking
+/// parameters, no trailing slash, arXiv /pdf/ and versions folded into /abs/.
+pub fn key(a: std.mem.Allocator, url: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const d = domain(url);
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    const hend = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+    var hp = after[0..hend]; // host and port
+    if (std.mem.lastIndexOfScalar(u8, hp, '@')) |at| hp = hp[at + 1 ..];
+    if (std.ascii.startsWithIgnoreCase(hp, "www.")) hp = hp[4..];
+    for (hp) |ch| try out.append(a, std.ascii.toLower(ch));
+    const rest = after[hend..];
+    const no_frag = rest[0 .. std.mem.indexOfScalar(u8, rest, '#') orelse rest.len];
+    const qi = std.mem.indexOfScalar(u8, no_frag, '?') orelse no_frag.len;
+    var path = std.mem.trimEnd(u8, no_frag[0..qi], "/");
+    if (std.ascii.eqlIgnoreCase(d, "arxiv.org")) path = try arxiv(a, path);
+    try out.appendSlice(a, path);
+    var sep: u8 = '?';
+    var it = std.mem.splitScalar(u8, if (qi < no_frag.len) no_frag[qi + 1 ..] else "", '&');
+    while (it.next()) |p| {
+        if (p.len == 0) continue;
+        const name = p[0 .. std.mem.indexOfScalar(u8, p, '=') orelse p.len];
+        const drop = for (tracking) |t| (if (if (t[t.len - 1] == '_') std.mem.startsWith(u8, name, t) else std.mem.eql(u8, name, t)) break true) else false;
+        if (drop) continue;
+        try out.append(a, sep);
+        try out.appendSlice(a, p);
+        sep = '&';
+    }
+    return out.items;
+}
+
+/// /pdf/2612.11711v2 and /html/2612.11711v1 -> /abs/2612.11711
+fn arxiv(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    for ([_][]const u8{ "/abs/", "/pdf/", "/html/" }) |p| if (std.mem.startsWith(u8, path, p)) {
+        var id = path[p.len..];
+        if (std.mem.endsWith(u8, id, ".pdf")) id = id[0 .. id.len - 4];
+        if (std.mem.lastIndexOfScalar(u8, id, 'v')) |v| if (v > 0 and v + 1 < id.len and std.ascii.isDigit(id[v - 1]) and allDigits(id[v + 1 ..])) {
+            id = id[0..v];
+        };
+        return std.fmt.allocPrint(a, "/abs/{s}", .{id});
+    };
+    return path;
+}
+
+fn allDigits(s: []const u8) bool {
+    for (s) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return s.len > 0;
+}
+
+test "one number per page across calls; tracking and arXiv versions folded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cites = .{};
+    const x = try c.add(a, .{ .title = "A", .url = "https://www.Example.com/post/?utm_source=x#top" });
+    const y = try c.add(a, .{ .title = "B", .url = "http://example.com/post" });
+    const z = try c.add(a, .{ .title = "P", .url = "https://arxiv.org/pdf/2612.11711v2" });
+    const w = try c.add(a, .{ .title = "P2", .url = "https://arxiv.org/abs/2612.11711", .date = "2026-12-07" });
+    try std.testing.expectEqual(@as(usize, 1), x.n);
+    try std.testing.expectEqual(@as(usize, 1), y.n);
+    try std.testing.expectEqualStrings("https://www.Example.com/post/?utm_source=x#top", y.url); // the first URL stays
+    try std.testing.expectEqualStrings("Example.com", x.domain);
+    try std.testing.expectEqual(@as(usize, 2), z.n);
+    try std.testing.expectEqual(@as(usize, 2), w.n);
+    try std.testing.expectEqualStrings("2026-12-07", c.list.items[1].date);
+    try std.testing.expectEqual(@as(usize, 3), c.next());
+    try std.testing.expectEqualStrings("example.com/a?id=3", try key(a, "https://example.com/a/?id=3&utm_medium=m&ref=hn"));
+    try c.searched(a, "Newest  LLM research", &.{ 1, 2 });
+    try std.testing.expectEqual(@as(usize, 2), c.repeated("newest llm RESEARCH").?.len);
+    try std.testing.expect(c.repeated("other") == null);
+    try std.testing.expectEqualStrings("newest llm research", c.lastQuery());
+    try std.testing.expectEqualStrings("host.org", domain("https://user@host.org:8080/x"));
+}
+
+test "merge: a call's own numbers become the turn's; only its markers follow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cites = .{};
+    _ = try c.merge(a, "[1] A\n", "[1] A", &.{.{ .n = 1, .title = "A", .url = "https://a.org/" }}, "Q one");
+    // the next call numbered from 2 alone: B is new, A is known
+    const m = try c.merge(a, "Results\n\n[2] B\nhttps://b.org/\n[3] A again\nhttps://www.a.org\n[3] stays, see [2]\n", "[2] B (b.org) \u{b7} [3] A (a.org)", &.{
+        .{ .n = 2, .title = "B", .url = "https://b.org/" },
+        .{ .n = 3, .title = "A", .url = "https://www.a.org" },
+    }, "");
+    try std.testing.expectEqualStrings("Results\n\n[2] B\nhttps://b.org/\n[1] A again\nhttps://www.a.org\n[3] stays, see [2]\n", m.text);
+    try std.testing.expectEqualStrings("[2] B (b.org) \u{b7} [1] A (a.org)", m.preview);
+    try std.testing.expectEqual(@as(usize, 1), m.sources[1].n);
+    try std.testing.expectEqualStrings("https://www.a.org", m.sources[1].url); // as shown
+    try std.testing.expectEqual(@as(usize, 3), c.next());
+    try std.testing.expectEqualStrings("q one", c.lastQuery());
+}

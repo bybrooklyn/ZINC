@@ -249,7 +249,7 @@ with and without the flag).
 
 Open: `kld` numbers for `--ple-q8` and for q8r64 against
 bf16 on the real model are still to be measured. Found on the way: at width 128 the GPU expert
-cache's 66-byte rows misalign `k_xc_mv`'s 8-byte loads. This does not affect the real model.
+former GPU expert cache's 66-byte rows misalign its 8-byte loads. This does not affect the real model.
 
 ## Stage 3: today's formats, download, signing, publishing (built)
 

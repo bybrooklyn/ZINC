@@ -26,9 +26,7 @@ You are a coding agent working in a Python repository. Keep changes small and ru
 <|im_start|>user
 The invoice totals are off by a cent sometimes. Can you find out why and fix it?<|im_end|>
 <|im_start|>assistant
-<think>
-Rounding issues with money usually come from floats. I should find where totals are computed.
-</think>I'll start by finding where invoice totals are computed.<tool_call>
+<think>Rounding issues with money usually come from floats. I should find where totals are computed.</think>I'll start by finding where invoice totals are computed.<tool_call>
 <function=grep>
 <parameter=pattern>
 def (total|subtotal)
@@ -43,9 +41,7 @@ billing/invoice.py:41:    def subtotal(self):
 billing/invoice.py:47:    def total(self):
 <|im_end|>
 <|im_start|>assistant
-<think>
-Two functions in one file. Read the region around them.
-</think><tool_call>
+<think>Two functions in one file. Read the region around them.</think><tool_call>
 <function=read_file>
 <parameter=path>
 billing/invoice.py
@@ -80,9 +76,7 @@ billing/invoice.py
 48          return round(self.subtotal() + self.tax(), 2)
 <|im_end|>
 <|im_start|>assistant
-<think>
-unit_price is probably a float, and the rounding happens only once at the end, on a binary float. 0.1 + 0.2 style errors plus round-half-even on floats would give one-cent differences. Check how prices are parsed.
-</think><tool_call>
+<think>unit_price is probably a float, and the rounding happens only once at the end, on a binary float. 0.1 + 0.2 style errors plus round-half-even on floats would give one-cent differences. Check how prices are parsed.</think><tool_call>
 <function=grep>
 <parameter=pattern>
 unit_price=
@@ -96,9 +90,7 @@ billing/
 billing/importer.py:22:        unit_price=float(row["price"]),
 <|im_end|>
 <|im_start|>assistant
-<think>
-Confirmed: floats. Switch to Decimal at import and quantize tax per invoice with ROUND_HALF_UP, which is what accountants expect.
-</think>Prices are parsed as floats, so sums pick up binary rounding error and the final `round` is applied to an inexact value. I'll switch to `Decimal`.<tool_call>
+<think>Confirmed: floats. Switch to Decimal at import and quantize tax per invoice with ROUND_HALF_UP, which is what accountants expect.</think>Prices are parsed as floats, so sums pick up binary rounding error and the final `round` is applied to an inexact value. I'll switch to `Decimal`.<tool_call>
 <function=edit_file>
 <parameter=path>
 billing/importer.py
@@ -115,7 +107,7 @@ billing/importer.py
 ok
 <|im_end|>
 <|im_start|>assistant
-<tool_call>
+<think></think><tool_call>
 <function=edit_file>
 <parameter=path>
 billing/invoice.py
@@ -136,7 +128,7 @@ billing/invoice.py
 ok
 <|im_end|>
 <|im_start|>assistant
-<tool_call>
+<think></think><tool_call>
 <function=run>
 <parameter=command>
 python -m pytest -q tests/test_invoice.py
@@ -152,9 +144,7 @@ FAILED tests/test_invoice.py::test_tax_rate_from_config - TypeError: unsupported
 1 failed, 5 passed in 0.31s
 <|im_end|>
 <|im_start|>assistant
-<think>
-tax_rate comes from config as a float. Convert it in __init__ via str to avoid carrying the float error into Decimal.
-</think><tool_call>
+<think>tax_rate comes from config as a float. Convert it in __init__ via str to avoid carrying the float error into Decimal.</think><tool_call>
 <function=edit_file>
 <parameter=path>
 billing/invoice.py
@@ -171,7 +161,7 @@ billing/invoice.py
 ok
 <|im_end|>
 <|im_start|>assistant
-<tool_call>
+<think></think><tool_call>
 <function=run>
 <parameter=command>
 python -m pytest -q

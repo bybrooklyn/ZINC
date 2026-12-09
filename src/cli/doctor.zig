@@ -17,6 +17,7 @@ const bpx = @import("../engine/bpx.zig");
 const sandbox = @import("../tools/sandbox.zig");
 
 const GiB = 1 << 30;
+const mac = @import("../sys/os.zig").darwin;
 
 fn gib(b: u64) f64 {
     return @as(f64, @floatFromInt(b)) / GiB;
@@ -80,7 +81,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     preflight.probeBasic(io, &pf);
 
     try r.section("Machine");
-    if (@import("../sys/os.zig").darwin) try @import("doctor_mac.zig").machine(&r) else {
+    if (mac) try @import("doctor_mac.zig").machine(&r) else {
         try cpu(io, a, &r, &pf);
         try memory(&r, &pf);
         try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
@@ -96,13 +97,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     try r.section("Config");
     try savedConfig(io, a, &r, home, data);
     try r.section("Tools");
-    if (sandbox.check(a, io)) |why| {
+    if (mac) {
+        try r.line(.info, "run_code", "the code tool is off on macOS: its sandbox is bubblewrap, which is Linux only", .{});
+    } else if (sandbox.check(a, io)) |why| {
         try r.line(.warn, "run_code", "{s}: the code tool is off", .{why});
         try r.fix("install bubblewrap (pacman -S bubblewrap, apt install bubblewrap) and allow user namespaces", .{});
     } else try r.line(.ok, "run_code", "bubblewrap sandbox works (no network, workspace only)", .{});
 
     try out.print("\n{d} blocking, {d} warnings\n", .{ r.blocks, r.warns });
-    if (r.blocks > 0) try out.writeAll("Fix the FAIL lines first; `zn setup` does the downloads and the experts file.\n");
+    if (r.blocks > 0) try out.writeAll(if (mac) "Fix the FAIL lines first; on a Mac the model comes from a Linux box (docs/32 §6).\n" else "Fix the FAIL lines first; `zn setup` does the downloads and the experts file.\n");
     try out.flush();
     return if (r.blocks > 0) @backingInt(config.ExitCode.refused_resource) else 0;
 }
@@ -146,9 +149,11 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
 fn gpu(r: *Report, pf: *const preflight.Result) !void {
     var vb: [16]u8 = undefined;
     const drv = chk.cudaVersion(&vb, pf.cuda.driver_version);
+    const vk = try vulkan(r, pf.cuda.gpu_available);
     if (!pf.cuda.gpu_available) {
-        try r.line(.warn, "GPU", "no CUDA GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
-        try r.fix("an NVIDIA GPU with compute 6.1+ (GTX 10-series or newer) and its driver (libcuda.so.1) speeds up decode and prefill", .{});
+        if (vk) return;
+        try r.line(.warn, "GPU", "no CUDA or Vulkan GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
+        try r.fix("an NVIDIA GPU with compute 6.1+ and its driver (libcuda.so.1), or an AMD or Intel GPU with a Vulkan 1.2 driver, speeds up decode and prefill", .{});
         return;
     }
     const cc = pf.cuda.cc_major * 10 + pf.cuda.cc_minor;
@@ -164,6 +169,19 @@ fn gpu(r: *Report, pf: *const preflight.Result) !void {
     if (k != .none and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
 }
 
+/// The first Vulkan GPU, as the Vulkan backend sees it; false if none (or on a Mac).
+fn vulkan(r: *Report, cuda: bool) !bool {
+    if (builtin.os.tag.isDarwin()) return false;
+    const V = @import("../gpu/vulkan.zig").Backend;
+    if (!V.init(0)) return false;
+    var buf: [640]u8 = undefined;
+    const m = V.memInfo() orelse return false;
+    const used = if (std.c.getenv("ZINC_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "vulkan") else !cuda;
+    try r.line(.ok, "Vulkan", "{s}; {d:.1} of {d:.1} GiB free{s}", .{ V.describe(&buf), gib(m.free), gib(m.total), if (used) " (in use)" else " (ZINC_GPU=vulkan uses it)" });
+    if (V.info()) |d| if (!d.has_int8_dot) try r.line(.warn, "Vulkan", "no int8 dot product: the int8 kernels take the slower path", .{});
+    return true;
+}
+
 fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8) !void {
     const models = std.fs.path.dirname(raw) orelse raw; // +m here covers raw/, experts and MTP
     const at = fsinfo.existing(raw);
@@ -172,8 +190,9 @@ fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: 
         return;
     };
     const fs = chk.fsName(st.magic);
-    const need: u64 = if (size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null) 125 * GiB else 0;
-    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) " (the checkpoint and experts need ~120 GiB)" else "" });
+    const none = size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null;
+    const need: u64 = if (!none) 0 else if (mac) 30 * GiB else 125 * GiB;
+    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) (if (mac) " (a ZIR package needs ~25-30 GiB)" else " (the checkpoint and experts need ~120 GiB)") else "" });
     if (st.magic != fsinfo.btrfs_magic) return;
     const mi = readAll(io, a, "/proc/self/mountinfo", 1 << 20) orelse return;
     const m = chk.mountFor(mi, at) orelse return;
@@ -202,7 +221,11 @@ fn files(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Report, d
         const cfg_raw = readAll(io, a, try std.fmt.allocPrint(a, "{s}/config.json", .{dir}), 1 << 20);
         const idx = readAll(io, a, try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir}), 64 << 20);
         const single = size(io, try std.fmt.allocPrint(a, "{s}/model.safetensors", .{dir})) != null;
-        if (cfg_raw == null or (idx == null and !single)) {
+        if ((cfg_raw == null or (idx == null and !single)) and mac) {
+            try r.line(.block, "model", "none in {s}: a Mac runs a ZIR package (~25-30 GiB), not the 104 GiB checkpoint", .{dir});
+            try r.fix("build it on a Linux box (docs/32 §6), copy it here, then zn doctor --model DIR", .{});
+            return;
+        } else if (cfg_raw == null or (idx == null and !single)) {
             try r.line(.block, "checkpoint", "not downloaded in {s} (~104 GiB)", .{dir});
             try r.fix("zn setup   (or: zn pull --run)", .{});
         } else {

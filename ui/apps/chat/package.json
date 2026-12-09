@@ -10,7 +10,8 @@
 		"dead": "bun scripts/dead-files.ts --exports",
 		"dev": "vite dev",
 		"mock": "bun mock/server.ts",
-		"prepare": "svelte-kit sync || echo ''"
+		"prepare": "svelte-kit sync || echo ''",
+		"test": "bun test"
 	},
 	"devDependencies": {
 		"@ggml-org/llama-brand": "0.1.0",

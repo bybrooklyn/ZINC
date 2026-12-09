@@ -38,6 +38,22 @@ pub fn parse(a: std.mem.Allocator, body: []const u8) !Manifest {
     return m;
 }
 
+/// What `zn eval fetch` downloads. The manifest may come from the current directory
+/// (`evals/`): its files stay under DIR/data, its URLs are https (curl gets them as
+/// arguments) and its hashes are hashes.
+pub fn safe(d: Dataset) bool {
+    if (d.file.len == 0 or d.file[0] == '/' or !std.mem.startsWith(u8, d.url, "https://")) return false;
+    if (d.sha256.len != 64) return false;
+    for (d.sha256) |c| if (!std.ascii.isHex(c)) return false;
+    var it = std.mem.splitScalar(u8, d.file, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or part[0] == '.') return false;
+        for (part) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
+    }
+    for (d.url) |c| if (c <= ' ' or c == 0x7f) return false;
+    return true;
+}
+
 pub fn load(io: std.Io, a: std.mem.Allocator, file: []const u8) !Manifest {
     return parse(a, try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20)));
 }
@@ -101,6 +117,26 @@ test "manifest: parse, lookups, sha256" {
     try t.expectEqual(State.missing, check(t.io, "/nonexistent/zz", m.dataset("x").?));
 }
 
+test "manifest: fetch takes files under data/, https URLs and real hashes only" {
+    const h = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    const ok: Dataset = .{ .name = "x", .file = "bfcl/answers/a.json", .sha256 = h, .url = "https://h/x" };
+    try t.expect(safe(ok));
+    // an evals/manifest.json in the current directory must not write ~/.bashrc
+    for ([_][]const u8{ "../../.bashrc", "/etc/x", "a/../../b", "a//b", ".hidden", "a/.." }) |f| {
+        var d = ok;
+        d.file = f;
+        try t.expect(!safe(d));
+    }
+    for ([_][]const u8{ "http://h/x", "file:///etc/passwd", "-o/tmp/x", "https://h/x -o y" }) |u| {
+        var d = ok;
+        d.url = u;
+        try t.expect(!safe(d));
+    }
+    var d = ok;
+    d.sha256 = "x";
+    try t.expect(!safe(d));
+}
+
 test "manifest: the checked-in evals/manifest.json parses and is complete" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -110,11 +146,7 @@ test "manifest: the checked-in evals/manifest.json parses and is complete" {
         else => return e,
     };
     try t.expect(m.seed != 0);
-    for (m.datasets) |d| {
-        try t.expectEqual(@as(usize, 64), d.sha256.len);
-        try t.expect(std.mem.startsWith(u8, d.url, "https://"));
-        try t.expect(std.mem.indexOf(u8, d.file, "..") == null and d.file[0] != '/');
-    }
+    for (m.datasets) |d| try t.expect(safe(d));
     var it = m.suites.map.iterator();
     while (it.next()) |e| if (e.value_ptr.data.len > 0) try t.expect(m.dataset(e.value_ptr.data) != null);
     for (m.kl.domains) |d| {

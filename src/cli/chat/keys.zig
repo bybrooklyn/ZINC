@@ -144,6 +144,9 @@ pub const Parser = struct {
         // a modifier (";5" Ctrl, ";3" Alt) turns arrows into word jumps
         const mod = std.mem.indexOfScalar(u8, params, ';') != null and
             (std.mem.endsWith(u8, params, "5") or std.mem.endsWith(u8, params, "3"));
+        // Shift/Ctrl+Enter: CSI 13;2u (kitty, foot, wezterm), CSI 27;2;13~ (xterm modifyOtherKeys)
+        if (b == 'u' and std.mem.startsWith(u8, params, "13;")) return .newline;
+        if (b == '~' and std.mem.startsWith(u8, params, "27;") and std.mem.endsWith(u8, params, ";13")) return .newline;
         return switch (b) {
             'A' => .up,
             'B' => .down,
@@ -184,6 +187,10 @@ test "escape sequences, UTF-8 and paste marks" {
     try std.testing.expectEqual(want.len, ks.len);
     for (want, ks) |w, k| try std.testing.expectEqual(w, std.meta.activeTag(k));
     try std.testing.expectEqualStrings("é", ks[6].bytes());
+    // Shift+Enter in its two encodings is a new line, not a send
+    const se = keysOf("\x1b[13;2u\x1b[27;2;13~\r", &buf);
+    try std.testing.expectEqual(@as(usize, 3), se.len);
+    try std.testing.expect(se[0] == .newline and se[1] == .newline and se[2] == .enter);
     var p: Parser = .{};
     try std.testing.expect(p.feed(0x1b) == null);
     p.timeout();

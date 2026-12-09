@@ -24,7 +24,7 @@ pub var grow_step: usize = 256 << 20;
 /// Layers and slots a layer for a budget: placement's rule (tests and other policies swap it).
 pub var policy: *const fn (placement.Sizes, u64, placement.Want) placement.Split = placement.split;
 const nbuf = 8; // pinned staging slots
-const none = std.math.maxInt(u64);
+pub const none = std.math.maxInt(u64);
 const MiB = 1 << 20;
 
 /// The adapter the OOM hook shrinks (serve has one).
@@ -46,12 +46,14 @@ pub const Adapt = struct {
     z: placement.Sizes,
     w: placement.Want,
     nres: usize, // layers [0, nres) resident
-    max_layers: usize, // the leading layers that can be (4-bit rows)
+    max_layers: usize, // the leading layers that can be (up to 4-bit formats)
     ctl: vram.Ctl,
     budget: std.atomic.Value(u64) = .init(none),
     held: std.atomic.Value(u64) = .init(0),
     free: std.atomic.Value(u64) = .init(0),
-    ceiling: std.atomic.Value(u64) = .init(none),
+    ceiling: std.atomic.Value(u64) = .init(none), // what the controller sees: `cap`, or 0 while released
+    cap: std.atomic.Value(u64) = .init(none), // the admin cap's room (setCap)
+    released: std.atomic.Value(bool) = .init(false), // idle or paused (gov/idle.zig)
     busy: std.atomic.Value(bool) = .init(false),
     refused: std.atomic.Value(bool) = .init(false),
     mu: std.atomic.Mutex = .unlocked,
@@ -98,7 +100,20 @@ pub const Adapt = struct {
     /// The admin `vram` cap (bytes of VRAM for all of zn, 0: none) bounds what this holds.
     pub fn setCap(a: *Adapt, cap: u64) void {
         const room = if (cap == 0) none else if (placement.current) |p| placement.adaptRoom(p, cap) else cap;
-        a.ceiling.store(room, .monotonic);
+        a.cap.store(room, .monotonic);
+        if (!a.released.load(.acquire)) a.ceiling.store(room, .monotonic);
+    }
+
+    /// Idle release: the controller sees no room, so it gives the VRAM back.
+    pub fn release(a: *Adapt) void {
+        a.released.store(true, .release);
+        a.ceiling.store(0, .monotonic);
+    }
+
+    /// Wake: the cap as it is now (an admin setCap while released counts).
+    pub fn restore(a: *Adapt) void {
+        a.released.store(false, .release);
+        a.ceiling.store(a.cap.load(.monotonic), .monotonic);
     }
 
     /// Ask for a budget directly (tests, bench).
@@ -218,7 +233,7 @@ pub const Adapt = struct {
             for (0..k) |i| {
                 const e = s.next + i;
                 const buf = a.sbuf[i * x.slot_bytes ..][0..x.slot_bytes];
-                x.convert(&bp.gu[e], &bp.dn[e], buf);
+                x.stage(&bp.gu[e], &bp.dn[e], buf);
                 B.upload(s.p + e * x.slot_bytes, buf, x.gpu.stream) catch {
                     a.refuse();
                     return;

@@ -6,6 +6,9 @@
 //! each chunk's new K/V rows go up into a device copy held for the prefill, and the output
 //! stays in VRAM for the o projection. ZINC_PF_ATTN=0 keeps attention on the CPU. While
 //! more of a prompt follows (State.pf_ahead) the copy is kept for the next call (take).
+//! Short of VRAM for every layer's K/V (long contexts), fewer slots hold them: a layer whose
+//! slot holds another's sends its rows up again (~2 KB a context token), still far cheaper
+//! than the CPU's attention.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -22,8 +25,10 @@ pub const PfAttn = struct {
     gpa: std.mem.Allocator,
     gpu: *Gpu,
     lix: []i32, // model layer -> attention layer, or -1
-    kv: []Ptr, // K then V of each attention layer, [cap][kv_dim] BF16
-    have: []usize, // rows up, each layer
+    kv: []Ptr, // K then V of each slot, [cap][kv_dim] BF16
+    have: []usize, // rows up, each slot
+    held: []i32, // the attention layer each slot holds, or -1 (layer ix in slot ix % slots)
+    slots: usize,
     cap: usize, // tokens of context
     n_cap: usize, // tokens a chunk
     qd: Ptr = 0, // [n][q_dim] queries, then [n][q_dim] gates
@@ -58,13 +63,22 @@ pub const PfAttn = struct {
     pub var calls: usize = 0;
     /// Prompts shorter than this attend on the CPU (no device K/V to set up; tests lower it).
     pub var min_tokens: usize = 64;
+    /// At most this many K/V slots (tests: layers taking turns).
+    pub var max_slots: ?usize = null;
+    /// Slots that took another layer's rows (tests check the turns happened).
+    pub var refills: usize = 0;
 
-    /// Bytes for `cap` tokens of context in chunks of `n` (what init asks for).
+    /// Bytes for `cap` tokens of context in chunks of `n`, every layer's K/V resident.
     pub fn bytes(c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
+        return slotBytes(c, n_attn, n_attn, cap, n);
+    }
+
+    /// bytes with `slots` layers' K/V resident (each layer's group keys always).
+    pub fn slotBytes(c: *const Config, slots: usize, n_attn: usize, cap: usize, n: usize) u64 {
         const kvd = c.num_kv_heads * c.head_dim;
         const idn = (c.idx_heads + 1) * c.idx_head_dim;
         const keys = n_attn * (cap / c.idx_group) * c.idx_head_dim * 4;
-        return n_attn * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim + 4 * idn) + 4 * c.head_dim + keys + scoreBytes(cap / c.idx_group, n);
+        return slots * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim + 4 * idn) + 4 * c.head_dim + keys + scoreBytes(cap / c.idx_group, n);
     }
 
     /// The score buffer: up to 32 MB, a row of ng groups a token.
@@ -79,19 +93,27 @@ pub const PfAttn = struct {
     /// For contexts up to `cap` tokens in chunks of up to `n`; null when off, the shape is
     /// not the kernel's, or VRAM is short (the CPU attends).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, cap: usize, n: usize) !?*PfAttn {
+        return initLeaving(gpa, gpu, c, cap, n, 0);
+    }
+
+    /// init that leaves `leave` bytes free beside its reserve (the expert ring's least), with
+    /// as many K/V slots as fit (one at least).
+    pub fn initLeaving(gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, cap: usize, n: usize, leave: u64) !?*PfAttn {
         if (std.c.getenv("ZINC_PF_ATTN")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return null;
         const rep = c.num_heads / @max(1, c.num_kv_heads);
         if (c.head_dim % 32 != 0 or c.head_dim > 256 or rep * 32 > 256 or c.num_heads % c.num_kv_heads != 0) return null;
         var n_attn: usize = 0;
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
         if (n_attn == 0) return null;
-        const need = bytes(c, n_attn, cap, n);
-        if (need + reserve > gpu.freeVram()) {
-            diag.set("prefill attention wants {d} MB of VRAM, {d} MB free", .{ need >> 20, gpu.freeVram() >> 20 });
+        const free = gpu.freeVram();
+        var slots = @min(n_attn, max_slots orelse n_attn);
+        while (slots > 0 and slotBytes(c, slots, n_attn, cap, n) + reserve + leave > free) slots -= 1;
+        if (slots == 0) {
+            diag.set("prefill attention wants {d} MB of VRAM, {d} MB free", .{ slotBytes(c, 1, n_attn, cap, n) >> 20, free >> 20 });
             return null;
         }
         const x = try gpa.create(PfAttn);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group), .ih = @intCast(c.idx_heads), .D = @intCast(c.idx_head_dim) };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .held = &.{}, .slots = slots, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group), .ih = @intCast(c.idx_heads), .D = @intCast(c.idx_head_dim) };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, c.layer_kinds.len);
         var i: i32 = 0;
@@ -99,10 +121,12 @@ pub const PfAttn = struct {
             l.* = if (k == .indexed_attention) i else -1;
             i += @intFromBool(k == .indexed_attention);
         }
-        x.kv = try gpa.alloc(Ptr, 2 * n_attn);
+        x.kv = try gpa.alloc(Ptr, 2 * slots);
         @memset(x.kv, 0);
-        x.have = try gpa.alloc(usize, n_attn);
+        x.have = try gpa.alloc(usize, slots);
         @memset(x.have, 0);
+        x.held = try gpa.alloc(i32, slots);
+        @memset(x.held, -1);
         x.last = try gpa.alloc(u8, n_attn * 4 * c.num_kv_heads * c.head_dim);
         const rb = cap * c.num_kv_heads * c.head_dim * 2;
         for (x.kv) |*p| p.* = try B.alloc(rb);
@@ -146,6 +170,7 @@ pub const PfAttn = struct {
         x.gpa.free(x.lix);
         x.gpa.free(x.kv);
         x.gpa.free(x.have);
+        x.gpa.free(x.held);
         x.gpa.free(x.last);
         x.gpa.destroy(x);
     }
@@ -155,7 +180,7 @@ pub const PfAttn = struct {
 
     /// slot's copy if it is st's and holds what it needs, else a new one (or null, as init).
     /// Rows past p0, or whose last row changed (a rewind), go up again.
-    pub fn take(slot: *?*PfAttn, gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, st: *const anyopaque, layers: anytype, p0: usize, cap: usize, n: usize) !?*PfAttn {
+    pub fn take(slot: *?*PfAttn, gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, st: *const anyopaque, layers: anytype, p0: usize, cap: usize, n: usize, leave: u64) !?*PfAttn {
         if (slot.*) |x| {
             if (x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu) {
                 x.check(layers, p0);
@@ -165,7 +190,7 @@ pub const PfAttn = struct {
             x.deinit();
             slot.* = null;
         }
-        const x = try init(gpa, gpu, c, cap, n) orelse return null;
+        const x = try initLeaving(gpa, gpu, c, cap, n, leave) orelse return null;
         x.owner = st;
         slot.* = x;
         return x;
@@ -174,7 +199,9 @@ pub const PfAttn = struct {
     fn check(x: *PfAttn, layers: anytype, p0: usize) void {
         for (x.lix, 0..) |ix_, li| if (ix_ >= 0) {
             const ix: usize = @intCast(ix_);
-            const h = x.have[ix];
+            const s = ix % x.slots;
+            if (x.held[s] != ix_) continue;
+            const h = x.have[s];
             if (h == 0) continue;
             const as = &layers[li].attn.?;
             const rb = as.k.row_bytes;
@@ -182,7 +209,7 @@ pub const PfAttn = struct {
                 std.mem.eql(u8, as.k.row(h - 1), x.last[2 * ix * rb ..][0..rb]) and
                 std.mem.eql(u8, as.v.row(h - 1), x.last[(2 * ix + 1) * rb ..][0..rb]);
             if (!keep) {
-                x.have[ix] = 0;
+                x.have[s] = 0;
                 x.have_g[ix] = 0;
             }
         };
@@ -210,13 +237,19 @@ pub const PfAttn = struct {
     /// Layer li's K/V rows up to p0 + n on the device: those from p0 (or the first missing).
     pub fn kvUp(x: *PfAttn, li: usize, as: *const AttnState, p0: usize, n: usize) !void {
         const ix: usize = @intCast(x.lix[li]);
+        const s = ix % x.slots;
         std.debug.assert(p0 + n <= x.cap);
         try x.gpu.segEnd();
-        const from = @min(x.have[ix], p0);
-        try up(x.gpu, x.kv[2 * ix], &as.k, from, p0 + n);
-        try up(x.gpu, x.kv[2 * ix + 1], &as.v, from, p0 + n);
-        x.have[ix] = p0 + n;
-        if (x.cvt != null) for ([_]Ptr{ x.kv[2 * ix], x.kv[2 * ix + 1] }) |d| { // F16 for the TC attend
+        if (x.held[s] != x.lix[li]) { // another layer's rows: all of this one's go up
+            refills += @intFromBool(x.held[s] >= 0);
+            x.held[s] = x.lix[li];
+            x.have[s] = 0;
+        }
+        const from = @min(x.have[s], p0);
+        try up(x.gpu, x.kv[2 * s], &as.k, from, p0 + n);
+        try up(x.gpu, x.kv[2 * s + 1], &as.v, from, p0 + n);
+        x.have[s] = p0 + n;
+        if (x.cvt != null) for ([_]Ptr{ x.kv[2 * s], x.kv[2 * s + 1] }) |d| { // F16 for the TC attend
             var p = d + from * as.k.row_bytes;
             var cnt: u64 = (p0 + n - from) * as.k.row_bytes / 2;
             var pa = [_]?*anyopaque{ &p, &cnt };
@@ -296,8 +329,9 @@ pub const PfAttn = struct {
     /// regions of the device buffers and out, so a part goes up while the one before attends.
     pub fn attend(x: *PfAttn, li: usize, p0: usize, n: usize, q: []const f32, gate: []const f32, sel: []const u32, out: Ptr, at: usize) !void {
         const ix: usize = @intCast(x.lix[li]);
+        const s = ix % x.slots;
         calls += 1;
-        std.debug.assert(at + n <= x.n_cap and p0 + n <= x.have[ix]);
+        std.debug.assert(at + n <= x.n_cap and p0 + n <= x.have[s] and x.held[s] == x.lix[li]);
         const gpu = x.gpu;
         const qd = x.nh * x.hd;
         var pq = x.qd + 4 * at * qd;
@@ -308,8 +342,8 @@ pub const PfAttn = struct {
             try B.upload(pg, std.mem.sliceAsBytes(gate[0 .. n * qd]), gpu.stream);
         }
         if (sel.len > 0) try B.upload(ps, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream); // (else select's)
-        var pk = x.kv[2 * ix];
-        var pv = x.kv[2 * ix + 1];
+        var pk = x.kv[2 * s];
+        var pv = x.kv[2 * s + 1];
         var po = out + 4 * at * qd;
         var first: u32 = @intCast(p0);
         var nh = x.nh;

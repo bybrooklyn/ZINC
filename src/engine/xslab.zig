@@ -35,6 +35,7 @@ pub const Region = struct {
         @memset(r.handles, 0);
         r.base = try B.vaReserve(r.reserved);
         errdefer B.vaFree(r.base, r.reserved);
+        errdefer r.resize(0) catch unreachable; // a refused map keeps the slabs before it
         try r.resize(@min(n, std.math.divCeil(usize, start, sb) catch unreachable));
         return r;
     }

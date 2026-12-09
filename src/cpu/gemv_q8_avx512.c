@@ -79,6 +79,15 @@ void zinc_gemv_bp2g_avx512(const QuarryBp2Matrix *m, const int8_t *aq, const int
     }
 }
 #else
+void zinc_gemv_bp2g_avx512(const QuarryBp2Matrix *m, const int8_t *aq, const int32_t *sum, const float *scale, float *y);
+#endif
+
+/* one gemv a token: gemm_zen5.S's oracle and its fallback past 32 groups */
+void zinc_gemm_bp2g(const QuarryBp2Matrix *m, size_t nt, Aq aq, Sums sum, Scales scale, Ys y) {
+    for (size_t t = 0; t < nt; t++) zinc_gemv_bp2g_avx512(m, aq[t], sum[t], scale[t], y[t]);
+}
+
+#if !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__GFNI__) && defined(__F16C__))
 void zinc_gemv_q8_avx512(const ZincQ8Matrix *m, const int8_t *aq, const int32_t *sum, const float *scale, float *y) {
     zinc_gemv_q8_oracle(m, aq, sum, scale, y);
 }

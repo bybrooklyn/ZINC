@@ -23,7 +23,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     defer out.flush() catch {};
     _ = setenv("ZINC_XCACHE_MB", "0", 0); // every expert on the CPU unless asked
     const gpu = Gpu.init(gpa, 0) catch {
-        try out.writeAll("zn bench round: no CUDA GPU\n");
+        try out.writeAll("zn bench round: no GPU (CUDA or Vulkan)\n");
         return 1;
     };
     defer gpu.deinit();
@@ -147,7 +147,7 @@ fn simulate(tm: []const f64, rounds: usize, out: *std.Io.Writer) !void {
                 var acc: usize = 0;
                 while (acc < k and rnd.float(f64) < a) acc += 1;
                 const t = tm[k + 1] * (0.95 + 0.1 * rnd.float(f64));
-                dp.timed(k + 1, @intFromFloat(t * 1e6), 0, k);
+                dp.timed(k + 1, @intFromFloat(t * 1e6), 0, k, null);
                 dp.observe(acc, k);
                 toks += @floatFromInt(acc + 1);
                 time += t;

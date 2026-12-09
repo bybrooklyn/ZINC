@@ -126,7 +126,7 @@ pub const Client = struct {
 
     fn notify(c: *Client, msg: []const u8) !void {
         switch (c.t) {
-            .stdio => |*s| try s.send(msg),
+            .stdio => |*s| try s.send(msg, jr.now(c.io) + c.cfg.init_timeout_ms),
             .http => |*h| try h.notify(msg, jr.now(c.io) + c.cfg.init_timeout_ms),
         }
     }

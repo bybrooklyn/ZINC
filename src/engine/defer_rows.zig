@@ -49,6 +49,7 @@ pub fn routed(f: ?*Defer, c: anytype, st: *State, model: *const Model, li: usize
     const mo = &model.layers[li].moe;
     const d = f orelse return moe.batchRouted(c, st, mo, li, mb, n, xs, out);
     moe.routeBatch(c, li, mb, n);
+    if (st.routes) |g| g.put(li, n, mb.sel, c.top_k);
     try split(d, model, st, li, res, mb, n);
     moe.batchChosen(c, st, mo, li, mb, n, xs, out);
 }

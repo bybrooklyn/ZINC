@@ -4,7 +4,9 @@ const files = @import("files.zig");
 const web = @import("web.zig");
 const Domains = @import("domains.zig").Domains;
 
-pub const Source = struct { n: usize = 0, title: []const u8, url: []const u8 };
+const cites = @import("cites.zig");
+pub const Source = cites.Source;
+pub const Cites = cites.Cites;
 pub const FileOut = struct { name: []const u8, url: []const u8 };
 
 /// What a call returns, allocated from the call's arena.
@@ -14,6 +16,10 @@ pub const Result = struct {
     summary: []const u8 = "", // one line for the UI
     sources: []const Source = &.{},
     files: []const FileOut = &.{},
+    /// tool_end's preview, if not the text's head.
+    preview: []const u8 = "",
+    /// web_search's query, recorded in the turn's table when the result is merged.
+    search: []const u8 = "",
 };
 
 /// What every call can reach.
@@ -21,6 +27,8 @@ pub const Env = struct {
     io: ?std.Io = null,
     store: ?*files.Store = null,
     web: web.Options = .{},
+    /// web_search's backend (<data>/search.json; DuckDuckGo when unset).
+    search: @import("engines.zig").Config = .{},
     /// A tool result's cap, in bytes (about 4 per token).
     max_result: usize = 32 * 1024,
 };
@@ -33,6 +41,16 @@ pub const Ctx = struct {
     first_source: usize = 1,
     /// The pages web_search may show and fetch_url may read (a server-tool entry's lists).
     domains: ?*const Domains = null,
+    /// The turn's sources and searches so far, read only: calls may run at once, and the
+    /// loop merges each result into it after (Cites.merge, in call order).
+    turn: ?*const Cites = null,
+    local: Cites = .{},
+
+    /// This call's own numbering, from first_source (one number per page within the call).
+    pub fn table(c: *Ctx) *Cites {
+        if (c.local.list.items.len == 0) c.local.base = c.first_source;
+        return &c.local;
+    }
 };
 
 pub const Tool = struct {
@@ -44,8 +62,8 @@ pub const Tool = struct {
     subject: []const u8 = "",
     /// Its output is untrusted (web pages, files, MCP results): see Loop's injection policy.
     untrusted: bool = false,
-    /// In auto mode it still asks once untrusted content is in the context (MCP tools).
-    gated: bool = false,
+    /// Never asks for approval, in any mode (web_search, fetch_url). Still logged and untrusted.
+    free: bool = false,
     ctx: ?*anyopaque = null,
     call: *const fn (t: *const Tool, c: *Ctx, args: std.json.ObjectMap) anyerror!Result,
 };
@@ -83,6 +101,16 @@ pub const Registry = struct {
         return out;
     }
 };
+
+/// `r` with its own source numbers made the turn's (Cites.merge): after each call, in call order.
+pub fn intoTurn(turn: *Cites, a: std.mem.Allocator, r: Result) !Result {
+    var o = r;
+    const m = try turn.merge(a, r.text, r.preview, r.sources, r.search);
+    o.text = m.text;
+    o.preview = m.preview;
+    o.sources = m.sources;
+    return o;
+}
 
 /// `s` cut to `max` bytes on a UTF-8 boundary, with a note when cut.
 pub fn clip(arena: std.mem.Allocator, s: []const u8, max: usize) ![]const u8 {

@@ -117,6 +117,8 @@ pub const AttnDev = struct {
     pos: usize = 0, // the position the mirror takes next
     /// VRAM this mirror may take (several conversations' mirrors share the budget).
     limit: usize = std.math.maxInt(usize),
+    /// Tokens it may hold in place of max_cap (an MTP head's mirror: its own plan).
+    own_cap: ?usize = null,
     // a speculative round's tokens: a meta and a staged row set each (made on use)
     rcap: usize = 0,
     metas: Ptr = 0,
@@ -214,7 +216,7 @@ pub const AttnDev = struct {
 
     /// ready for n tokens from st.pos (a speculative round).
     pub fn readyFor(a: *AttnDev, st: *const State, n: usize) bool {
-        if (st.kv_f32 or a.off or max_cap == 0) return false;
+        if (st.kv_f32 or a.off or (a.own_cap orelse max_cap) == 0) return false;
         const nv4 = st.kv_codec == .nvfp4;
         if (nv4 and a.m.hd % nvfp4.blk != 0) return false;
         if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap and a.nv4 == nv4) return true;
@@ -270,7 +272,7 @@ pub const AttnDev = struct {
             const sh = m.shape(nv4, a.f8);
             var want: usize = 0;
             for (a.layers) |l| want += @intFromBool(l != null);
-            const planned = std.math.mul(usize, max_cap, want * m.tokBytes()) catch std.math.maxInt(usize);
+            const planned = std.math.mul(usize, a.own_cap orelse max_cap, want * m.tokBytes()) catch std.math.maxInt(usize);
             if (grant) |g| g(@min(planned, (n + more + @max(min_room, n / 4)) * want * m.tokBytes()), vram_keep);
             const avail = if (B.memInfo()) |mi| mi.free -| vram_keep else std.math.maxInt(usize);
             const bud = budget orelse @min(avail, planned, a.limit);

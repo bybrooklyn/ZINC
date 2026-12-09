@@ -5,6 +5,7 @@ const mz = @import("model.zig");
 const bpx = @import("bpx.zig");
 const rot = @import("rot.zig");
 const xtier = @import("xtier.zig");
+const rb = @import("ram_budget.zig");
 
 fn greedy(m: *const mz.Model, out: []u32) !void {
     var st = try mz.State.init(testing.allocator, m);
@@ -61,6 +62,24 @@ test "expert tiers: hottest resident, none, all; tokens equal the file-mapped ru
     try testing.expect(third > 0 and third <= total / 3);
     try greedy(&model, &got);
     try testing.expectEqualSlices(u32, &want, &got);
+    // a `--ram` plan on this model's sizes: the tier holds what the plan gives the experts
+    var z = std.mem.zeroes(@import("placement.zig").Sizes);
+    z.experts_file = total;
+    z.experts = layers[0].gu.len;
+    z.layers = layers.len;
+    z.conv_tok = 16;
+    z.conv_fixed = 64;
+    const pp: rb.Params = .{ .fixed = total / 4, .ple_min = 0, .ple_max = total / 16, .min_experts = total / 8, .min_ctx = 4 };
+    const n = total + total / 4;
+    const plan = try rb.split(z, n, 64, pp);
+    try testing.expect(plan.experts > 0 and plan.experts < total);
+    try testing.expect(plan.fixed + plan.experts + plan.ple + plan.kv + plan.sessions <= n);
+    try testing.expectError(error.TooSmall, rb.split(z, rb.minimum(z, pp) - 1, 64, pp));
+    t.setBudget(plan.experts);
+    const planned = t.resident.load(.acquire);
+    try testing.expect(planned > 0 and planned <= plan.experts and planned < total);
+    try greedy(&model, &got);
+    try testing.expectEqualSlices(u32, &want, &got);
     t.setBudget(0);
     try testing.expectEqual(@as(u64, 0), t.resident.load(.acquire));
     try greedy(&model, &got);
@@ -71,19 +90,31 @@ test "expert tiers: hottest resident, none, all; tokens equal the file-mapped ru
     try testing.expectEqualSlices(u32, &want, &got);
     try testing.expectEqualSlices(u8, bytes, mapped); // every byte as in the file
 
-    // pause mid-conversation (a token while paused), resume, go on: the same tokens
-    var idle: @import("../gov/idle.zig").Idle = .{};
+    // pause mid-conversation (a token while paused), resume, go on: the same tokens; what
+    // page-locks the copy goes before it moves, and none may start while it moves back
+    const Unpin = struct {
+        var at: ?u64 = null; // the resident bytes when unpin ran
+        fn f(p: *anyopaque) void {
+            at = @as(*xtier.Tiers, @ptrCast(@alignCast(p))).resident.load(.acquire);
+        }
+    };
+    var idle: @import("../gov/idle.zig").Idle = .{ .unpin = .{ .ctx = t, .f = Unpin.f } };
+    const warm = @import("warm.zig");
     var st = try mz.State.init(testing.allocator, &model);
     defer st.deinit();
     var tok: u32 = 7;
     for (&got, 0..) |*o, i| {
         if (i == 4) {
+            try testing.expect(!warm.pinUnsafe());
             idle.release(.paused);
             try testing.expectEqual(@as(u64, 0), t.resident.load(.acquire));
+            try testing.expectEqual(total, Unpin.at.?); // before the copy went
         }
         if (i == 6) {
             idle.wake();
+            try testing.expect(warm.pinUnsafe()); // from wake until the refill is done
             idle.deinit(); // the experts are back
+            try testing.expect(!warm.pinUnsafe());
             try testing.expectEqual(total, t.resident.load(.acquire));
         }
         tok = @intCast(std.mem.indexOfMax(f32, (try model.step(&st, tok, true)).?));

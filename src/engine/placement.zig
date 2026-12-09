@@ -1,8 +1,9 @@
 //! Where the weights and caches go, decided once from free VRAM, free RAM and the model's
 //! sizes. VRAM, in order: the int8 trunk, the GPU attention mirror for 16K tokens, the
 //! trunk's upgrade (bf16 > tiered > int8; real-model KL vs bf16 ~0.001 / 0.0167 / 0.027),
-//! the mirror for the rest of the working context, the MTP head, then the experts: the
-//! cache up to cache_first slots a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
+//! the MTP head's matrices and mirror (asked for: they take mirror tokens), the mirror for
+//! the rest of the working context, the head's experts, then the experts: the cache up
+//! to cache_first slots a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
 //! --ctx is a cap, not a reservation: everything is sized for min(ctx, working).
 const std = @import("std");
 
@@ -55,7 +56,7 @@ pub const Sizes = struct {
 
 /// Qwen4-35B-A3B from real-model runs: trunk 4.31 GiB bf16 / 3.46 tiered / 2.21 int8;
 /// 10 attention layers of 2 KV heads x 256 (BF16) plus index keys (128 dims a 4-token
-/// group, assumed); 40 layers x 256 experts of 1,622,016 B as 4-bit rows; 12.97 GiB of
+/// group, assumed); 40 layers x 256 experts of 1,359,872 B in VRAM (BP3/Q4 tiles); 12.97 GiB of
 /// bitplane experts; ~60 MiB of GDN state.
 pub const qwen4: Sizes = .{
     .trunk = .{ 2263 * MiB, 3543 * MiB, 4413 * MiB },
@@ -64,7 +65,7 @@ pub const qwen4: Sizes = .{
     .mtp_dense = 70 * MiB + 66 * MiB, // + the 32K draft vocabulary's lm_head rows
     .mtp_tok = 2048 + 128,
     .mtp_experts = 256 * 1_622_016,
-    .slot = 1_622_016,
+    .slot = 1_359_872,
     .layers = 40,
     .experts = 256,
     .experts_file = 13281 * MiB,
@@ -113,6 +114,7 @@ pub const Plan = struct {
     mtp_bytes: u64 = 0, // the head's matrices and mirror, and its experts if mtp_x
     mtp_x: bool = false, // the head's experts in VRAM (drafts never wait on the CPU)
     dflash_bytes: u64 = 0, // the DFlash2 drafter's (0: none, or no room)
+    mtp_cap: usize = 0, // tokens the head's mirror holds (its own, not attn_cap)
     xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
     xres_bytes: u64 = 0,
     xcache_mb: u64 = 0,
@@ -156,6 +158,14 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     p.trunk_bytes = z.trunk[@backingInt(p.tier)];
     p.trunk_fits = p.trunk_bytes + headroom <= v;
     var left = v -| (p.trunk_bytes + headroom);
+    // the MTP head's matrices and mirror before the main mirror, even short of 16K tokens:
+    // drafting on the host measured 9.12 ms a draft on 8 GB (half a plain step)
+    const mtp_m: u64 = z.mtp_dense + mirrorCap(ctx, z.mirror_align) * z.mtp_tok;
+    if (w.mtp and mtp_m <= left) {
+        p.mtp_bytes = mtp_m;
+        p.mtp_cap = mirrorCap(ctx, z.mirror_align);
+        left -= mtp_m;
+    }
     if (mirror) {
         const full = mirrorCap(@min(ctx, w.need orelse ctx), z.mirror_align);
         p.attn_cap = @min(full, std.mem.alignBackward(usize, @intCast(left / z.mirror_tok), z.mirror_align));
@@ -163,17 +173,10 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         p.attn_bytes = p.attn_cap * z.mirror_tok;
         left -= p.attn_bytes;
     }
-    if (w.mtp) {
-        const m = z.mtp_dense + mirrorCap(ctx, z.mirror_align) * z.mtp_tok;
-        if (m <= left) {
-            p.mtp_bytes = m;
-            left -= m;
-        }
-        if (p.mtp_bytes > 0 and z.mtp_experts > 0 and z.mtp_experts <= left) {
-            p.mtp_bytes += z.mtp_experts;
-            p.mtp_x = true;
-            left -= z.mtp_experts;
-        }
+    if (p.mtp_bytes > 0 and z.mtp_experts > 0 and z.mtp_experts <= left) {
+        p.mtp_bytes += z.mtp_experts;
+        p.mtp_x = true;
+        left -= z.mtp_experts;
     }
     if (w.dflash > 0 and w.dflash <= left) {
         p.dflash_bytes = w.dflash;
@@ -307,7 +310,7 @@ test "owner: int8 trunk, the whole mirror, a small expert cache; experts copied"
     // asked for q8, with a context of 4K: tiered fits beside its mirror
     const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096, .trunk = .q8 });
     try t.expect(s.tier == .tiered and s.attn_full);
-    try t.expect(p.xcache_mb == 512 and p.xcache_slots == 8 and p.xres_layers == 0);
+    try t.expect(p.xcache_mb == 512 and p.xcache_slots == 9 and p.xres_layers == 0);
     try t.expect(p.experts_ram);
     const one = 32768 * qwen4.conv_tok + qwen4.conv_fixed;
     try t.expect(p.session_bytes > one and p.session_bytes < 3 * one); // half the spare RAM
@@ -324,14 +327,27 @@ test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
     try t.expect(plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram); // 12.97 + 2 GiB
 }
 
-test "collaborator: int8 trunk, full mirror, MTP, ~16 layers resident and a cache" {
+test "collaborator: int8 trunk, full mirror, MTP, ~25 layers resident and a cache" {
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
     try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0 and p.mtp_x); // the head's experts too
     // 8 GB (owner): the full mirror first leaves no room for them
-    try t.expect(!plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true }).mtp_x);
-    // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
-    try t.expect(p.xres_layers >= 14 and p.xres_layers <= 18 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
+    const o = plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true });
+    try t.expect(!o.mtp_x);
+    // ... but its matrices and mirror are on the GPU (not drafting on the host), the
+    // main mirror still whole
+    try t.expect(o.mtp_bytes > 0 and o.attn_full);
+    // the runner's 8 GB card (5.7 GiB free, the bf16 trunk): the head first, the mirror
+    // after it (here still past 16K tokens), the trunk stays bf16
+    const r = plan(qwen4, 5700 * MiB, null, .{ .ctx = 32768, .mtp = true });
+    try t.expect(r.mtp_bytes > 0 and r.attn_cap >= mirror_first); // (main's int8 default: the trunk is int8 here)
+    // less: the head before the mirror's 16K, the trunk not lowered for it
+    const s = plan(qwen4, 3400 * MiB, null, .{ .ctx = 32768, .mtp = true }); // (int8 trunk on main: a smaller card)
+    try t.expect(s.tier == .int8 and s.mtp_bytes > 0 and s.attn_cap > 8192 and s.attn_cap < mirror_first);
+    try t.expect(s.mtp_cap == mirrorCap(32768, qwen4.mirror_align)); // its mirror: the working context
+    try t.expectEqual(s.tier, plan(qwen4, 3400 * MiB, null, .{ .ctx = 32768 }).tier);
+    // past cache_first slots a layer, whole layers (332 MiB of BP3/Q4 tiles) go resident
+    try t.expect(p.xres_layers >= 23 and p.xres_layers <= 27 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
     // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)
@@ -352,7 +368,7 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     // resident layers and the cache never take the trunk's or the mirror's room
     const big = plan(qwen4, 24 * GiB, null, .{ .ctx = 1 << 18 });
     try t.expect(big.tier == .int8 and big.attn_full and big.xres_layers == 40);
-    const mid = plan(qwen4, 18 * GiB, null, .{});
+    const mid = plan(qwen4, 16 * GiB, null, .{});
     try t.expect(mid.xres_layers > 20 and mid.xres_layers < 40 and mid.xcache_slots >= cache_first);
     try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
     try t.expectEqual(@as(usize, 0), plan(qwen4, owner_vram, null, .{}).xres_layers); // the cache first

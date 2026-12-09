@@ -142,7 +142,9 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
 #pragma unroll
             for (unsigned q = 0; q < RW; q++) {
                 int4 c = v[q][k];
+#ifndef ZINC_HIP
                 if (!F) asm volatile("" : "+r"(c.x), "+r"(c.y), "+r"(c.z), "+r"(c.w)); // converted here, not hoisted
+#endif
                 float part = F ? dot4f(f[q][4 * k], x0) + dot4f(f[q][4 * k + 1], x1) + dot4f(f[q][4 * k + 2], x2) + dot4f(f[q][4 * k + 3], x3)
                                : dot4i8(c.x, x0) + dot4i8(c.y, x1) + dot4i8(c.z, x2) + dot4i8(c.w, x3);
                 acc[q] += s[q][k] * part;

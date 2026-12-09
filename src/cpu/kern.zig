@@ -1,6 +1,6 @@
 //! The expert kernels by instruction set, picked once at run time: x86 (AVX-512 + GFNI where
 //! the build has it, as before), aarch64 NEON, + SDOT, + SMMLA, and the scalar oracles. Every
-//! table gives the oracles' y bit for bit. ZINC_ISA=scalar|neon|dot|i8mm forces one.
+//! table gives the oracles' y bit for bit. ZINC_ISA=scalar|x86|zen5|neon|dot|i8mm forces one.
 const std = @import("std");
 const builtin = @import("builtin");
 const bp2 = @import("../quant/bp2.zig");
@@ -9,7 +9,7 @@ const q4 = @import("../quant/q4.zig");
 const xmat = @import("../engine/xmat.zig");
 const Q8Matrix = xmat.Q8Matrix;
 
-pub const Isa = enum { scalar, x86, neon, dot, i8mm };
+pub const Isa = enum { scalar, x86, zen5, neon, dot, i8mm };
 
 fn Gemv(comptime T: type) type {
     return *const fn (*const T, [*]const i8, [*]const i32, [*]const f32, [*]f32) callconv(.c) void;
@@ -35,12 +35,17 @@ pub const Table = struct {
 
 pub const scalar: Table = .{ .isa = .scalar, .bp2 = xmat.zinc_gemv_bp2g_oracle, .bp3 = bp3.quarry_gemv_bp3_oracle, .q4 = q4.zinc_gemv_q4_oracle, .q8 = xmat.zinc_gemv_q8_oracle };
 
-const x86 = struct {
-    extern "c" fn zinc_gemv_bp2g_avx512(*const bp2.Bp2Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+pub const x86 = struct {
+    pub extern "c" fn zinc_gemv_bp2g_avx512(*const bp2.Bp2Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
     extern "c" fn zinc_gemv_q8_avx512(*const Q8Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
     extern "c" fn zinc_gemm_q8(*const Q8Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     extern "c" fn zinc_gemm_bp3(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     extern "c" fn zinc_gemm_q4(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    // Zen 5 .S (gemv_q4_zen5.S, gemm_zen5.S); the C above stays their oracle
+    pub extern "c" fn zinc_gemv_q4_zen5(*const q4.Q4Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    pub extern "c" fn zinc_gemm_q4_zen5(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    pub extern "c" fn zinc_gemm_bp2_zen5(*const bp2.Bp2Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    pub extern "c" fn zinc_gemm_bp3_zen5(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     fn bp3Best(m: *const bp3.Bp3Matrix, a: [*]const i8, s: [*]const i32, c: [*]const f32, y: [*]f32) callconv(.c) void {
         bp3.gemvBest(m, a, s, c, y);
     }
@@ -49,14 +54,28 @@ const x86 = struct {
     }
     // the batched BP3/Q4 kernels need what the build assumed before (xmat.gemm_ok)
     const gemm_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.gfni) and has(.f16c);
+    pub const zen5 = gemm_ok and has(.avx512vl) and has(.avx512vbmi) and has(.bmi2);
     const table: Table = .{
         .isa = .x86,
         .bp2 = zinc_gemv_bp2g_avx512, // each falls back to its oracle without AVX-512
         .bp3 = bp3Best,
-        .q4 = q4.zinc_gemv_q4_avx512,
+        .q4 = if (zen5) zinc_gemv_q4_zen5 else q4.zinc_gemv_q4_avx512,
         .q8 = zinc_gemv_q8_avx512,
-        .mm_bp3 = if (gemm_ok) zinc_gemm_bp3 else null,
-        .mm_q4 = if (gemm_ok) zinc_gemm_q4 else null,
+        .mm_bp2 = if (zen5) zinc_gemm_bp2_zen5 else null,
+        .mm_bp3 = if (zen5) zinc_gemm_bp3_zen5 else if (gemm_ok) zinc_gemm_bp3 else null,
+        .mm_q4 = if (zen5) zinc_gemm_q4_zen5 else if (gemm_ok) zinc_gemm_q4 else null,
+        .mm_q8 = zinc_gemm_q8,
+    };
+    // the .S Q4 gemv and Q4/BP3/BP2 gemm (zen5 builds); the C above stays their oracle
+    const asm_table: Table = .{
+        .isa = .zen5,
+        .bp2 = zinc_gemv_bp2g_avx512,
+        .bp3 = bp3Best,
+        .q4 = zinc_gemv_q4_zen5,
+        .q8 = zinc_gemv_q8_avx512,
+        .mm_bp2 = zinc_gemm_bp2_zen5,
+        .mm_bp3 = zinc_gemm_bp3_zen5,
+        .mm_q4 = zinc_gemm_q4_zen5,
         .mm_q8 = zinc_gemm_q8,
     };
 };
@@ -87,6 +106,10 @@ pub fn available(buf: *[4]*const Table) []*const Table {
     if (builtin.cpu.arch == .x86_64) {
         buf[n] = &x86.table;
         n += 1;
+        if (x86.zen5) { // not the default until measured on the real model
+            buf[n] = &x86.asm_table;
+            n += 1;
+        }
     } else if (arm) {
         const f = zinc_arm_features();
         if (f & 3 == 3) {
@@ -128,4 +151,5 @@ pub fn use(t: *const Table) void {
 
 test {
     _ = @import("kern_test.zig");
+    _ = @import("zen5_test.zig");
 }

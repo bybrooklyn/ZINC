@@ -6,25 +6,25 @@ const B = hal.Backend;
 const kern = @import("../cpu/kern.zig");
 const xmat = @import("../engine/xmat.zig");
 
-fn up(comptime T: type, v: []const T) !hal.DevPtr {
+pub fn up(comptime T: type, v: []const T) !hal.DevPtr {
     const d = try B.alloc(@max(16, v.len * @sizeOf(T)));
     try B.upload(d, std.mem.sliceAsBytes(v), null);
     return d;
 }
 
-const Ctx = struct {
+pub const Ctx = struct {
     out: *std.Io.Writer,
     mod: hal.Module,
     a: std.mem.Allocator,
     rnd: std.Random,
     fails: usize = 0,
 
-    fn down(c: *Ctx, comptime T: type, d: hal.DevPtr, n: usize) ![]T {
+    pub fn down(c: *Ctx, comptime T: type, d: hal.DevPtr, n: usize) ![]T {
         const v = try c.a.alloc(T, n);
         try B.download(std.mem.sliceAsBytes(v), d, null);
         return v;
     }
-    fn run(c: *Ctx, name: [*:0]const u8, grid: [3]u32, block: [3]u32, smem: u32, args: anytype) !void {
+    pub fn run(c: *Ctx, name: [*:0]const u8, grid: [3]u32, block: [3]u32, smem: u32, args: anytype) !void {
         const f = try B.getFunc(c.mod, name);
         var vals: [args.len]u64 = @splat(0); // each value in 8 bytes, read at its own size
         var ptrs: [args.len]?*anyopaque = undefined;
@@ -36,7 +36,7 @@ const Ctx = struct {
         try B.launch(f, grid, block, smem, null, &ptrs);
         try B.syncStream(null);
     }
-    fn report(c: *Ctx, name: []const u8, want: []const f32, got: []const f32, tol: f32) !void {
+    pub fn report(c: *Ctx, name: []const u8, want: []const f32, got: []const f32, tol: f32) !void {
         var worst: f32 = 0;
         for (want, got) |w, g| worst = @max(worst, @abs(w - g) / (1 + @abs(w)));
         const ok = worst <= tol and !std.math.isNan(worst);
@@ -44,15 +44,16 @@ const Ctx = struct {
         try c.out.print("{s} {s: <22} worst relative error {e:.2}\n", .{ if (ok) "PASS" else "FAIL", name, worst });
         try c.out.flush();
     }
-    fn randf(c: *Ctx, n: usize) ![]f32 {
+    pub fn randf(c: *Ctx, n: usize) ![]f32 {
         const v = try c.a.alloc(f32, n);
         for (v) |*x| x.* = c.rnd.floatNorm(f32);
         return v;
     }
 };
 
-pub fn run(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !u8 {
-    _ = io;
+/// `zn metal-check [--bench]`: --bench times the expert phase on the GPU and the CPU (metal_bench.zig).
+pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const bench = args.len > 0 and std.mem.eql(u8, args[0], "--bench");
     if (!hal.metal) {
         try out.writeAll("zn metal-check: Metal is only on macOS\n");
         try out.flush();
@@ -72,9 +73,14 @@ pub fn run(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         try out.flush();
         return 1;
     };
+    if (bench) {
+        try @import("metal_bench.zig").run(io, a, mod, out);
+        return 0;
+    }
     var prng = std.Random.DefaultPrng.init(1);
     var c: Ctx = .{ .out = out, .mod = mod, .a = a, .rnd = prng.random() };
-    inline for (.{ matvecs, q8s, glue, experts }, .{ "matvecs", "q8", "glue", "experts" }) |f, name| f(&c) catch |e| {
+    const trunk = @import("metal_check_trunk.zig");
+    inline for (.{ matvecs, q8s, glue, experts, trunk.hc, trunk.gdnToken }, .{ "matvecs", "q8", "glue", "experts", "hyper-connections", "gdn" }) |f, name| f(&c) catch |e| {
         c.fails += 1;
         try out.print("FAIL {s}: {s}\n", .{ name, @errorName(e) });
     };
@@ -90,13 +96,15 @@ fn gib(b: u64) f64 {
 fn matvecs(c: *Ctx) !void {
     const R = 300;
     const C = 256;
-    const N = 5;
+    const N = 10; // two token tiles of 8 for mm_*
     const x = try c.randf(N * C);
     const wf = try c.randf(R * C);
     const wb = try c.a.alloc(u16, R * C);
-    for (wb, wf) |*b, *f| {
+    const wh = try c.a.alloc(f16, R * C);
+    for (wb, wf, wh) |*b, *f, *h| {
         b.* = @truncate(@as(u32, @bitCast(f.*)) >> 16);
         f.* = @bitCast(@as(u32, b.*) << 16); // the reference sees the rounded weights
+        h.* = @floatCast(f.*);
     }
     const want = try c.a.alloc(f32, N * R);
     for (0..N) |t| for (0..R) |r| {
@@ -104,18 +112,18 @@ fn matvecs(c: *Ctx) !void {
         for (0..C) |k| s += wf[r * C + k] * x[t * C + k];
         want[t * R + r] = s;
     };
-    const dw = try up(u16, wb);
     const dx = try up(f32, x);
     const dy = try B.alloc(N * R * 4);
-    try c.run("mv_warp_bf16", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
-    try c.report("mv_warp_bf16", want[0..R], try c.down(f32, dy, R), 1e-4);
-    try c.run("mv_block_bf16", .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
-    try c.report("mv_block_bf16", want[0..R], try c.down(f32, dy, R), 1e-4);
-    try c.run("mm_bf16", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C), @as(u32, N) });
-    try c.report("mm_bf16", want, try c.down(f32, dy, N * R), 1e-4);
-    const df = try up(f32, wf);
-    try c.run("mv_warp_f32", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ df, dx, dy, @as(u32, R), @as(u32, C) });
-    try c.report("mv_warp_f32", want[0..R], try c.down(f32, dy, R), 1e-4);
+    const encs = .{ .{ "bf16", std.mem.sliceAsBytes(wb) }, .{ "f16", std.mem.sliceAsBytes(wh) }, .{ "f32", std.mem.sliceAsBytes(wf) } };
+    inline for (encs) |e| {
+        const dw = try up(u8, e[1]);
+        try c.run("mv_warp_" ++ e[0], .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
+        try c.report("mv_warp_" ++ e[0], want[0..R], try c.down(f32, dy, R), 1e-4);
+        try c.run("mv_block_" ++ e[0], .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
+        try c.report("mv_block_" ++ e[0], want[0..R], try c.down(f32, dy, R), 1e-4);
+        try c.run("mm_" ++ e[0], .{ (R * 32 + 255) / 256, (N + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C), @as(u32, N) });
+        try c.report("mm_" ++ e[0], want, try c.down(f32, dy, N * R), 1e-4);
+    }
 }
 
 fn q8s(c: *Ctx) !void {
@@ -146,8 +154,27 @@ fn q8s(c: *Ctx) !void {
     const dy = try B.alloc(R * 4);
     try c.run("mv_warp_q8", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
     try c.report("mv_warp_q8", want, try c.down(f32, dy, R), 1e-4);
+    try c.run("mv_block_q8", .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
+    try c.report("mv_block_q8", want, try c.down(f32, dy, R), 1e-4);
+    try c.run("mv_warp_q8g", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C), @as(u32, 6) });
+    try c.report("mv_warp_q8g", want, try c.down(f32, dy, R), 1e-4);
     try c.run("mv_block_q8g", .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C), @as(u32, 6) });
     try c.report("mv_block_q8g", want, try c.down(f32, dy, R), 1e-4);
+    // 10 tokens, two tiles of 8
+    const N = 10;
+    const xn = try c.randf(N * C);
+    const wn = try c.a.alloc(f32, N * R);
+    for (0..N) |t| for (0..R) |r| {
+        var s: f32 = 0;
+        for (0..C) |k| s += wf[r * C + k] * xn[t * C + k];
+        wn[t * R + r] = s;
+    };
+    const dxn = try up(f32, xn);
+    const dyn = try B.alloc(N * R * 4);
+    try c.run("mm_q8", .{ (R * 32 + 255) / 256, (N + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dxn, dyn, @as(u32, R), @as(u32, C), @as(u32, N) });
+    try c.report("mm_q8", wn, try c.down(f32, dyn, N * R), 1e-4);
+    try c.run("mm_q8g", .{ (R * 32 + 255) / 256, (N + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dxn, dyn, @as(u32, R), @as(u32, C), @as(u32, N), @as(u32, 6) });
+    try c.report("mm_q8g", wn, try c.down(f32, dyn, N * R), 1e-4);
     // int8 activations: quantize on the GPU, then int8 x int8
     const dq = try B.alloc(C);
     const ds = try B.alloc(C / 64 * 4);
@@ -157,8 +184,16 @@ fn q8s(c: *Ctx) !void {
     var qx: [C]f32 = undefined;
     for (&qx, 0..) |*v, i| v.* = @as(f32, @floatFromInt(xq[i])) * xs[i / 64];
     try c.report("k_quant_x", x, &qx, 1.0 / 127.0 * 4);
+    // against the same int8 activations: x's rounding is k_quant_x's line, not this one's
+    for (0..R) |r| {
+        var s: f32 = 0;
+        for (0..C) |k| s += wf[r * C + k] * qx[k];
+        want[r] = s;
+    }
     try c.run("mv_warp_q8q8", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dq, ds, dy, @as(u32, R), @as(u32, C) });
-    try c.report("mv_warp_q8q8", want, try c.down(f32, dy, R), 0.05);
+    try c.report("mv_warp_q8q8", want, try c.down(f32, dy, R), 1e-4);
+    try c.run("mv_block_q8q8", .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dq, ds, dy, @as(u32, R), @as(u32, C) });
+    try c.report("mv_block_q8q8", want, try c.down(f32, dy, R), 1e-4);
 }
 
 fn glue(c: *Ctx) !void {

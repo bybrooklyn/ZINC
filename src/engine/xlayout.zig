@@ -6,6 +6,10 @@ const Kind = @import("xmat.zig").Kind;
 
 const G = 128;
 pub const max_layers = 256;
+pub const max_experts = 1024;
+/// The kernels' and quantizer's stack buffers: down's rows (512 tiles), expertTokens' inter.
+pub const max_hidden = 4096;
+pub const max_inter = 1024;
 
 /// Each layer's gate_up and down formats.
 pub const Plan = struct {
@@ -73,7 +77,8 @@ pub const Layout = struct {
         return .{ .layers = c.numLayers(), .experts = c.num_experts, .hidden = c.hidden_size, .inter = c.moe_inter };
     }
     pub fn ok(l: Layout) bool {
-        return l.hidden % G == 0 and l.inter % G == 0 and l.layers <= max_layers;
+        return l.hidden % G == 0 and l.inter % G == 0 and l.layers <= max_layers and
+            l.hidden <= max_hidden and l.inter <= max_inter;
     }
     pub fn guTiles(l: Layout) usize {
         return 2 * l.inter / 8;
@@ -122,6 +127,17 @@ pub const Layout = struct {
         return l.layerOffset(li) + l.experts * (l.guPlanes(li) + 2 * l.guScales() + l.dnData(li)) + e * 2 * l.dnScales();
     }
 };
+
+test "ok refuses shapes past the stack buffers" {
+    const l: Layout = .{ .layers = 1, .experts = 1, .hidden = 2048, .inter = 512 };
+    try std.testing.expect(l.ok());
+    var w = l;
+    w.hidden = 8192;
+    try std.testing.expect(!w.ok());
+    w = l;
+    w.inter = 2048;
+    try std.testing.expect(!w.ok());
+}
 
 test "a legacy plan writes a version 1 header; others list their formats and read back" {
     const l: Layout = .{ .layers = 3, .experts = 2, .hidden = 256, .inter = 128 };

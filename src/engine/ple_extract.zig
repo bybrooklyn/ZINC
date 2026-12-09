@@ -223,8 +223,15 @@ pub fn write(src: Src, h: pf.Header, fd: std.posix.fd_t, rows: usize, o: Opts) !
         while (mark < n_chunks and done[mark].load(.acquire)) mark += 1;
         if (j.failed.load(.monotonic)) break;
         if (mark - saved >= save_every or (all_out and mark != saved)) {
-            try sync(fd);
-            try putHeader(fd, h, 1 + @min(rows, mark * per_chunk));
+            // on error stop the workers and join them: they use j and done
+            sync(fd) catch {
+                j.fail();
+                break;
+            };
+            putHeader(fd, h, 1 + @min(rows, mark * per_chunk)) catch {
+                j.fail();
+                break;
+            };
             saved = mark;
             if (o.progress) |f| f(@min(rows, mark * per_chunk));
         }

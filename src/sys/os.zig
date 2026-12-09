@@ -50,6 +50,84 @@ pub fn macMem() ?MacMem {
     return if (zinc_mac_mem(&m)) m else null;
 }
 
+/// A TCP socket with CLOEXEC: std.c.SOCK.CLOEXEC is Linux's (on macOS it is a std.posix
+/// shim that raw socket() rejects), so elsewhere fcntl sets it.
+pub fn tcpSocket() std.c.fd_t {
+    if (linux) return std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    const s = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (s >= 0) _ = std.c.fcntl(s, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    return s;
+}
+
+/// This executable's path, NUL-terminated in buf (/proc/self/exe on Linux, which a restart
+/// can exec even after an update; _NSGetExecutablePath on macOS), or null.
+pub fn selfExe(buf: []u8) ?[:0]const u8 {
+    if (darwin) {
+        var n: u32 = @intCast(buf.len);
+        if (std.c._NSGetExecutablePath(buf.ptr, &n) != 0) return null;
+        const len = std.mem.indexOfScalar(u8, buf, 0) orelse return null;
+        return buf[0..len :0];
+    }
+    const n = std.c.readlink("/proc/self/exe", buf.ptr, buf.len - 1);
+    if (n <= 0) return null;
+    buf[@intCast(n)] = 0;
+    return buf[0..@intCast(n) :0];
+}
+
+extern "c" fn _NSGetArgc() *c_int;
+extern "c" fn _NSGetArgv() *[*][*:0]u8;
+
+/// Our argv, NUL-separated as /proc/self/cmdline has it; null if it does not fit.
+pub fn cmdline(buf: []u8) ?[]const u8 {
+    if (!darwin) {
+        const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY });
+        if (fd < 0) return null;
+        defer _ = std.c.close(fd);
+        const n = std.c.read(fd, buf.ptr, buf.len);
+        return if (n <= 0 or n == buf.len) null else buf[0..@intCast(n)];
+    }
+    var at: usize = 0;
+    for (_NSGetArgv().*[0..@intCast(_NSGetArgc().*)]) |arg| {
+        const s = std.mem.span(arg);
+        if (at + s.len + 1 > buf.len) return null;
+        @memcpy(buf[at..][0..s.len], s);
+        buf[at + s.len] = 0;
+        at += s.len + 1;
+    }
+    return buf[0..at];
+}
+
+extern "c" fn zinc_mac_proc_args(pid: c_int, out: [*]u8, cap: usize) c_long;
+
+/// macOS: pid's argv NUL-separated, as /proc/PID/cmdline (null: gone, a zombie, not ours).
+pub fn procArgs(pid: std.c.pid_t, buf: []u8) ?[]const u8 {
+    if (!darwin) return null;
+    const n = zinc_mac_proc_args(pid, buf.ptr, buf.len);
+    return if (n <= 0) null else buf[0..@intCast(n)];
+}
+
+extern "c" fn zinc_mac_cpu_ticks(busy: [*]u64, total: [*]u64, cap: c_int) c_int;
+extern "c" fn zinc_mac_rss() u64;
+
+/// macOS per-CPU busy and total ticks, [0] the sum (/proc/stat's layout); 0 elsewhere.
+pub fn macCpuTicks(busy: []u64, total: []u64) usize {
+    if (!darwin) return 0;
+    return @intCast(@max(0, zinc_mac_cpu_ticks(busy.ptr, total.ptr, @intCast(@min(busy.len, total.len)))));
+}
+
+/// This process's resident bytes on macOS; null elsewhere.
+pub fn macRss() ?u64 {
+    return if (darwin) zinc_mac_rss() else null;
+}
+
+extern "c" fn zinc_mac_procs(pid: [*]c_int, rss: [*]u64, name: [*][32]u8, cap: c_int) c_int;
+
+/// macOS: the processes we may inspect (pid, resident bytes, NUL-padded name); 0 elsewhere.
+pub fn macProcs(pid: []c_int, rss: []u64, name: [][32]u8) usize {
+    if (!darwin) return 0;
+    return @intCast(@max(0, zinc_mac_procs(pid.ptr, rss.ptr, name.ptr, @intCast(@min(pid.len, rss.len, name.len)))));
+}
+
 /// A sysctl string ("machdep.cpu.brand_string"), or null.
 pub fn sysctlStr(name: [*:0]const u8, buf: []u8) ?[]const u8 {
     if (!zinc_sysctl_str(name, buf.ptr, buf.len)) return null;
@@ -82,4 +160,22 @@ test "the clocks move forward" {
     try std.testing.expect(b >= a and a > 0);
     try std.testing.expect(realNs() > 1_600_000_000 * std.time.ns_per_s);
     try std.testing.expect(freeBytes(".") > 0);
+}
+
+test "our executable and argv, as a restart re-execs them" {
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = selfExe(&b).?;
+    try std.testing.expect(std.fs.path.isAbsolute(exe));
+    var c: [64 << 10]u8 = undefined;
+    const cmd = cmdline(&c).?;
+    try std.testing.expect(cmd.len > 0 and cmd[cmd.len - 1] == 0);
+}
+
+test "procArgs reads our own argv on macOS" {
+    if (!darwin) return error.SkipZigTest;
+    var b: [4096]u8 = undefined;
+    const got = procArgs(std.c.getpid(), &b).?;
+    var c: [64 << 10]u8 = undefined;
+    const want = cmdline(&c).?;
+    try std.testing.expectEqualStrings(want[0..@min(want.len, got.len)], got);
 }

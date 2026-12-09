@@ -22,6 +22,7 @@ pub var force_ref: ?bool = null;
 const Kern = struct { mma: bool, flash: ?[*:0]const u8 };
 
 fn pick(v: *const vision.Vision, g: *const Gpu) ?Kern {
+    if (hal.vulkan()) return null; // (vision.cu has no Vulkan port: the CPU's)
     const c = v.c;
     if (c.hidden % c.heads != 0 or c.hidden % 8 != 0 or c.inter % 8 != 0 or c.out % 2 != 0) return null;
     const hd = c.hidden / c.heads;
@@ -160,7 +161,7 @@ pub const Resident = struct {
 pub fn encode(v: *const vision.Vision, a: std.mem.Allocator, g: *Gpu, o: vision.Vision.Opts, imgs: []const Img) !bool {
     if (g.failed) return false;
     const k = pick(v, g) orelse {
-        std.debug.print("zn: vision on the CPU (the GPU tower takes float weights, widths a multiple of 8, heads of 64, 72 or 128; up to 72 without tensor cores)\n", .{});
+        if (hal.vulkan()) std.debug.print("zn: vision on the CPU (the GPU tower is CUDA's only)\n", .{}) else std.debug.print("zn: vision on the CPU (the GPU tower takes float weights, widths a multiple of 8, heads of 64, 72 or 128; up to 72 without tensor cores)\n", .{});
         return false;
     };
     var n: usize = 0;

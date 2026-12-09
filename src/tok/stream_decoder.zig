@@ -26,6 +26,7 @@ pub const StreamDecoder = struct {
     pending: std.ArrayList(u8) = .empty,
     tool_buf: std.ArrayList(u8) = .empty,
     fix: std.ArrayList(u8) = .empty, // clean()'s copy
+    cut_tool: bool = false, // flush found an unfinished <tool_call>
     allocator: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator) StreamDecoder {
@@ -191,12 +192,13 @@ pub const StreamDecoder = struct {
     }
 
     pub fn flush(self: *StreamDecoder, ctx: anytype, comptime on_event: fn (@TypeOf(ctx), Event) anyerror!void) !void {
+        if (self.mode == .tool_call) { // cut inside a call: no call, and the caller says "length"
+            self.cut_tool = true;
+            self.pending.clearRetainingCapacity();
+            return;
+        }
         if (self.mode == .stopped or self.pending.items.len == 0) return;
-        const kind: EventKind = switch (self.mode) {
-            .thinking => .thinking,
-            .tool_call => .tool_call,
-            else => .text,
-        };
+        const kind: EventKind = if (self.mode == .thinking) .thinking else .text;
         try on_event(ctx, .{ .kind = kind, .data = try self.clean(self.pending.items) });
         self.pending.clearRetainingCapacity();
     }
@@ -282,6 +284,22 @@ test "StreamDecoder: split UTF-8, <think>, multi-<tool_call>, and stop tag fuzz"
             try std.testing.expectEqualStrings("", col.text.items);
         }
     }
+}
+
+test "StreamDecoder: a call cut before </tool_call> is dropped and flagged" {
+    const C = struct {
+        n: usize = 0,
+        fn cb(self: *@This(), _: Event) !void {
+            self.n += 1;
+        }
+    };
+    var c: C = .{};
+    var d = StreamDecoder.init(std.testing.allocator);
+    defer d.deinit();
+    try d.feed("<tool_call>\n{\"name\":\"read_fi", &c, C.cb);
+    try d.flush(&c, C.cb);
+    try std.testing.expectEqual(@as(usize, 0), c.n);
+    try std.testing.expect(d.cut_tool);
 }
 
 test "StreamDecoder: a reply cut inside a character flushes U+FFFD, not raw bytes" {

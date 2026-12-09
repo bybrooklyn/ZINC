@@ -99,7 +99,8 @@ pub fn attach(model: *Model, bytes: []const u8) !Layout {
     }
     const l = Layout.forModel(model, h.gate_up.format(), h.down.format());
     if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter or
-        !l.gate_up.valid() or !l.down.valid() or bytes.len != l.fileBytes())
+        !l.gate_up.valid() or !l.down.valid() or bytes.len != l.fileBytes() or
+        @max(l.hidden, l.inter) > qmat.max_cols) // qmatvec's stack buffer
     {
         diag.set("experts file does not match this model's shape", .{});
         return bad;

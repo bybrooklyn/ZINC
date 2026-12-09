@@ -95,7 +95,7 @@ pub fn round(m: *const Model, sc: *Scratch, items: []const Item, logits: []f32, 
                 } else for (0..it.tokens.len) |j| {
                     const t = off[i] + j;
                     const st = it.st;
-                    gdn.core(c, st.pool, g, &st.layers[li].gdn.?, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..c.v_head_dim], row(ch.o, t, vd));
+                    gdn.core(c, st.pool, g, &st.layers[li].gdn.?, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], row(ch.o, t, vd));
                 };
                 st0.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
             },
@@ -131,6 +131,7 @@ pub fn round(m: *const Model, sc: *Scratch, items: []const Item, logits: []f32, 
         }
         st.pos += it.tokens.len;
     }
+    if (m.qch) |*q| q.applyRows(n, xs[0 .. n * H]);
     st0.matmat(m.lm_head, n, xs, logits[0 .. n * c.vocab_size]);
 }
 

@@ -15,6 +15,7 @@ const lane = @import("lane.zig");
 const Ticket = lane.Ticket;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Gpu = engine.Gpu;
+const spec_sel = @import("../engine/spec_sel.zig");
 
 /// A request's decode buffers and drafting state.
 pub const Round = struct {
@@ -33,6 +34,14 @@ pub const Round = struct {
     t0: u64 = 0, // a round alone: its start, its drafts' time
     draft_ns: u64 = 0,
     adapted: bool = false, // this round's depth from the slot's Depth (alone, opts.adapt)
+    sel: ?*spec_sel.Sel = null, // drafts chosen by expert cost (adapted rounds)
+    prev: u32 = 0, // the token before toks[0]
+    guess: f64 = -1,
+    drafted: usize = 0, // the first drafter's drafts verified (its score's count)
+    alt_v: usize = 0, // the second's
+    distinct: ?usize = null, // CPU experts the round read
+    conf: [32]f32 = undefined, // the first drafter's confidences (Drafter.confidence)
+    n_conf: usize = 0,
     // this tick
     len: usize = 1,
     k: usize = 0,
@@ -115,6 +124,9 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.proposed = 0;
     r.alt_n = 0;
     r.adapted = false;
+    r.sel = null;
+    r.distinct = null;
+    r.n_conf = 0;
     r.toks[0] = t.next;
     const o = r.opts orelse return;
     const room = t.budget - t.produced; // the pending token is handed over already
@@ -142,11 +154,16 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     if (!paused) {
         // alone: the slot session's Depth; in a batch, max_draft and the gate as before
         r.adapted = o.adapt and alone;
+        if (r.adapted) ss.spec_depth.atContext(ss.st.pos);
+        if (o.prior) |pr| ss.spec_depth.seed(pr);
         const want = if (r.adapted) ss.spec_depth.pick(out.len) else out.len;
         const t0 = Gpu.now();
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
         r.draft_ns = Gpu.now() - t0;
         if (r.proposed > want) return error.InvalidDraftCount;
+        if (r.proposed > 0) if (o.drafter.confidence) |f| {
+            r.n_conf = f(o.drafter.ctx, r.conf[0..@min(r.conf.len, r.proposed)]);
+        };
     }
     var k: usize = 0;
     while (k < r.proposed and out[k] < V) k += 1; // up to an invalid ID
@@ -164,8 +181,37 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
             r.alt_n = 0;
         }
     };
+    r.drafted = r.proposed;
+    r.alt_v = r.alt_n;
+    // alone and adapting: drafts priced by the experts they add (spec_pick)
+    if (r.adapted and t.constraint == null) if (ss.specSel()) |sl| {
+        r.sel = sl;
+        const h = ss.history.items;
+        r.prev = if (h.len >= 2) h[h.len - 2] else t.next;
+        const own = r.own[0..@min(r.proposed, k)];
+        const a = sl.apply(&ss.spec_depth, &ss.st, r.prev, t.next, out, k, r.alt[0..r.alt_n], own, r.conf[0..r.n_conf]);
+        const alt_all = r.alt_n;
+        k = a.k;
+        r.alt_n = a.kb;
+        r.guess = a.guess;
+        if (a.own < own.len) r.drafted = a.own;
+        r.alt_v = spec_sel.altVerified(r.alt[0..alt_all], a.kb, out[0..k]);
+    };
     r.k = k;
     r.len = k + 1;
+}
+
+/// Before an adapted round alone: its rows' routing logged (spec_sel).
+fn selBegin(r: *Round, st: *engine.State) void {
+    const sl = r.sel orelse return;
+    sl.begin(st, r.prev, r.toks[0], r.toks[1..r.len], r.alt[0..r.alt_n], r.guess);
+}
+
+fn selEnd(s: *Scheduler, t: *Ticket) void {
+    const r = t.rd.?;
+    const sl = r.sel orelse return;
+    const ss = s.sessionOf(t.slot);
+    r.distinct = sl.end(&ss.spec_depth, &ss.st);
 }
 
 /// The device trunk: streams with a VRAM slot together, then each other one alone, each
@@ -291,6 +337,8 @@ fn solo(s: *Scheduler, b: *batch_dev.BatchDev, t: *Ticket) !void {
     const r = t.rd.?;
     const st = &s.sessionOf(t.slot).st;
     const fed = streamFed(&.{t});
+    selBegin(r, st);
+    defer selEnd(s, t);
     if (r.len > 1 and r.alt_n > 0) { // two branches
         const la = r.len;
         const lb = r.alt_n + 1;
@@ -326,6 +374,8 @@ fn hostRound(s: *Scheduler, t: *Ticket) !void {
     const W = m.cfg.hidden_size * m.cfg.hc_count;
     const r = t.rd.?;
     const st = &s.sessionOf(t.slot).st;
+    selBegin(r, st);
+    defer selEnd(s, t);
     if (r.len > 1) try saveHost(s, r, st);
     defer st.gdn_round = null;
     const fed = streamFed(&.{t});
@@ -403,7 +453,9 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         s.trees += 1;
         if (rows.len > 0 and rows.ptr != st.streams.ptr) rows = rows[bo * W ..];
         path = r.toks[0..consumed];
-        if (r.opts.?.alt.?.observe) |ob| ob(r.opts.?.alt.?.ctx, leading(r.alt[0..r.alt_n], r.toks[1..consumed]), r.alt_n);
+        const alt_ok = leading(r.alt[0..r.alt_n], r.toks[1..consumed]);
+        if (r.opts.?.alt.?.observe) |ob| ob(r.opts.?.alt.?.ctx, alt_ok, r.alt_n);
+        if (r.adapted) ss.spec_depth.observeAlt(alt_ok, r.alt_n);
     } else if (r.len > 1) {
         if (s.bd) |*b| {
             if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
@@ -417,12 +469,16 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         const saved = s.drafts.enter(t.slot);
         defer s.drafts.leave(t.slot, saved);
         if (o.drafter.accept) |accept| accept(o.drafter.ctx, path[0..consumed], rows[0 .. consumed * W]);
+        recycle(s, r, o);
         // (the head's feed counts in the round's time)
-        if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
-        if (r.proposed > 0) {
-            const own = leading(r.own[0..@min(r.proposed, r.k)], path[1..consumed]);
-            if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.proposed);
-            if (r.adapted) ss.spec_depth.observe(own, r.proposed) else r.score(own, r.proposed);
+        if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed, r.distinct);
+        if (r.drafted > 0) {
+            const own = leading(r.own[0..@min(r.drafted, r.k)], path[1..consumed]);
+            if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.drafted);
+            if (r.adapted) {
+                ss.spec_depth.observe(own, r.drafted);
+                ss.spec_depth.observeConf(r.conf[0..@min(r.n_conf, r.drafted)], own);
+            } else r.score(own, r.drafted);
             s.drafted += r.proposed;
             s.accepted += own;
         }
@@ -433,6 +489,18 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         return;
     }
     if (s.emitWatched(t, w.next)) t.next = w.next;
+}
+
+/// Recycling drafters (Drafter.rows): each verified node and the top token after it.
+fn recycle(s: *Scheduler, r: *Round, o: spec.Options) void {
+    const nodes = if (r.alt_n > 0) r.nodes[0 .. r.len + r.alt_n + 1] else r.toks[0..r.len];
+    const alt = if (o.alt) |x| x.rows else null;
+    var top: [64]u32 = undefined;
+    if (nodes.len > top.len or (o.drafter.rows == null and alt == null)) return;
+    const V = s.model.cfg.vocab_size;
+    for (top[0..nodes.len], 0..) |*x, i| x.* = sampler.argmax(r.lg[i * V ..][0..V]);
+    if (o.drafter.rows) |f| f(o.drafter.ctx, nodes, top[0..nodes.len]);
+    if (alt) |f| f(o.alt.?.ctx, nodes, top[0..nodes.len]);
 }
 
 fn leading(drafts: []const u32, emitted: []const u32) usize {

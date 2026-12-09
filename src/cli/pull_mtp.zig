@@ -12,6 +12,23 @@ fn shellSafe(name: []const u8) bool {
     return true;
 }
 
+const J = std.json.Value;
+
+fn obj(v: ?J) !std.json.ObjectMap {
+    const x = v orelse return error.BadIndex;
+    return if (x == .object) x.object else error.BadIndex;
+}
+
+fn int(v: ?J) !u64 {
+    const x = v orelse return error.BadIndex;
+    return if (x == .integer and x.integer >= 0) @intCast(x.integer) else error.BadIndex;
+}
+
+fn str(v: ?J) ![]const u8 {
+    const x = v orelse return error.BadIndex;
+    return if (x == .string) x.string else error.BadIndex;
+}
+
 /// One tensor to copy: where it is in its shard and where it goes in the new file.
 pub const Piece = struct { name: []const u8, shard: []const u8, from: u64, len: u64, to: u64 };
 
@@ -23,17 +40,22 @@ pub fn plan(a: std.mem.Allocator, shards: []const []const u8, headers: []const [
     var at: u64 = 0;
     for (shards, headers, starts) |shard, hj, start| {
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, hj, .{});
-        var it = v.object.iterator();
+        var it = (try obj(v)).iterator();
         while (it.next()) |kv| {
             const name = kv.key_ptr.*;
             if (!std.mem.startsWith(u8, name, "mtp.")) continue;
-            const t = kv.value_ptr.object;
-            const offs = t.get("data_offsets").?.array.items;
-            const o0: u64 = @intCast(offs[0].integer);
-            const o1: u64 = @intCast(offs[1].integer);
+            const t = try obj(kv.value_ptr.*);
+            const offs = t.get("data_offsets") orelse return error.BadIndex;
+            if (offs != .array or offs.array.items.len != 2) return error.BadIndex;
+            const o0 = try int(offs.array.items[0]);
+            const o1 = try int(offs.array.items[1]);
+            if (o1 < o0) return error.BadIndex;
+            if (std.mem.indexOfAny(u8, name, "\"\\") != null) return error.BadIndex; // it goes into JSON as is
             if (pieces.items.len > 0) try hdr.append(a, ',');
-            try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, t.get("dtype").?.string });
-            for (t.get("shape").?.array.items, 0..) |d, i| try hdr.print(a, "{s}{d}", .{ if (i > 0) "," else "", d.integer });
+            try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, try str(t.get("dtype")) });
+            const shape = t.get("shape") orelse return error.BadIndex;
+            if (shape != .array) return error.BadIndex;
+            for (shape.array.items, 0..) |d, i| try hdr.print(a, "{s}{d}", .{ if (i > 0) "," else "", try int(d) });
             try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ at, at + o1 - o0 });
             try pieces.append(a, .{ .name = name, .shard = shard, .from = start + o0, .len = o1 - o0, .to = at });
             at += o1 - o0;
@@ -78,10 +100,10 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
     errdefer cwd.deleteFile(io, asm_path) catch {};
     try curl(a, "model.safetensors.index.json", null, tmp);
     const index = try cwd.readFileAlloc(io, tmp, a, .limited(64 << 20));
-    const iv = try std.json.parseFromSliceLeaky(std.json.Value, a, index, .{});
+    const iv = try obj(try std.json.parseFromSliceLeaky(std.json.Value, a, index, .{}));
     var shard_set: std.StringArrayHashMapUnmanaged(void) = .empty;
-    var wm = iv.object.get("weight_map").?.object.iterator();
-    while (wm.next()) |kv| if (std.mem.startsWith(u8, kv.key_ptr.*, "mtp.")) try shard_set.put(a, kv.value_ptr.string, {});
+    var wm = (try obj(iv.get("weight_map"))).iterator();
+    while (wm.next()) |kv| if (std.mem.startsWith(u8, kv.key_ptr.*, "mtp.")) try shard_set.put(a, try str(kv.value_ptr.*), {});
     if (shard_set.count() == 0) return error.NoMtpTensors;
     const shards = shard_set.keys();
     const headers = try a.alloc([]const u8, shards.len);

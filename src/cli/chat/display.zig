@@ -8,6 +8,7 @@ const live = @import("live.zig");
 const term = @import("term.zig");
 const text = @import("text.zig");
 const wrap = @import("wrap.zig");
+const headline = @import("../../tok/headline.zig");
 
 pub const Display = struct {
     out: *std.Io.Writer,
@@ -33,7 +34,10 @@ pub const Display = struct {
     st: live.State = .{},
     on: bool = false,
     lines: usize = 0,
+    widths: [1 + live.preview_lines]usize = undefined,
     tick: usize = 0,
+    /// thinking chunks so far (a token each, near enough)
+    think_n: usize = 0,
     t0: std.Io.Timestamp = undefined,
     lock: std.Io.Mutex = .init,
     ticker: ?std.Thread = null,
@@ -45,9 +49,11 @@ pub const Display = struct {
     /// Before the request: the spinner shows at once.
     pub fn begin(d: *Display) void {
         if (d.tty) d.width = term.width(1);
-        d.md = .{ .out = d.out, .color = d.color, .width = d.width };
-        d.dim = .{ .out = d.out, .color = d.color, .width = d.width, .markdown = false, .base = "\x1b[2;3m" };
+        // a column short of the edge: a full line leaves the cursor in no pending wrap
+        d.md = .{ .out = d.out, .color = d.color, .width = d.width -| 1 };
+        d.dim = .{ .out = d.out, .color = d.color, .width = d.width -| 1, .markdown = false, .base = "\x1b[2;3m" };
         d.think = .none;
+        d.think_n = 0;
         d.hn = 0;
         d.started = false;
         if (!d.color) return;
@@ -86,19 +92,29 @@ pub const Display = struct {
         }
     }
 
-    /// Redraw the live area in place (under `lock` once the ticker runs).
+    /// Up to the live area's first row: the rows its lines take now (a narrowed terminal
+    /// re-flows them).
+    fn home(d: *Display) void {
+        const up = live.rows(d.widths[0..d.lines], d.width) -| 1;
+        if (up > 0) d.out.print("\x1b[{d}A", .{up}) catch {};
+    }
+
+    /// Redraw the live area in place (under `lock` once the ticker runs), as one
+    /// synchronized update (terminals without it ignore the marks): no flicker.
     fn draw(d: *Display) void {
-        if (d.lines > 1) d.out.print("\x1b[{d}A", .{d.lines - 1}) catch {};
+        d.out.writeAll("\x1b[?2026h") catch {};
+        d.home();
         const t = if (d.st.phase == .thinking) d.think_start else d.t0;
-        d.lines = live.frame(d.out, &d.st, d.tick, secondsSince(d.io, t), d.width) catch 0;
-        d.out.writeAll("\x1b[J") catch {};
+        d.lines = live.frame(d.out, &d.st, d.tick, secondsSince(d.io, t), d.width, &d.widths) catch 0;
+        d.out.writeAll("\x1b[J\x1b[?2026l") catch {};
     }
 
     /// Erase the live area and stop the ticker.
     fn stopLive(d: *Display) void {
         d.lock.lockUncancelable(d.io);
         if (d.on) {
-            if (d.lines > 1) d.out.print("\x1b[{d}A", .{d.lines - 1}) catch {};
+            if (d.tty) d.width = term.width(1);
+            d.home();
             d.out.writeAll("\r\x1b[J") catch {};
             if (d.poll != null) d.out.writeAll("\x1b[?25h") catch {};
             d.on = false;
@@ -135,14 +151,18 @@ pub const Display = struct {
             if (d.think == .shown) d.stopLive();
         }
         if (d.think == .done) return;
+        d.think_n += 1;
         for (bytes) |b| if (d.hn < d.head.len) {
             const c: u8 = if (b < 0x20 or b == 0x7f) ' ' else b;
-            if (!(c == ' ' and (d.hn == 0 or d.head[d.hn - 1] == ' '))) {
+            if (d.hn > 0 and d.head[d.hn - 1] == 0xc2 and text.c1(c)) { // U+0080-U+009F
+                d.head[d.hn - 1] = ' ';
+            } else if (!(c == ' ' and (d.hn == 0 or d.head[d.hn - 1] == ' '))) {
                 d.head[d.hn] = c;
                 d.hn += 1;
             }
         };
         if (d.think == .shown) {
+            d.fit();
             try d.dim.feed(bytes);
             try d.out.flush();
             return;
@@ -163,33 +183,47 @@ pub const Display = struct {
             d.stopLive();
         }
         try d.closeThinking();
+        d.fit();
         try d.md.feed(b);
         try d.out.flush();
     }
 
+    /// A resized terminal: wrap the rest at the new width.
+    fn fit(d: *Display) void {
+        if (!d.tty) return;
+        const w = term.width(1);
+        if (w == d.width) return;
+        d.width = w;
+        d.md.width = w -| 1;
+        d.dim.width = w -| 1;
+    }
+
     fn closeThinking(d: *Display) !void {
+        var buf: [512]u8 = undefined;
         switch (d.think) {
             .none, .done => return,
             .shown => {
                 try d.dim.finish();
-                try d.out.writeAll("\n");
+                if (d.color) try d.out.writeAll(d.summary(&buf, secondsSince(d.io, d.think_start), false));
             },
             .live => if (d.color) {
-                var buf: [512]u8 = undefined;
-                try d.out.writeAll(d.collapsed(&buf, secondsSince(d.io, d.think_start)));
+                try d.out.writeAll(d.summary(&buf, secondsSince(d.io, d.think_start), true));
                 d.hinted = true;
             },
         }
         d.think = .done;
     }
 
-    /// "∴ thought 2.2s · first words of the reasoning…", one dim line.
-    fn collapsed(d: *const Display, buf: []u8, secs: f64) []const u8 {
-        var pre: [48]u8 = undefined;
-        const p = std.fmt.bufPrint(&pre, "∴ thought {d:.1}s", .{secs}) catch "∴ thought";
+    /// "∴ thought 2.2s · 380 tok · first words of the reasoning…", one dim line (the gist
+    /// only when the thinking was not shown).
+    fn summary(d: *const Display, buf: []u8, secs: f64, gist_too: bool) []const u8 {
+        var pre: [64]u8 = undefined;
+        const p = std.fmt.bufPrint(&pre, "∴ thought {d:.1}s · {d} tok", .{ secs, d.think_n }) catch "∴ thought";
+        if (!gist_too) return std.fmt.bufPrint(buf, "\x1b[2m{s}\x1b[0m\n", .{p}) catch "";
         const hint = if (d.hinted) "" else " (/think show)";
         const used = text.width(p) + hint.len + 4;
-        var gist = text.completePrefix(d.head[0..d.hn]);
+        var gb: [240]u8 = undefined;
+        var gist = headline.clean(&gb, text.completePrefix(d.head[0..d.hn])); // no art, fences or marks
         if (std.mem.indexOf(u8, gist, ". ")) |dot| gist = gist[0 .. dot + 1];
         var cut: [256]u8 = undefined;
         const g = if (d.width > used + 8) wrap.truncate(&cut, gist, d.width - used) else "";
@@ -203,18 +237,19 @@ fn secondsSince(io: std.Io, t: std.Io.Timestamp) f64 {
 }
 
 test "the collapsed thought fits on one line" {
-    var d: Display = .{ .out = undefined, .io = std.testing.io, .color = true, .width = 66 };
+    var d: Display = .{ .out = undefined, .io = std.testing.io, .color = true, .width = 76, .think_n = 380 };
     const r = "The user has just said \"hello\" — a simple greeting. There's no complex task here.";
     @memcpy(d.head[0..r.len], r);
     d.hn = r.len;
     var buf: [512]u8 = undefined;
     var vis: [512]u8 = undefined;
-    const l = live.strip(&vis, d.collapsed(&buf, 2.2));
-    try std.testing.expectEqualStrings("∴ thought 2.2s · The user has just said \"hello\"… (/think show)\n", l);
-    try std.testing.expect(text.width(l) < 66);
+    const l = live.strip(&vis, d.summary(&buf, 2.2, true));
+    try std.testing.expectEqualStrings("∴ thought 2.2s · 380 tok · The user has just said \"hello\"… (/think show)\n", l);
+    try std.testing.expect(text.width(l) < 76);
     d.hinted = true;
-    d.width = 30;
-    try std.testing.expectEqualStrings("∴ thought 2.2s · The user…\n", live.strip(&vis, d.collapsed(&buf, 2.2)));
+    d.width = 40;
+    try std.testing.expectEqualStrings("∴ thought 2.2s · 380 tok · The user…\n", live.strip(&vis, d.summary(&buf, 2.2, true)));
+    try std.testing.expectEqualStrings("∴ thought 2.2s · 380 tok\n", live.strip(&vis, d.summary(&buf, 2.2, false)));
 }
 
 fn never(_: *anyopaque) bool {

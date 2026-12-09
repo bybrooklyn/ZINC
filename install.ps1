@@ -42,7 +42,7 @@ if (-not (Test-Path (Join-Path $SrcDir "build.zig"))) {
     if (Test-Path (Join-Path $SrcDir ".git")) {
         git -C $SrcDir pull --ff-only
     } else {
-        git clone --depth 1 https://github.com/bybrooklyn/ZInC.git $SrcDir
+        git clone --depth 1 https://github.com/bybrooklyn/Zinc.git $SrcDir
     }
 }
 Push-Location $SrcDir

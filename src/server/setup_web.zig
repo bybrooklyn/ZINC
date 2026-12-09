@@ -95,8 +95,7 @@ pub fn runNoted(io: std.Io, argv: []const []const u8) bool {
 }
 
 fn selfExe(buf: []u8) []const u8 {
-    const n = std.c.readlink("/proc/self/exe", buf.ptr, buf.len);
-    return if (n > 0) buf[0..@intCast(n)] else "zn";
+    return @import("../sys/os.zig").selfExe(buf) orelse "zn";
 }
 
 fn begin(step: Step) void {

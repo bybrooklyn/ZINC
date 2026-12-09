@@ -267,6 +267,7 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8, file_work: *usize) !CMap {
                     k +%= 1;
                     work += 1;
                 }) {
+                    if (work >= cap) break; // one array of millions of <..> was not counted
                     const c = std.mem.indexOfScalarPos(u8, s, o, '>') orelse break;
                     try m.map.put(a, lo +% k, try utf16(a, try hexVal(a, s[o + 1 .. c])));
                     j = c;
@@ -369,6 +370,17 @@ fn literal(a: std.mem.Allocator, s: []const u8, i: *usize) ![]const u8 {
 fn content(a: std.mem.Allocator, s: []const u8, cmaps: *std.StringHashMapUnmanaged(*CMap), out: *std.ArrayList(u8)) !void {
     var stack: std.ArrayList(Op) = .empty;
     var marks: std.ArrayList(usize) = .empty;
+    const max_ops = 1 << 16;
+    const max_marks = 256;
+    const push = struct {
+        fn f(al: std.mem.Allocator, st: *std.ArrayList(Op), mk: *std.ArrayList(usize), op: Op, mo: usize, mm: usize) !void {
+            if (st.items.len >= mo or mk.items.len > mm) {
+                st.clearRetainingCapacity();
+                mk.clearRetainingCapacity();
+            }
+            try st.append(al, op);
+        }
+    }.f;
     var font: ?*CMap = null;
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
@@ -376,25 +388,31 @@ fn content(a: std.mem.Allocator, s: []const u8, cmaps: *std.StringHashMapUnmanag
         switch (c) {
             ' ', '\r', '\n', '\t', 0, 12 => {},
             '%' => i = std.mem.indexOfScalarPos(u8, s, i, '\n') orelse s.len,
-            '(' => try stack.append(a, .{ .str = try literal(a, s, &i) }),
+            '(' => try push(a, &stack, &marks, .{ .str = try literal(a, s, &i) }, max_ops, max_marks),
             '<' => if (i + 1 < s.len and s[i + 1] == '<') {
                 i += 1;
             } else {
                 const e = std.mem.indexOfScalarPos(u8, s, i, '>') orelse s.len;
-                try stack.append(a, .{ .str = try hexVal(a, s[i + 1 .. e]) });
+                try push(a, &stack, &marks, .{ .str = try hexVal(a, s[i + 1 .. e]) }, max_ops, max_marks);
                 i = e;
             },
             '>', '{', '}' => {},
-            '[' => try marks.append(a, stack.items.len),
+            '[' => {
+                if (marks.items.len >= max_marks or stack.items.len >= max_ops) {
+                    stack.clearRetainingCapacity();
+                    marks.clearRetainingCapacity();
+                }
+                try marks.append(a, stack.items.len);
+            },
             ']' => if (marks.pop()) |m| {
                 const arr = try a.dupe(Op, stack.items[m..]);
                 stack.shrinkRetainingCapacity(m);
-                try stack.append(a, .{ .arr = arr });
+                try push(a, &stack, &marks, .{ .arr = arr }, max_ops, max_marks);
             },
             '/' => {
                 var e = i + 1;
                 while (e < s.len and !isDelim(s[e])) e += 1;
-                try stack.append(a, .{ .name = s[i + 1 .. e] });
+                try push(a, &stack, &marks, .{ .name = s[i + 1 .. e] }, max_ops, max_marks);
                 i = e - 1;
             },
             else => {
@@ -404,7 +422,7 @@ fn content(a: std.mem.Allocator, s: []const u8, cmaps: *std.StringHashMapUnmanag
                 const w = s[i..e];
                 i = e - 1;
                 if (std.fmt.parseFloat(f32, w)) |v| {
-                    try stack.append(a, .{ .num = v });
+                    try push(a, &stack, &marks, .{ .num = v }, max_ops, max_marks);
                     continue;
                 } else |_| {}
                 try operator(a, w, stack.items, cmaps, &font, out);
@@ -478,6 +496,16 @@ test "hostile PDFs: cut and mutated copies never crash" {
     _ = try text(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Kids [2 0 R 2 0 R] >> endobj");
 }
 
+test "hostile PDFs: a content stream with no operators does not grow the operand stack without bound" {
+    var buf: [16 << 20]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const a = fba.allocator();
+    const stream = try rep(a, "0 ", 2 << 20); // 4 MiB
+    var cmaps: std.StringHashMapUnmanaged(*CMap) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    try content(a, stream, &cmaps, &out);
+}
+
 test "hostile PDFs: one big CMap named by many fonts is parsed once" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -490,6 +518,15 @@ test "hostile PDFs: one big CMap named by many fonts is parsed once" {
     try doc.appendSlice(a, ">> >> endobj");
     _ = try text(a, doc.items);
     try std.testing.expect(arena.queryCapacity() < 256 << 20); // was 2.5 GiB
+}
+
+test "hostile PDFs: one range's destination array stops at the map's budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: usize = 0;
+    const arr = try std.mem.concat(a, u8, &.{ "beginbfrange\n<0000> <ffff> [", try rep(a, "<0041>", max_cmap + 5000), "]\nendbfrange" });
+    try std.testing.expect((try parseCMap(a, arr, &w)).map.count() <= max_cmap and w <= max_cmap);
 }
 
 fn rep(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {

@@ -1,0 +1,249 @@
+#version 460
+// y = W x for one token, or Y[t] = W X[t] for a batch (matvec.cu's first part). E: 0 bf16,
+// 1 f16, 2 f32 (mv_*/mm_*); Q8: int8 rows with an f16 scale per 64, Q8G per 2^gl.
+#include "common.glsl"
+#include "exact.glsl"
+
+#ifdef E
+// two 16-bit weights of a word, dotted with a and b
+float half2dot(uint v, float a, float b) {
+#if E == 0
+    return bf(v & 0xffffu) * a + uintBitsToFloat(v & 0xffff0000u) * b;
+#else
+    vec2 h = unpackHalf2x16(v);
+    return h.x * a + h.y * b;
+#endif
+}
+
+float elem(ptr w, uint64_t i) {
+#if E == 2
+    return F32(w + i * 4).v[0];
+#elif E == 0
+    return bf(uint(U16(w + i * 2).v[0]));
+#else
+    return float(F16(w + i * 2).v[0]);
+#endif
+}
+
+// partial dot of one row, threads t, t+n, ...
+float rowPart(ptr w, ptr x, uint row, uint cols, uint t, uint n) {
+    float acc = 0.f;
+    uint64_t base = uint64_t(row) * cols;
+#if E != 2
+    if ((cols & 7) == 0) {
+        U32x4 r = U32x4(w + base * 2);
+        F32x4 xx = F32x4(x);
+        for (uint j = t; j < cols / 8; j += n) {
+            uvec4 v = r.v[j];
+            vec4 a = xx.v[2 * j], b = xx.v[2 * j + 1];
+            acc += half2dot(v.x, a.x, a.y) + half2dot(v.y, a.z, a.w) + half2dot(v.z, b.x, b.y) + half2dot(v.w, b.z, b.w);
+        }
+        return acc;
+    }
+#else
+    if ((cols & 3) == 0) {
+        F32x4 r = F32x4(w + base * 4), xx = F32x4(x);
+        for (uint j = t; j < cols / 4; j += n) acc += dot(r.v[j], xx.v[j]);
+        return acc;
+    }
+#endif
+    F32 xs = F32(x);
+    for (uint j = t; j < cols; j += n) acc += elem(w, base + j) * xs.v[j];
+    return acc;
+}
+#endif
+
+// int8 rows: cols bytes, then f16 scales (one per 2^gl), padded to 16
+uint64_t q8gRowBytes(uint cols, uint gl) { return (uint64_t(cols) + (cols >> gl) * 2 + 15) & ~uint64_t(15); }
+
+// int8 -> float, 4 at a time, dotted
+float dot4i8(int w, vec4 a) {
+    vec4 f = vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
+    return f.x * a.x + f.y * a.y + f.z * a.z + f.w * a.w;
+}
+
+
+#if defined(WARP) || defined(BLOCK)
+#ifdef Q8G
+PC { ptr w, x, y; uint rows, cols, gl; } p;
+#define PART rowPartQ8
+#elif defined(Q8)
+PC { ptr w, x, y; uint rows, cols; } p;
+#define PART rowPartQ8
+#else
+PC { ptr w, x, y; uint rows, cols; } p;
+#define PART rowPart
+#endif
+#if (defined(Q8) || defined(Q8G)) && !defined(MM)
+#ifdef Q8
+#define GL 6u
+#else
+#define GL p.gl
+#endif
+float rowPartQ8(ptr w, ptr x, uint row, uint cols, uint t, uint n) {
+    uint64_t r = w + uint64_t(row) * q8gRowBytes(cols, GL);
+    I32x4 rv = I32x4(r);
+    F16 sc = F16(r + cols);
+    F32x4 xx = F32x4(x);
+    float acc = 0.f;
+    for (uint j = t; j < cols / 16; j += n) {
+        ivec4 v = rv.v[j];
+        float part = dot4i8(v.x, xx.v[4 * j]) + dot4i8(v.y, xx.v[4 * j + 1]) + dot4i8(v.z, xx.v[4 * j + 2]) + dot4i8(v.w, xx.v[4 * j + 3]);
+        acc += float(sc.v[(j << 4) >> GL]) * part;
+    }
+    return acc;
+}
+#endif
+shared float part[32];
+void main() {
+#ifdef WARP
+    uint row = GIDX / 32, ln = TID.x & 31;
+    if (row >= p.rows) return;
+    float s = warpSum(PART(p.w, p.x, row, p.cols, ln, 32));
+    if (ln == 0) F32(p.y).v[row] = s;
+#else
+    float s = warpSum(PART(p.w, p.x, BID.x, p.cols, TID.x, BDIM.x));
+    if ((TID.x & 31) == 0) part[TID.x / 32] = s;
+    barrier();
+    if (TID.x < 32) {
+        s = TID.x < BDIM.x / 32 ? part[TID.x] : 0.f;
+        s = warpSum(s);
+        if (TID.x == 0) F32(p.y).v[BID.x] = s;
+    }
+#endif
+}
+#endif
+
+// batch: a warp per row and NT tokens (grid.y covers the batch); X [n][cols], Y [n][rows]
+#ifdef MM
+#define NT 8
+#ifdef Q8G
+PC { ptr w, x, y; uint rows, cols, n, gl; } p;
+#else
+PC { ptr w, x, y; uint rows, cols, n; } p;
+#endif
+void main() {
+    uint row = GIDX / 32, ln = TID.x & 31, t0 = BID.y * NT;
+    if (row >= p.rows || t0 >= p.n) return;
+    uint nt = min(NT, p.n - t0), cols = p.cols;
+    uint64_t xt = p.x + uint64_t(t0) * cols * 4;
+    float acc[NT];
+    for (int k = 0; k < NT; k++) acc[k] = 0.f;
+#if defined(Q8) || defined(Q8G)
+#ifdef Q8
+    const uint gl = 6;
+#else
+    uint gl = p.gl;
+#endif
+    uint64_t r = p.w + uint64_t(row) * q8gRowBytes(cols, gl);
+    I32x4 rv = I32x4(r);
+    F16 sc = F16(r + cols);
+    for (uint j = ln; j < cols / 16; j += 32) {
+        ivec4 v = rv.v[j];
+        float s = float(sc.v[(j << 4) >> gl]);
+        for (uint k = 0; k < NT; k++)
+            if (k < nt) {
+                F32x4 xx = F32x4(xt + uint64_t(k) * cols * 4);
+                acc[k] += s * (dot4i8(v.x, xx.v[4 * j]) + dot4i8(v.y, xx.v[4 * j + 1]) + dot4i8(v.z, xx.v[4 * j + 2]) + dot4i8(v.w, xx.v[4 * j + 3]));
+            }
+    }
+#else
+    uint64_t base = uint64_t(row) * cols;
+#if E != 2
+    if ((cols & 7) == 0) {
+        U32x4 rr = U32x4(p.w + base * 2);
+        for (uint j = ln; j < cols / 8; j += 32) {
+            uvec4 v = rr.v[j];
+            float f[8];
+            uint u[4] = uint[4](v.x, v.y, v.z, v.w);
+            for (int i = 0; i < 4; i++) {
+#if E == 0
+                f[2 * i] = bf(u[i] & 0xffffu), f[2 * i + 1] = uintBitsToFloat(u[i] & 0xffff0000u);
+#else
+                vec2 h = unpackHalf2x16(u[i]);
+                f[2 * i] = h.x, f[2 * i + 1] = h.y;
+#endif
+            }
+            for (uint k = 0; k < NT; k++)
+                if (k < nt) {
+                    F32x4 xr = F32x4(xt + uint64_t(k) * cols * 4);
+                    vec4 a = xr.v[2 * j], b = xr.v[2 * j + 1];
+                    acc[k] += f[0] * a.x + f[1] * a.y + f[2] * a.z + f[3] * a.w + f[4] * b.x + f[5] * b.y + f[6] * b.z + f[7] * b.w;
+                }
+        }
+    } else
+#endif
+    {
+        for (uint j = ln; j < cols; j += 32) {
+            float wv = elem(p.w, base + j);
+            for (uint k = 0; k < NT; k++)
+                if (k < nt) acc[k] += wv * F32(xt + uint64_t(k) * cols * 4).v[j];
+        }
+    }
+#endif
+    for (uint k = 0; k < NT; k++) {
+        float s = warpSum(acc[k]);
+        if (ln == 0 && k < nt) F32(p.y + (uint64_t(t0 + k) * p.rows + row) * 4).v[0] = s;
+    }
+}
+#endif
+
+// x as int8 with an f32 scale per 64 (a warp per group, 2 values a lane)
+#ifdef K_k_quant_x
+PC { ptr x, xq, xs; uint cols; } p;
+void main() {
+    uint g = BID.x * (BDIM.x / 32) + TID.x / 32, ln = TID.x & 31;
+    if (g * 64 >= p.cols) return;
+    F32 x = F32(p.x);
+    float a = x.v[g * 64 + ln], b = x.v[g * 64 + 32 + ln];
+    float m = warpMax(max(abs(a), abs(b)));
+    float s = divRn(m, 127.f), inv = m > 0.f ? divRn(127.f, m) : 0.f; // (as CUDA divides: exactly)
+    I8(p.xq).v[g * 64 + ln] = int8_t(int(roundEven(a * inv)));
+    I8(p.xq).v[g * 64 + 32 + ln] = int8_t(int(roundEven(b * inv)));
+    if (ln == 0) F32(p.xs).v[g] = s;
+}
+#endif
+
+// int8 weights x int8 activations
+#if defined(K_mv_warp_q8q8) || defined(K_mv_block_q8q8)
+PC { ptr w, xq, xs, y; uint rows, cols; } p;
+float rowPartQ8Q8(uint row, uint t, uint n) {
+    uint cols = p.cols;
+    uint64_t r = p.w + uint64_t(row) * q8gRowBytes(cols, 6);
+    I32x4 rv = I32x4(r), a4 = I32x4(p.xq);
+    F16 sc = F16(r + cols);
+    F32 xs = F32(p.xs);
+    float acc = 0.f;
+    for (uint j = t; j < cols / 16; j += n) {
+        ivec4 v = rv.v[j], a = a4.v[j];
+        int d = dp4a(v.x, a.x, 0);
+        d = dp4a(v.y, a.y, d);
+        d = dp4a(v.z, a.z, d);
+        d = dp4a(v.w, a.w, d);
+        acc += float(sc.v[j / 4]) * xs.v[j / 4] * float(d);
+    }
+    return acc;
+}
+shared float part[32];
+void main() {
+#ifdef K_mv_warp_q8q8
+    uint row = GIDX / 32, ln = TID.x & 31;
+    if (row >= p.rows) return;
+    float s = warpSum(rowPartQ8Q8(row, ln, 32));
+    if (ln == 0) F32(p.y).v[row] = s;
+#else
+    float s = warpSum(rowPartQ8Q8(BID.x, TID.x, BDIM.x));
+    if ((TID.x & 31) == 0) part[TID.x / 32] = s;
+    barrier();
+    if (TID.x < 32) {
+        s = TID.x < BDIM.x / 32 ? part[TID.x] : 0.f;
+        s = warpSum(s);
+        if (TID.x == 0) F32(p.y).v[BID.x] = s;
+    }
+#endif
+}
+#endif
+
+#ifdef SKINNY
+#include "skinny.glsl"
+#endif

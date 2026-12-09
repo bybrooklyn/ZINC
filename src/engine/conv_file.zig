@@ -161,7 +161,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, path: []const u8, st: *State, prom
     const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer f.close(io);
     const size = (try f.stat(io)).size;
-    _ = std.os.linux.fadvise(f.handle, 0, 0, std.os.linux.POSIX_FADV.SEQUENTIAL);
+    if (@import("builtin").os.tag == .linux) _ = std.os.linux.fadvise(f.handle, 0, 0, std.os.linux.POSIX_FADV.SEQUENTIAL);
     const buf = try a.alloc(u8, io_buf);
     defer a.free(buf);
     var src: Source = .{ .f = f, .io = io, .buf = buf, .size = size };

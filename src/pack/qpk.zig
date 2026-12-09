@@ -380,10 +380,10 @@ pub const StreamWriter = struct {
         const out_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}", .{self.out_path}, 0);
         defer self.alloc.free(out_z);
 
-        const out_fd = std.c.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        var out_fd = std.c.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
         if (out_fd < 0) return error.IoFailed;
         errdefer {
-            _ = std.c.close(out_fd);
+            if (out_fd >= 0) _ = std.c.close(out_fd); // closed already: its number may be reused
             _ = std.c.unlink(tmp_path.ptr);
         }
 
@@ -429,7 +429,9 @@ pub const StreamWriter = struct {
         var file_hash: [32]u8 = undefined;
         hasher.final(&file_hash);
         try posixWriteAll(out_fd, &file_hash);
+        if (std.c.fsync(out_fd) != 0) return error.IoFailed;
         _ = std.c.close(out_fd);
+        out_fd = -1;
 
         _ = std.c.close(self.payload_fd);
         self.payload_fd = -1;
@@ -586,4 +588,17 @@ test "M1: byte-flip, truncation, overlap, and 10k fuzz" {
             mut_pk.deinit();
         } else |_| {}
     }
+}
+
+test "StreamWriter: a failed rename leaves no temp file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "out/x"); // out: a non-empty directory
+    const out = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/out", .{tmp.sub_path});
+    defer std.testing.allocator.free(out);
+    var sw = try StreamWriter.init(std.testing.allocator, out);
+    defer sw.deinit();
+    try sw.append("t", .fp16, 16, .none, 0, 1, 2, &.{ 1, 2, 3, 4 });
+    try std.testing.expectError(error.IoFailed, sw.finish(@splat(0), @splat(0), 0));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "out.new", .{}));
 }

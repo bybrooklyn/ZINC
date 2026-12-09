@@ -37,7 +37,7 @@ fn has(s: []const u8, part: []const u8) bool {
     return std.mem.indexOf(u8, s, part) != null;
 }
 
-const forced = "{\"seed\":3,\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":150,\"stream\":true,\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"zig?\"}],";
+const forced = "{\"seed\":3,\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":400,\"stream\":true,\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"zig?\"}],";
 
 test "server tools on /v1/messages and /v1/responses: blocks, items, limits, refusals" {
     const gpa = testing.allocator;
@@ -59,7 +59,7 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     defer rt.reg.deinit();
     try rt.reg.add(.{ .name = "web_search", .description = "Search the web", .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"enum\":[\"zig\"]}},\"required\":[\"query\"]}", .verb = "Searching", .subject = "query", .untrusted = true, .call = Web.call });
     try rt.reg.add(.{ .name = "run_code", .description = "Run code", .schema = "{\"type\":\"object\"}", .call = Web.call });
-    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 150, .read_timeout_ms = 5000, .tools = &rt };
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .read_timeout_ms = 5000, .tools = &rt };
 
     // Claude Code's request as sent: answered as a stream, no zinc events, no other built-in
     const cc = try post(a, cfg, "/v1/messages", captured);
@@ -72,7 +72,7 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     try testing.expect(has(s, "\"partial_json\":\"{\\\"query\\\":\\\"zig\\\"}\""));
     try testing.expect(has(s, "\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_t"));
     try testing.expect(has(s, "\"type\":\"web_search_result\",\"url\":\"https://ziglang.org/\",\"title\":\"filtered\",\"encrypted_content\":\"zinc:"));
-    try testing.expect(has(s, "\"server_tool_use\":{\"web_search_requests\":1"));
+    try testing.expect(has(s, "\"server_tool_use\":{\"web_search_requests\":") and !has(s, "\"web_search_requests\":0")); // the tiny model may search twice
     try testing.expect(!has(s, "\"type\":\"tool_use\""));
 
     // max_uses 0: the call is answered with the error, not run
@@ -80,7 +80,7 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     try testing.expect(has(m, "\"content\":{\"type\":\"web_search_tool_result_error\",\"error_code\":\"max_uses_exceeded\"}"));
 
     // one JSON message when not streamed
-    const j = try post(a, cfg, "/v1/messages", "{\"seed\":3,\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":150,\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"zig?\"}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}");
+    const j = try post(a, cfg, "/v1/messages", "{\"seed\":3,\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":400,\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"zig?\"}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}");
     const jb = j[(std.mem.indexOf(u8, j, "\r\n\r\n") orelse return error.NoBody) + 4 ..];
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, jb, .{});
     const content = v.object.get("content").?.array.items;
@@ -99,10 +99,10 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     try testing.expect(std.mem.startsWith(u8, both, "HTTP/1.1 400"));
 
     // Responses: a web_search_call item (searching, then completed) with the query and sources
-    const r = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":150,\"stream\":true,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search\"}]}");
+    const r = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"stream\":true,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search\"}]}");
     try testing.expect(has(r, "event: response.web_search_call.searching") and has(r, "event: response.completed"));
     try testing.expect(has(r, "\"type\":\"web_search_call\",\"id\":\"ws_") and has(r, "\"action\":{\"type\":\"search\",\"query\":\"zig\",\"sources\":[{\"type\":\"url\",\"url\":\"https://ziglang.org/\"}]}"));
-    const rj = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":150,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search_preview\"}]}");
+    const rj = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search_preview\"}]}");
     try testing.expect(std.mem.startsWith(u8, rj, "HTTP/1.1 200") and has(rj, "\"type\":\"web_search_call\"") and has(rj, "\"object\":\"response\""));
     const rbad = try post(a, cfg, "/v1/responses", "{\"input\":\"x\",\"tools\":[{\"type\":\"file_search\"}]}");
     try testing.expect(std.mem.startsWith(u8, rbad, "HTTP/1.1 400"));

@@ -14,6 +14,18 @@ fn fill(a: std.mem.Allocator, r: std.Random, n: usize, s: f32) ![]f32 {
     return v;
 }
 
+test "forState refuses past max_layers" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const St = struct { layers: [257]struct { gdn: ?gdn.GdnState } };
+    var st: St = .{ .layers = @splat(.{ .gdn = null }) };
+    try testing.expectError(error.TooManyLayers, Round.forState(gpa, &model.cfg, &st, 16));
+}
+
 test "a round's pass and commit through GDN give sequential decoding's numbers, bit for bit" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);
@@ -53,18 +65,17 @@ test "a round's pass and commit through GDN give sequential decoding's numbers, 
         try testing.expectEqualSlices(f32, keep_s, base.s);
         try testing.expectEqualSlices(f32, keep_h, base.hist);
         const qkv = try a.alloc(f32, cd);
-        const delta = try a.alloc(f32, c.v_head_dim);
         const want = try a.alloc(f32, vd);
         var o0: usize = 0;
         for (segs, 0..) |len, si| {
             // each branch token by token from the base; its outputs, then each prefix's state
             var seq: gdn.GdnState = .{ .s = try a.dupe(f32, base.s), .hist = try a.dupe(f32, base.hist) };
             for (o0..o0 + len) |t| {
-                gdn.core(c, null, g, &seq, raw[t * cd ..][0..cd], z[t * vd ..][0..vd], ga[t * nv ..][0..nv], gb[t * nv ..][0..nv], qkv, delta, want);
+                gdn.core(c, null, g, &seq, raw[t * cd ..][0..cd], z[t * vd ..][0..vd], ga[t * nv ..][0..nv], gb[t * nv ..][0..nv], qkv, want);
                 try testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(o[t * vd ..][0..vd]));
                 const kept = t - o0 + 1;
                 var st = [_]struct { gdn: ?gdn.GdnState }{.{ .gdn = .{ .s = try a.dupe(f32, base.s), .hist = try a.dupe(f32, base.hist) } }};
-                r.commit(c, null, model.layers[li .. li + 1], &st, si, kept, qkv, delta, try a.alloc(f32, vd));
+                r.commit(c, null, model.layers[li .. li + 1], &st, si, kept, qkv, try a.alloc(f32, vd));
                 try testing.expectEqualSlices(u32, @ptrCast(seq.s), @ptrCast(st[0].gdn.?.s));
                 try testing.expectEqualSlices(u32, @ptrCast(seq.hist), @ptrCast(st[0].gdn.?.hist));
             }

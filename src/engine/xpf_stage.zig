@@ -9,7 +9,8 @@ const chunk = 8 << 20;
 const ring = 64; // jobs in flight at most (xpf.max_ring)
 
 /// A piece: wait for `free` on the copy stream, copy each src to its dst, record `done`.
-pub const Job = struct { src: [4][]const u8, dst: [4]hal.DevPtr, free: hal.Event, done: hal.Event };
+pub const Seg = struct { src: []const u8, dst: hal.DevPtr };
+pub const Job = struct { segs: []const Seg, free: hal.Event, done: hal.Event };
 
 pub const Stager = struct {
     gpa: std.mem.Allocator,
@@ -18,6 +19,8 @@ pub const Stager = struct {
     bufs: [2]hal.HostRing = .{ .{}, .{} },
     ev: [2]hal.Event = .{ null, null },
     jobs: [ring]Job = undefined,
+    segs: []Seg = &.{}, // [ring][max_seg]: each job's own copy
+    max_seg: usize = 0,
     pushed: std.atomic.Value(u32) = .init(0),
     recorded: std.atomic.Value(u32) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
@@ -25,10 +28,11 @@ pub const Stager = struct {
     thread: ?std.Thread = null,
     step: usize = chunk, // bytes a buffer fill (tests make it small)
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, copy: hal.Stream) !*Stager {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, copy: hal.Stream, max_seg: usize) !*Stager {
         const s = try gpa.create(Stager);
-        s.* = .{ .gpa = gpa, .io = io, .copy = copy };
+        s.* = .{ .gpa = gpa, .io = io, .copy = copy, .max_seg = max_seg };
         errdefer s.deinit();
+        s.segs = try gpa.alloc(Seg, ring * max_seg);
         for (&s.bufs, &s.ev) |*b, *e| {
             b.* = try B.allocHostRing(chunk);
             e.* = B.createEvent() orelse return error.GpuEventFailed;
@@ -49,13 +53,16 @@ pub const Stager = struct {
             if (b.host_ptr != null) B.freeHostRing(b);
             if (e != null) B.destroyEvent(e);
         }
+        s.gpa.free(s.segs);
         s.gpa.destroy(s);
     }
 
     /// Queue a job (its free event already recorded); returns its number.
     pub fn push(s: *Stager, j: Job) u32 {
         const n = s.pushed.load(.monotonic);
-        s.jobs[n % ring] = j;
+        const own = s.segs[n % ring * s.max_seg ..][0..j.segs.len];
+        @memcpy(own, j.segs);
+        s.jobs[n % ring] = .{ .segs = own, .free = j.free, .done = j.done };
         s.pushed.store(n + 1, .release);
         s.io.futexWake(u32, &s.pushed.raw, 1);
         return n;
@@ -87,7 +94,9 @@ pub const Stager = struct {
 
     fn one(s: *Stager, j: Job, hb: *usize) !void {
         try B.waitEvent(s.copy, j.free);
-        for (j.src, j.dst) |src, dst| {
+        for (j.segs) |sg| {
+            const src = sg.src;
+            const dst = sg.dst;
             var off: usize = 0;
             while (off < src.len) {
                 const n = @min(s.step, chunk, src.len - off);

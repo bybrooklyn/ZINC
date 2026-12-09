@@ -185,7 +185,8 @@ const IfAddrs = extern struct {
     data: ?*anyopaque,
 };
 
-/// This machine's Tailscale IPv4 address (tailscale0, else any 100.64/10 one); null if none.
+/// This machine's Tailscale IPv4 address (tailscale0, else a 100.64/10 one on another
+/// tailscale* or a macOS utun interface); null if none.
 pub fn tailscaleAddr() ?[4]u8 {
     var list: ?*IfAddrs = null;
     if (getifaddrs(&list) != 0) return null;
@@ -196,11 +197,23 @@ pub fn tailscaleAddr() ?[4]u8 {
         const sa = e.addr orelse continue;
         if (sa.family != std.c.AF.INET) continue;
         const a: [4]u8 = @bitCast(@as(*const std.c.sockaddr.in, @ptrCast(@alignCast(sa))).addr);
-        if (classify4(a) != .tailscale) continue;
-        if (std.mem.eql(u8, std.mem.span(e.name), "tailscale0")) return a;
-        best = best orelse a;
+        switch (tunnel(std.mem.span(e.name), a)) {
+            .exact => return a,
+            .maybe => best = best orelse a,
+            .no => {},
+        }
     }
     return best;
+}
+
+/// 100.64/10 on eth0, wlan0 or ppp0 is carrier-grade NAT (or a cloud network): its other
+/// hosts are not Tailscale peers. Only Tailscale's own interfaces count.
+const Tunnel = enum { exact, maybe, no };
+
+fn tunnel(name: []const u8, a: [4]u8) Tunnel {
+    if (classify4(a) != .tailscale) return .no;
+    if (std.mem.eql(u8, name, "tailscale0")) return .exact;
+    return if (std.mem.startsWith(u8, name, "tailscale") or std.mem.startsWith(u8, name, "utun")) .maybe else .no;
 }
 
 test "MCP edits and restarts need the key from every peer" {
@@ -217,6 +230,15 @@ test "MCP edits and restarts need the key from every peer" {
     // reads stay keyless there
     try std.testing.expectEqual(Verdict.ok, check("k", .loopback, "GET /zinc/mcp HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     try std.testing.expectEqual(Verdict.ok, check(null, .loopback, "PUT /zinc/settings HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+}
+
+test "a 100.64/10 address on another interface (CGNAT) is not the Tailscale address" {
+    const ts: [4]u8 = .{ 100, 101, 1, 2 };
+    try std.testing.expectEqual(Tunnel.exact, tunnel("tailscale0", ts));
+    try std.testing.expectEqual(Tunnel.maybe, tunnel("utun4", ts));
+    try std.testing.expectEqual(Tunnel.maybe, tunnel("tailscale1", ts));
+    for ([_][]const u8{ "eth0", "wlan0", "ppp0", "enp5s0", "en0" }) |n| try std.testing.expectEqual(Tunnel.no, tunnel(n, ts));
+    try std.testing.expectEqual(Tunnel.no, tunnel("tailscale0", .{ 192, 168, 1, 2 }));
 }
 
 test "a 100.64/10 source that did not reach the Tailscale address is not trusted" {

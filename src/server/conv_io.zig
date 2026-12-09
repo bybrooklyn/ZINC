@@ -85,6 +85,7 @@ fn one(gpa: std.mem.Allocator, io: std.Io, v: Value, out: *std.ArrayList(cs.Conv
         var copy = try cloneValue(c.a(), m);
         // stored token ids go in verbatim (control tokens too): never from a file
         for ([_][]const u8{ "ids", "ids_after", "ids_span" }) |k| _ = copy.object.orderedRemove(k);
+        try copy.object.put(c.a(), "tainted", .{ .bool = true }); // a file is untrusted text: tools ask
         if (str(copy.object, "id") == null) try copy.object.put(c.a(), "id", .{ .string = try cs.newId(c.a(), io, 'm') });
         try c.msgs.append(c.a(), copy);
     }
@@ -120,6 +121,7 @@ fn upstream(gpa: std.mem.Allocator, io: std.Io, conv: std.json.ObjectMap, msgs: 
         if (o.get("timings")) |t| try msg.object.put(a, "stats", try cloneValue(a, t));
         if (o.get("extra")) |x| if (x == .array and x.array.items.len > 0) try msg.object.put(a, "attachments", try cloneValue(a, x));
         if (o.get("timestamp")) |t| if (t == .integer) try msg.object.put(a, "time", t);
+        try msg.object.put(a, "tainted", .{ .bool = true });
         try c.msgs.append(a, msg);
     }
     try out.append(gpa, c);
@@ -206,4 +208,9 @@ test "export and import: our JSON round trip, Markdown, upstream JSON and JSONL"
     var g = try s.load(gpa, forged[0]);
     defer g.deinit();
     try std.testing.expect(g.msgs.items[0].object.get("ids") == null and g.msgs.items[0].object.get("ids_after") == null);
+    // imported history may carry an injection: the next turns gate tools as after a web page
+    const forged2 = try import(a, &s, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\",\"tainted\":false}]}");
+    var h = try s.load(gpa, forged2[0]);
+    defer h.deinit();
+    for ([_][]const Value{ h.msgs.items, e.msgs.items, f.msgs.items }) |ms| try std.testing.expect(@import("conv_tools.zig").taintedHistory(ms));
 }

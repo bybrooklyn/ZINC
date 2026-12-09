@@ -1,0 +1,537 @@
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_stock_price", "description": "Get the current stock price", "parameters": {"type": "object", "properties": {"company": {"type": "string", "description": "The name of the company"}}, "required": ["company"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, can you tell me the current stock price of Apple Inc.?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_stock_price>
+<parameter=company>
+Apple Inc.
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"stock_price": "$150.75"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The current stock price of Apple Inc. is $150.75.<|im_end|>
+<|im_start|>user
+That's great! Can you also tell me the stock price of Microsoft?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_stock_price>
+<parameter=company>
+Microsoft
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"stock_price": "$210.22"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The current stock price of Microsoft is $210.22.<|im_end|>
+<|im_start|>user
+Thank you for the information.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_qr_code", "description": "Generate a QR code for a given text or URL", "parameters": {"type": "object", "properties": {"content": {"type": "string", "description": "The text or URL for which the QR code is to be generated"}, "size": {"type": "integer", "description": "The size of the QR code"}, "format": {"type": "string", "description": "The format of the QR code (e.g. PNG, SVG)"}}, "required": ["content"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need a QR code for my website.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Could you please provide me with the URL of your website?<|im_end|>
+<|im_start|>user
+Yes, it's www.mywebsite.com.<|im_end|>
+<|im_start|>assistant
+<think></think>Great! What size and format would you like for your QR code?<|im_end|>
+<|im_start|>user
+I would like it to be 500 pixels and in PNG format.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_qr_code>
+<parameter=content>
+www.mywebsite.com
+</parameter>
+<parameter=size>
+500
+</parameter>
+<parameter=format>
+PNG
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "QR code generated successfully", "data": {"qr_code": "www.qr-code.com/mywebsite"}}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Your QR code has been generated successfully. You can access it at www.qr-code.com/mywebsite.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_distance", "description": "Calculate the distance between two locations", "parameters": {"type": "object", "properties": {"origin": {"type": "string", "description": "The origin location"}, "destination": {"type": "string", "description": "The destination location"}}, "required": ["origin", "destination"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to know the distance between New York and Los Angeles.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+New York
+</parameter>
+<parameter=destination>
+Los Angeles
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 2448.2, "units": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between New York and Los Angeles is approximately 2448.2 miles.<|im_end|>
+<|im_start|>user
+That's quite far. What about the distance from New York to Chicago?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+New York
+</parameter>
+<parameter=destination>
+Chicago
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 791.8, "units": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between New York and Chicago is approximately 791.8 miles.<|im_end|>
+<|im_start|>user
+Thanks for the information!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "create_calendar_event", "description": "Create a new event in the calendar", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "The title of the event"}, "date": {"type": "string", "description": "The date of the event"}, "start_time": {"type": "string", "description": "The start time of the event"}, "end_time": {"type": "string", "description": "The end time of the event"}}, "required": ["title", "date", "start_time", "end_time"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need to create a new event in my calendar.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Could you please provide me with the title, date, start time, and end time of the event?<|im_end|>
+<|im_start|>user
+The title is "Project Meeting", the date is 15th March, the start time is 10:00 AM and the end time is 11:30 AM.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=create_calendar_event>
+<parameter=title>
+Project Meeting
+</parameter>
+<parameter=date>
+15th March
+</parameter>
+<parameter=start_time>
+10:00 AM
+</parameter>
+<parameter=end_time>
+11:30 AM
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "The event 'Project Meeting' has been successfully created for 15th March from 10:00 AM to 11:30 AM."}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The event 'Project Meeting' has been successfully created for 15th March from 10:00 AM to 11:30 AM. Is there anything else you need help with?<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_movie", "description": "Search for a movie based on title or genre", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "The title of the movie"}, "genre": {"type": "string", "description": "The genre of the movie"}, "release_year": {"type": "integer", "description": "The release year of the movie"}}}}}
+{"type": "function", "function": {"name": "calculate_gpa", "description": "Calculate the Grade Point Average (GPA) based on grades and credits", "parameters": {"type": "object", "properties": {"grades": {"type": "array", "items": {"type": "string"}, "description": "The grades obtained in each course"}, "credits": {"type": "array", "items": {"type": "number"}, "description": "The credit hours for each course"}}, "required": ["grades", "credits"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you find a movie for me?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course! Could you please provide me with the title, genre, or release year of the movie you're looking for?<|im_end|>
+<|im_start|>user
+I am looking for a comedy movie released in 2019.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_movie>
+<parameter=genre>
+comedy
+</parameter>
+<parameter=release_year>
+2019
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "Jumanji: The Next Level", "genre": "Comedy", "release_year": 2019}, {"title": "Zombieland: Double Tap", "genre": "Comedy", "release_year": 2019}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found two comedy movies released in 2019 for you. They are "Jumanji: The Next Level" and "Zombieland: Double Tap". Would you like more information on these movies?<|im_end|>
+<|im_start|>user
+Yes, tell me more about "Jumanji: The Next Level".<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_movie>
+<parameter=title>
+Jumanji: The Next Level
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "Jumanji: The Next Level", "genre": "Comedy", "release_year": 2019, "director": "Jake Kasdan", "cast": ["Dwayne Johnson", "Kevin Hart", "Jack Black", "Karen Gillan"], "plot": "The gang is back but the game has changed. As they return to rescue one of their own, the players will have to brave parts unknown from arid deserts to snowy mountains, to escape the world's most dangerous game."}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>"Jumanji: The Next Level" is a comedy movie released in 2019. It was directed by Jake Kasdan and stars Dwayne Johnson, Kevin Hart, Jack Black, and Karen Gillan. The plot is as follows: The gang is back but the game has changed. As they return to rescue one of their own, the players will have to brave parts unknown from arid deserts to snowy mountains, to escape the world's most dangerous game.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_current_time", "description": "Get the current time", "parameters": {}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+What is the current time?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_current_time>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"time": "10:30 AM"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The current time is 10:30 AM.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "analyze_sentiment", "description": "Analyze the sentiment of a given text", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "The text to be analyzed"}}, "required": ["text"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you analyze the sentiment of this text for me? "I am feeling really happy today because I got a promotion at work."<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=analyze_sentiment>
+<parameter=text>
+I am feeling really happy today because I got a promotion at work.
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"sentiment": "positive", "confidence": 0.98}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The sentiment of the text is positive with a confidence of 98%. It seems like you're having a great day!<|im_end|>
+<|im_start|>user
+That's correct! How about this one? "I am really upset because I lost my wallet."<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=analyze_sentiment>
+<parameter=text>
+I am really upset because I lost my wallet.
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"sentiment": "negative", "confidence": 0.95}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The sentiment of the text is negative with a confidence of 95%. It seems like you're having a tough day. I'm sorry to hear about your wallet.<|im_end|>
+<|im_start|>user
+Yeah, it's been a rough day. Thanks for your help.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you need anything else, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_tip", "description": "Calculate the tip amount", "parameters": {"type": "object", "properties": {"bill_amount": {"type": "number", "description": "The total bill amount"}, "tip_percentage": {"type": "number", "description": "The percentage of tip to give"}}, "required": ["bill_amount", "tip_percentage"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help with calculating a tip. My bill amount is $50 and I want to leave a 15% tip.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_tip>
+<parameter=bill_amount>
+50
+</parameter>
+<parameter=tip_percentage>
+15
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"tip_amount": 7.5}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the bill amount of $50 and a tip percentage of 15%, the tip amount you should leave is $7.5.<|im_end|>
+<|im_start|>user
+Great, thank you! What if I want to leave a 20% tip instead?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_tip>
+<parameter=bill_amount>
+50
+</parameter>
+<parameter=tip_percentage>
+20
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"tip_amount": 10}
+<|im_end|>
+<|im_start|>assistant
+<think></think>If you want to leave a 20% tip on a $50 bill, the tip amount would be $10.<|im_end|>
+<|im_start|>user
+Perfect, thanks for your help!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_books", "description": "Search for books based on title or author", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "The title or author to search for"}}, "required": ["query"]}}}
+{"type": "function", "function": {"name": "create_todo", "description": "Create a new todo item", "parameters": {"type": "object", "properties": {"task": {"type": "string", "description": "The task description"}, "due_date": {"type": "string", "format": "date", "description": "The due date of the task"}}, "required": ["task", "due_date"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I am looking for books by J.K. Rowling. Can you help me find them?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=query>
+J.K. Rowling
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"books": ["Harry Potter and the Philosopher's Stone", "Harry Potter and the Chamber of Secrets", "Harry Potter and the Prisoner of Azkaban", "Harry Potter and the Goblet of Fire", "Harry Potter and the Order of the Phoenix", "Harry Potter and the Half-Blood Prince", "Harry Potter and the Deathly Hallows", "The Casual Vacancy", "The Cuckoo's Calling", "The Silkworm", "Career of Evil", "Lethal White", "Troubled Blood"]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found several books by J.K. Rowling. Here they are: "Harry Potter and the Philosopher's Stone", "Harry Potter and the Chamber of Secrets", "Harry Potter and the Prisoner of Azkaban", "Harry Potter and the Goblet of Fire", "Harry Potter and the Order of the Phoenix", "Harry Potter and the Half-Blood Prince", "Harry Potter and the Deathly Hallows", "The Casual Vacancy", "The Cuckoo's Calling", "The Silkworm", "Career of Evil", "Lethal White", "Troubled Blood".<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "create_calendar_event", "description": "Create a calendar event with specified details", "parameters": {"type": "object", "properties": {"event_title": {"type": "string", "description": "The title of the event"}, "start_time": {"type": "string", "description": "The start time of the event in YYYY-MM-DD HH:MM format"}, "end_time": {"type": "string", "description": "The end time of the event in YYYY-MM-DD HH:MM format"}}, "required": ["event_title", "start_time", "end_time"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need to create a calendar event for my meeting with the marketing team.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Could you please provide me with the title of the event, and the start and end times?<|im_end|>
+<|im_start|>user
+The title is "Marketing Team Meeting". It starts on 2022-04-15 at 10:00 and ends at 12:00 on the same day.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=create_calendar_event>
+<parameter=event_title>
+Marketing Team Meeting
+</parameter>
+<parameter=start_time>
+2022-04-15 10:00
+</parameter>
+<parameter=end_time>
+2022-04-15 12:00
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "Event 'Marketing Team Meeting' has been successfully created for 2022-04-15 from 10:00 to 12:00"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The event "Marketing Team Meeting" has been successfully created for April 15, 2022, from 10:00 to 12:00. Is there anything else you need assistance with?<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_barcode", "description": "Generate a barcode for the given data", "parameters": {"type": "object", "properties": {"data": {"type": "string", "description": "The data to be encoded in the barcode"}}, "required": ["data"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need a barcode for my new product. The product code is "ABC123".<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Let me generate the barcode for you.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_barcode>
+<parameter=data>
+ABC123
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"barcode": "|||:::|||:::|:|::|:::||::|:|::|:::||"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here is the barcode for your product code "ABC123": |||:::|||:::|:|::|:::||::|:|::|:::||<|im_end|>
+<|im_start|>user
+That's great! Now, can you also arrange a courier to deliver this product to my customer?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but as an AI, I don't have the capability to arrange physical tasks such as courier services. I recommend contacting a courier service directly for this task.<|im_end|>

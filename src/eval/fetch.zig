@@ -8,6 +8,10 @@ const kltext = @import("kltext.zig");
 pub fn all(io: std.Io, a: std.mem.Allocator, m: man.Manifest, dir: []const u8, out: *std.Io.Writer) !bool {
     var ok = true;
     var total: u64 = 0;
+    for (m.datasets) |d| if (!man.safe(d)) {
+        try out.print("  {s}: refused: its file must stay under data/, its URL be https, its sha256 64 hex\n", .{d.name});
+        return false;
+    };
     for (m.datasets) |d| {
         const p = try man.path(a, dir, d);
         total += d.bytes;
@@ -31,7 +35,9 @@ fn one(io: std.Io, a: std.mem.Allocator, d: man.Dataset, p: []const u8, out: *st
     try cwd.createDirPath(io, std.fs.path.dirname(p).?);
     const part = try std.fmt.allocPrint(a, "{s}.part", .{p});
     defer cwd.deleteFile(io, part) catch {};
-    const r = std.process.run(a, io, .{ .argv = &.{ "curl", "-fsSL", "--retry", "3", "-o", part, d.url } }) catch |e| {
+    // https only, redirects included; no bigger than the manifest says (0: unknown)
+    const cap = try std.fmt.allocPrint(a, "{d}", .{if (d.bytes > 0) d.bytes + 4096 else 4 << 30});
+    const r = std.process.run(a, io, .{ .argv = &.{ "curl", "-fsSL", "--retry", "3", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", cap, "-o", part, d.url } }) catch |e| {
         try out.print("  {s}: curl failed to start: {s}\n", .{ d.name, @errorName(e) });
         return false;
     };
