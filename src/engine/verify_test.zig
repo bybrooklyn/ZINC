@@ -739,6 +739,8 @@ test "lookup with no draft: plain greedy's device step, nothing copied down" {
 // A draft round does not force the plain step's graphs to re-record afterwards:
 // after a drafted turn, plain steps replay what they recorded (rerecords ~0).
 test "a draft round leaves plain steps' graphs replaying" {
+    // CUDA graphs: Vulkan and Metal record no graphs, so there is nothing to keep replaying
+    if (@import("../gpu/hal.zig").vulkan() or @import("../gpu/hal.zig").metal) return error.SkipZigTest;
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
