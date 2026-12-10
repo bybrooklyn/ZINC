@@ -47,7 +47,7 @@ pub fn prepare(a: std.mem.Allocator, api: chat.Api, rt: *const tools.Runtime, ro
     reg.* = try srv_tools.registry(a, &rt.reg, opt_sr);
     try guard(a, api, root);
     var kept: std.ArrayList(Value) = .empty;
-    if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (srv_tools.kindOf(api, x) == null) try kept.append(a, x);
+    if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (srv_tools.kindOf(api, x) == null and !srv_tools.dropped(api, x)) try kept.append(a, x);
     for (reg.list.items) |t| if (!agent.hasTool(kept.items, t.name)) try kept.append(a, try srv_tools.shape(a, api, t));
     try root.put(a, "tools", .{ .array = std.json.Array.fromOwnedSlice(a, kept.items) });
     const list = if (api == .responses) try a.dupe(Value, try chat.requestTools(a, .responses, root.*)) else kept.items;

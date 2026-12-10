@@ -4,7 +4,7 @@
 const std = @import("std");
 const Obj = std.json.ObjectMap;
 
-pub const Level = union(enum) { auto, off, tokens: usize };
+pub const Level = union(enum) { auto, off, tokens: usize, capped: usize };
 
 pub const low = 512;
 pub const medium = 2048;
@@ -36,6 +36,7 @@ pub fn name(buf: []u8, l: Level) []const u8 {
             xhigh => "xhigh",
             else => std.fmt.bufPrint(buf, "{d}", .{n}) catch "?",
         },
+        .capped => |n| std.fmt.bufPrint(buf, "auto<={d}", .{n}) catch "?",
     };
 }
 
@@ -45,7 +46,19 @@ pub fn budget(l: Level, msg: []const u8) ?usize {
         .off => null,
         .tokens => |n| n,
         .auto => adaptive(msg),
+        .capped => |cap| @min(adaptive(msg), cap),
     };
+}
+
+/// Anthropic `budget_tokens` -> a level (docs/16): a small explicit budget is honoured
+/// exactly; a large one (Claude Code's defaults, hundreds to thousands of tokens more than
+/// the turn needs) becomes Auto capped at it, so a greeting thinks a greeting's worth and
+/// a hard task may use the whole allowance. `high+1` is the smallest clearly-intentional
+/// explicit budget; `xhigh` itself stays explicit ("max"/xhigh semantics).
+pub fn anthropicBudget(n: usize) Level {
+    if (n == 0) return .off;
+    if (n > high and n < xhigh) return .{ .capped = n };
+    return .{ .tokens = n };
 }
 
 /// Auto: greetings and chat think little, creative writing a little more, plain questions
@@ -85,7 +98,8 @@ pub fn fromRequest(root: Obj) Level {
     if (obj(root, "thinking")) |th| {
         const kind = str(th, "type") orelse "";
         if (std.mem.eql(u8, kind, "disabled")) return .off;
-        if (std.mem.eql(u8, kind, "enabled")) if (int(th, "budget_tokens")) |n| return if (n <= 0) .off else .{ .tokens = @intCast(n) };
+        if (std.mem.eql(u8, kind, "enabled")) if (int(th, "budget_tokens")) |n| return if (n <= 0) .off else anthropicBudget(@intCast(n));
+        if (std.mem.eql(u8, kind, "adaptive")) return .auto;
     }
     const effort = str(root, "reasoning_effort") orelse (if (kw) |k| str(k, "reasoning_effort") else null) orelse
         (if (obj(root, "reasoning")) |r| str(r, "effort") else null) orelse
@@ -201,6 +215,17 @@ test "auto: chat and stories think little, code and math more, an explicit level
     try std.testing.expectEqual(@as(?usize, 5), budget(.{ .tokens = 5 }, "hi"));
     try std.testing.expectEqual(@as(?usize, null), budget(.off, "write a game in rust"));
     try std.testing.expectEqual(@as(?usize, low), budget(.auto, "hi"));
+    // capped-Auto: the message picks, the cap binds; an explicit small budget is kept
+    try std.testing.expectEqual(@as(?usize, low), budget(.{ .capped = 16000 }, "hi"));
+    try std.testing.expectEqual(@as(?usize, high / 2), budget(.{ .capped = 16000 }, "write a game in rust"));
+    try std.testing.expectEqual(@as(?usize, 3000), budget(.{ .capped = 3000 }, "one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two"));
+    try std.testing.expectEqualDeep(Level{ .tokens = 512 }, anthropicBudget(512));
+    try std.testing.expectEqualDeep(Level{ .tokens = 2048 }, anthropicBudget(2048));
+    try std.testing.expectEqualDeep(Level{ .tokens = high }, anthropicBudget(high));
+    try std.testing.expectEqualDeep(Level{ .capped = high + 1 }, anthropicBudget(high + 1));
+    try std.testing.expectEqualDeep(Level{ .capped = 32000 }, anthropicBudget(32000));
+    try std.testing.expectEqualDeep(Level{ .tokens = xhigh }, anthropicBudget(xhigh));
+    try std.testing.expect(anthropicBudget(0) == .off);
 }
 
 test "API fields map to levels" {
@@ -212,6 +237,9 @@ test "API fields map to levels" {
         .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":false}}", .want = .off },
         .{ .body = "{\"thinking_budget\":700}", .want = .{ .tokens = 700 } },
         .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":3000}}", .want = .{ .tokens = 3000 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8193}}", .want = .{ .capped = 8193 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}}", .want = .{ .capped = 16000 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":32768}}", .want = .{ .tokens = xhigh } },
         .{ .body = "{\"thinking\":{\"type\":\"disabled\"}}", .want = .off },
         .{ .body = "{\"thinking\":{\"type\":\"adaptive\"}}", .want = .auto },
         .{ .body = "{\"output_config\":{\"effort\":\"max\"}}", .want = .{ .tokens = xhigh } },

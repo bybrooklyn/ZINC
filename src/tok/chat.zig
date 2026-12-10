@@ -19,7 +19,20 @@ pub const Options = struct {
     /// The system turn's effort line says high whatever the effort (xhigh excepted): the
     /// level is a token budget then (think_level.zig), and changing it keeps the prefix.
     stable_effort: bool = false,
+    /// Drop the server tool entries in `drop_tools` (prefixes on `type`) from the prompt:
+    /// the server drops the same ones from its grammar, so prompt and grammar agree.
+    drop_tools: []const []const u8 = &.{},
 };
+
+/// A tool entry to drop: `type` starts with a prefix in `prefixes` and it carries no schema.
+fn droppedTool(t: Value, prefixes: []const []const u8) bool {
+    if (t != .object or prefixes.len == 0) return false;
+    const ty = t.object.get("type") orelse return false;
+    if (ty != .string) return false;
+    if (t.object.get("input_schema") != null or t.object.get("parameters") != null) return false;
+    for (prefixes) |p| if (std.mem.startsWith(u8, ty.string, p)) return true;
+    return false;
+}
 
 pub const Prompt = struct {
     segments: []const Segment,
@@ -110,24 +123,11 @@ fn toolsBlock(b: *Builder, api: Api, tools: []const Value) !void {
 fn assistant(b: *Builder, m: Msg) !void {
     try b.sp("<|im_start|>assistant\n");
     try b.sp("<think>");
-    var reasoning = m.reasoning;
-    reasoning.text = std.mem.trim(u8, reasoning.text, ws);
-    try b.part(reasoning);
+    // what was generated, verbatim: the next round's prompt must extend this one byte for
+    // byte, or the model sees a (truncated) stranger's reply and starts over
+    try b.part(m.reasoning);
     try b.sp("</think>");
-
-    // strip only the outer whitespace of the reply, across however many parts it spans
-    const parts = try b.a.dupe(msgs_zig.Part, m.parts);
-    for (parts) |*p| {
-        p.text = std.mem.trimStart(u8, p.text, ws);
-        if (p.text.len > 0) break;
-    }
-    var i = parts.len;
-    while (i > 0) {
-        i -= 1;
-        parts[i].text = std.mem.trimEnd(u8, parts[i].text, ws);
-        if (parts[i].text.len > 0) break;
-    }
-    for (parts) |p| try b.part(p);
+    for (m.parts) |p| try b.part(p);
 
     for (m.calls) |c| {
         var body: std.ArrayList(u8) = .empty;
@@ -256,7 +256,12 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
         .low => "Reasoning effort is set to low.",
         .off => "Reasoning effort is set to off.",
     });
-    const tools = try requestTools(arena, api, root);
+    var tools = try requestTools(arena, api, root);
+    if (opts.drop_tools.len > 0) {
+        var kept: std.ArrayList(Value) = .empty;
+        for (tools) |t| if (!droppedTool(t, opts.drop_tools)) try kept.append(arena, t);
+        tools = kept.items;
+    }
     if (tools.len > 0) {
         try b.sp("\n\n");
         try toolsBlock(&b, if (api == .responses) .openai else api, tools);
@@ -452,7 +457,7 @@ test "preserve_thinking drops reasoning before the last user and keeps structure
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
             "<|im_start|>assistant\n<think></think>First<|im_end|>\n" ++
             "<|im_start|>user\nContinue<|im_end|>\n" ++
-            "<|im_start|>assistant\n<think>new plan {\"type\": \"detail\", \"value\": 3}</think>Last<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think> new plan {\"type\": \"detail\", \"value\": 3}</think>Last<|im_end|>\n" ++
             "<|im_start|>assistant\n<think></think>",
         try prompt.text(a),
     );
@@ -473,4 +478,42 @@ test "Claude Code's billing-header system block is dropped" {
 
 test {
     _ = @import("chat_resume_test.zig");
+}
+
+test "multi-round Anthropic tool history renders exactly what was generated, each round" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // prompt-1 + generated-1 + <|im_end|> must be a byte prefix of prompt-2, and so on
+    const tools = "\"tools\":[{\"name\":\"read_file\",\"description\":\"Read\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}],";
+    const gen1 = "\n  auditing the repo\n";
+    const preamble = "Got it - full audit of mFetchy-Core. Let me first get oriented.\n";
+    const call1 = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call>";
+    const head = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}," ++ tools ++ "\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"audit this repo\"}";
+    const p1 = try encode(a, .anthropic, head ++ "]}", .{});
+    const t1 = try p1.text(a);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, t1, preamble));
+    const res1 = "{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"file body\"}";
+    const blk1 = "{\"type\":\"thinking\",\"thinking\":\"\\n  auditing the repo\\n\"}";
+    const txt1 = "{\"type\":\"text\",\"text\":\"Got it - full audit of mFetchy-Core. Let me first get oriented.\\n\"}";
+    const use1 = "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\",\"input\":{\"path\":\"src/main.zig\"}}";
+    const round1 = "{\"role\":\"assistant\",\"content\":[" ++ blk1 ++ "," ++ txt1 ++ "," ++ use1 ++ "]}";
+    const user1 = "{\"role\":\"user\",\"content\":[" ++ res1 ++ "]}";
+    const p2 = try encode(a, .anthropic, head ++ "," ++ round1 ++ "," ++ user1 ++ "]}", .{});
+    const t2 = try p2.text(a);
+    const want1 = try std.fmt.allocPrint(a, "{s}{s}</think>{s}{s}<|im_end|>\n<|im_start|>tool\nfile body\n<|im_end|>\n<|im_start|>assistant\n<think>", .{ t1, gen1, preamble, call1 });
+    try std.testing.expectEqualStrings(want1, t2);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t2, preamble));
+    const preamble2 = "Got it - continuing the audit.\n";
+    const blk2 = "{\"type\":\"thinking\",\"thinking\":\"still auditing\\n\"}";
+    const txt2 = "{\"type\":\"text\",\"text\":\"Got it - continuing the audit.\\n\"}";
+    const use2 = "{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"read_file\",\"input\":{\"path\":\"src/lib.zig\"}}";
+    const round2 = "{\"role\":\"assistant\",\"content\":[" ++ blk2 ++ "," ++ txt2 ++ "," ++ use2 ++ "]}";
+    const res2 = "{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"more body\"}";
+    const user2 = "{\"role\":\"user\",\"content\":[" ++ res2 ++ "]}";
+    const p3 = try encode(a, .anthropic, head ++ "," ++ round1 ++ "," ++ user1 ++ "," ++ round2 ++ "," ++ user2 ++ "]}", .{});
+    const t3 = try p3.text(a);
+    try std.testing.expect(std.mem.startsWith(u8, t3, t2[0 .. t2.len - "<think>".len]));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble2));
 }

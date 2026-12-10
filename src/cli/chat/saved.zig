@@ -15,6 +15,7 @@ fn storedLevel(l: tl.Level) []const u8 {
     return switch (l) {
         .off => "off",
         .auto => "high",
+        .capped => |n| if (n >= tl.xhigh) "xhigh" else "high",
         .tokens => |n| if (n >= tl.xhigh) "xhigh" else if (n <= tl.low) "low" else "high",
     };
 }

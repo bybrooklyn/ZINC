@@ -77,6 +77,7 @@ pub const Convo = struct {
         return switch (c.think) {
             .off => .off,
             .auto => .high,
+            .capped => .high,
             .tokens => |n| if (n >= think_level.xhigh) .xhigh else .high,
         };
     }
@@ -100,6 +101,10 @@ pub const Convo = struct {
         if (c.think == .tokens) {
             try j.objectField("thinking_budget");
             try j.write(c.think.tokens);
+        }
+        if (c.think == .capped) {
+            try j.objectField("thinking_budget");
+            try j.write(c.think.capped);
         }
         try j.objectField("messages");
         try j.beginArray();
