@@ -53,7 +53,7 @@ fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u16, rnd: std.Random) !vo
     try gpu.put(dxq, @as([*]const f32, @ptrCast(xq.ptr))[0 .. xq.len / 4]);
     try gpu.put(dxs, xs);
 
-    const sv = spec.shape(rows, T);
+    const sv = spec.shape(rows, T, 1);
     const sm = spec.shapeMulti(.q8q8, rows, C, T);
     const mvs8 = std.fmt.comptimePrint("mvs_q8q8_{d}_{d}", .{ C, T });
     const mvs6 = std.fmt.comptimePrint("mvs_q6q8_{d}_{d}", .{ C, T });

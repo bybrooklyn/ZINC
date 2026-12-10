@@ -43,18 +43,27 @@ pub fn pairs(descs: []const descr.Desc) []const Pair {
     return out;
 }
 
-/// Writes the instance list in the order the hand-written one had (all MVS_Q, then MVS_Q6,
-/// then MVS_B, widths and T ascending), so the committed PTX stays byte-identical.
+/// Writes the instance list in the order the hand-written one had (all MVS_Q/MVS_Q2/
+/// MVS_Q24, then MVS_Q6, then MVS_B/MVS_B2, widths and T ascending), so the committed
+/// PTX stays byte-identical. The macro follows rwChoices (mv_spec.zig): Q24 only where
+/// q8q8 has an RW = 4 form (N <= 2), Q2 where it and q8g have RW = 2, B2 likewise.
 pub fn emit(w: *std.Io.Writer, descs: []const descr.Desc) !void {
     try w.writeAll(header);
     inline for (comptime widths(descs)) |c| {
-        inline for (comptime int8Ts(c)) |t| try w.print("MVS_Q({d}, {d})\n", .{ c, t });
+        inline for (comptime int8Ts(c)) |t| {
+            const has4 = std.mem.indexOfScalar(u16, spec.rwChoices(.q8q8, c, t), 4) != null;
+            const has2 = std.mem.indexOfScalar(u16, spec.rwChoices(.q8q8, c, t), 2) != null;
+            try w.print("{s}({d}, {d})\n", .{ if (has4) "MVS_Q24" else if (has2) "MVS_Q2" else "MVS_Q", c, t });
+        }
     }
     inline for (comptime widths(descs)) |c| {
         inline for (comptime int8Ts(c)) |t| try w.print("MVS_Q6({d}, {d})\n", .{ c, t });
     }
     inline for (comptime widths(descs)) |c| {
-        inline for (comptime spec.choices(.bf16, c)) |t| try w.print("MVS_B({d}, {d})\n", .{ c, t });
+        inline for (comptime spec.choices(.bf16, c)) |t| {
+            const has2 = std.mem.indexOfScalar(u16, spec.rwChoices(.bf16, c, t), 2) != null;
+            try w.print("{s}({d}, {d})\n", .{ if (has2) "MVS_B2" else "MVS_B", c, t });
+        }
     }
 }
 

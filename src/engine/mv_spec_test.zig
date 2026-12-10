@@ -39,7 +39,22 @@ test "every descriptor shape has its kernels in both PTX builds" {
     }
 }
 
-/// y for every T of a shape against the generic kernel: bit for bit at the default T.
+test "every (width, T, RW) matvec is in both PTX builds" {
+    inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
+        inline for (descr.all) |d| inline for (comptime d.widths()) |w| {
+            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| for (spec.choices(f, w)) |t| for (spec.rwChoices(f, w, t)) |rw| {
+                var buf: [64]u8 = undefined;
+                const name = if (rw > 1)
+                    try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}_r{d}(", .{ @tagName(f), w, t, rw })
+                else
+                    try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}(", .{ @tagName(f), w, t });
+                try testing.expect(std.mem.indexOf(u8, ptx, name) != null);
+            };
+        };
+    }
+}
+
+/// y for every T and RW of a shape against the generic kernel: bit for bit at the default T.
 fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: usize, cols: usize) !void {
     const raw = try a.alloc(u16, rows * cols);
     for (raw) |*v| v.* = sf.f32ToBf16(rnd.floatNorm(f32));
@@ -67,16 +82,19 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
     const tol = 2e-5 * @sqrt(@as(f32, @floatFromInt(cols)));
     const dflt = spec.default(fmt, rows, cols);
     const k: spec.Key = .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols) };
-    for (spec.choices(fmt, cols)) |t| {
-        try gpu.spec.tuned.put(gpu.gpa, k, t);
-        _ = gpu.spec.funcs.remove(k);
+    const old = gpu.spec.max_rw;
+    defer gpu.spec.max_rw = old;
+    for (spec.choices(fmt, cols)) |t| for (spec.rwChoices(fmt, cols, t)) |rw| {
+        gpu.spec.max_rw = rw;
+        try gpu.spec.tuned.put(gpu.gpa, k, .{ .t = t, .rw = rw });
+        gpu.spec.funcs.clearRetainingCapacity();
         try gpu.mvDev(m, x, y);
         try gpu.get(got, y);
         // another order of the same sums: rounding of a sum of cols unit terms
         for (want, got) |w, g| {
             if (t == dflt) try testing.expectEqual(w, g) else try testing.expectApproxEqAbs(w, g, tol + 1e-5 * @abs(w));
         }
-    }
+    };
     // the multi-row dispatch (mms_): n rows of x through the skinny kernel
     const n = 3;
     const xmh = try a.alloc(f32, n * cols);
@@ -92,10 +110,9 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
     try gpu.mmDev(m, n, xm, ym);
     try gpu.get(wantm, ym);
     gpu.spec.off = false;
-    const km: spec.Key = .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols), .multi = true };
     for (spec.choices(fmt, cols)) |t| {
-        try gpu.spec.tuned.put(gpu.gpa, k, t); // (pick looks the one-row key up for multi too)
-        _ = gpu.spec.funcs.remove(km);
+        try gpu.spec.tuned.put(gpu.gpa, k, .{ .t = t }); // (pick looks the one-row key up for multi too)
+        gpu.spec.funcs.clearRetainingCapacity();
         try gpu.mmDev(m, n, xm, ym);
         try gpu.get(gotm, ym);
         for (0..n) |r| for (wantm[r * rows ..][0..rows], gotm[r * rows ..][0..rows]) |w, g| {
