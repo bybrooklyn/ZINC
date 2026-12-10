@@ -214,6 +214,9 @@ test "startup with no GPU sets no mirror globals" {
     }
     const before_g = @import("../engine/pf_attn.zig").PfAttn.gather_vram;
     defer @import("../engine/pf_attn.zig").PfAttn.gather_vram = before_g;
+    // startup installs its plan as placement.current; it must not outlive this model
+    const before_p = engine.placement.current;
+    defer engine.placement.current = before_p;
     _ = try startup(&model, null, &w); // no VRAM figure: the CPU plan
     try std.testing.expectEqual(before[0], attn_dev.max_cap);
     try std.testing.expectEqual(before[1], attn_dev.plan_grant);
