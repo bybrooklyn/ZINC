@@ -77,7 +77,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const stream = http.wantsStream(alloc, req);
     const opt = agent.optIn(alloc, req);
-    if (opt == .all) return http.reportChatFailure(fd, api, error.ZincToolsUnsupportedHere, false);
+    if (opt == .all) return http.reportChatFailure(fd, api, error.ZincToolsUnsupportedHere, false, null);
     const r: agent.Request = .{ .body = body, .fd = fd, .api = api, .tools_opt = opt };
     if (api == .anthropic) {
         var out = srv_anthropic.Out.init(alloc, fd, stream);
