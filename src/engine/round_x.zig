@@ -97,29 +97,17 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     cnt.gpu = n * k;
     if (p == .routed) { // nothing comes back
         try quant(d, rx, bp, H, n);
-        // every row's choice in one launch (tw's tables and weights), else a launch a row
-        const rows = !hal.vulkan() and !hal.metal;
-        if (rows) {
-            if (rx.k_route == null) rx.k_route = try gpu.func("k_route_t");
-            var lp = bf.logits;
-            var e: u32 = @intCast(E);
-            var kk: u32 = @intCast(k);
-            var nm: u32 = @intFromBool(c.norm_topk_prob);
-            var tb = rx.tw;
-            var wp = off(rx.tw, 2 * rx.cap * (1 + mh));
-            var ts: u32 = 1 + mh;
-            var ws: u32 = mh;
-            var pr = [_]?*anyopaque{ &lp, &e, &kk, &nm, &tb, &wp, &ts, &ws };
-            try gpu.launch(rx.k_route, .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &pr);
-        }
-        for (0..n) |r| {
-            const q = try rowX(d, x, rx, bp, H, r);
-            if (rows) {
-                try x.runRoutedAt(li, off(rx.tw, r * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh) + r * mh), q[0], q[1], off(bf.y, r * H));
-            } else {
-                try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
-                try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
+        if (xcache.rowsBatched()) {
+            try x.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
+            for (0..n) |r| {
+                const q = try rowX(d, x, rx, bp, H, r);
+                try x.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
             }
+        } else for (0..n) |r| {
+            const q = try rowX(d, x, rx, bp, H, r);
+            try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
+            try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
+        }
         }
         return cnt;
     }

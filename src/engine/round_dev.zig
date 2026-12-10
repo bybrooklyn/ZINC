@@ -100,6 +100,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     const ch = &v.ch;
     const p0 = st.pos;
     try b.ensure(d, c, n);
+    if (d.xc) |x| try x.reserveRows(n);
     if (d.dfr) |f| try f.beginRows(d, m, st, n);
     errdefer if (d.dfr) |f| f.abort();
     // the mirror before any launch (building syncs): rows from earlier rounds go up first
