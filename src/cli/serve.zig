@@ -29,11 +29,10 @@ fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const
 
 /// Sampling defaults from the checkpoint's generation_config.json.
 pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
-    // Qwen defaults (sampler.modelDefaults): thinking on, no tools. A checkpoint's
-    // generation_config.json may override temperature/top_p/top_k/min_p and the
-    // penalties; a temperature of 0 there is greedy decoding, which Qwen warns
+    // Fields the checkpoint sets are marked given, so effectiveOver keeps them over
+    // the mode defaults; a temperature of 0 is greedy decoding, which Qwen warns
     // degrades and loops, so it is not honoured as a chat default.
-    var p: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .presence_penalty = 1.5 };
+    var p: sampler.SampleParams = .{};
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, json orelse return p, .{}) catch return p;
     if (parsed.value != .object) return p;
     const o = parsed.value.object;
@@ -41,36 +40,63 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     if (o.get("temperature")) |v| switch (v) {
         .float => |f| {
             const t = std.math.clamp(@as(f32, @floatCast(f)), 0, 2);
-            if (t > 0) p.temperature = t;
+            if (t > 0) {
+                p.temperature = t;
+                p.given |= sampler.SampleParams.given_temperature;
+            }
         },
         .integer => |i| {
             const t = std.math.clamp(i, 0, 2);
-            if (t > 0) p.temperature = @floatFromInt(t);
+            if (t > 0) {
+                p.temperature = @floatFromInt(t);
+                p.given |= sampler.SampleParams.given_temperature;
+            }
         },
         else => {},
     };
     if (o.get("top_p")) |v| if (v == .float) {
         p.top_p = std.math.clamp(@as(f32, @floatCast(v.float)), 0.05, 1);
+        p.given |= sampler.SampleParams.given_top_p;
     };
     if (o.get("top_k")) |v| if (v == .integer and v.integer >= 0) {
         p.top_k = @intCast(@min(v.integer, 1 << 20));
+        p.given |= sampler.SampleParams.given_top_k;
     };
     if (o.get("min_p")) |v| if (v == .float) {
         p.min_p = std.math.clamp(@as(f32, @floatCast(v.float)), 0, 1);
+        p.given |= sampler.SampleParams.given_min_p;
     };
     if (o.get("presence_penalty")) |v| switch (v) {
-        .float => |f| p.presence_penalty = std.math.clamp(@as(f32, @floatCast(f)), -2, 2),
-        .integer => |i| p.presence_penalty = @floatFromInt(std.math.clamp(i, -2, 2)),
+        .float => |f| {
+            p.presence_penalty = std.math.clamp(@as(f32, @floatCast(f)), -2, 2);
+            p.given |= sampler.SampleParams.given_presence;
+        },
+        .integer => |i| {
+            p.presence_penalty = @floatFromInt(std.math.clamp(i, -2, 2));
+            p.given |= sampler.SampleParams.given_presence;
+        },
         else => {},
     };
     if (o.get("frequency_penalty")) |v| switch (v) {
-        .float => |f| p.frequency_penalty = std.math.clamp(@as(f32, @floatCast(f)), -2, 2),
-        .integer => |i| p.frequency_penalty = @floatFromInt(std.math.clamp(i, -2, 2)),
+        .float => |f| {
+            p.frequency_penalty = std.math.clamp(@as(f32, @floatCast(f)), -2, 2);
+            p.given |= sampler.SampleParams.given_frequency;
+        },
+        .integer => |i| {
+            p.frequency_penalty = @floatFromInt(std.math.clamp(i, -2, 2));
+            p.given |= sampler.SampleParams.given_frequency;
+        },
         else => {},
     };
     if (o.get("repetition_penalty")) |v| switch (v) {
-        .float => |f| p.repetition_penalty = std.math.clamp(@as(f32, @floatCast(f)), 0, 2),
-        .integer => |i| p.repetition_penalty = @floatFromInt(std.math.clamp(i, 0, 2)),
+        .float => |f| {
+            p.repetition_penalty = std.math.clamp(@as(f32, @floatCast(f)), 0, 2);
+            p.given |= sampler.SampleParams.given_repetition;
+        },
+        .integer => |i| {
+            p.repetition_penalty = @floatFromInt(std.math.clamp(i, 0, 2));
+            p.given |= sampler.SampleParams.given_repetition;
+        },
         else => {},
     };
     return p;

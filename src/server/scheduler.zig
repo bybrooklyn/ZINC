@@ -608,7 +608,14 @@ pub const Scheduler = struct {
             const compact: ?u32 = if (at) |j| @intCast(j) else null;
             return o.ids[try sampler.verifyIds(s.gpa, o.logits, o.ids, t.params, &t.counts, compact, t.prng.random())];
         }
-        return sampler.verifyC(s.gpa, row, t.params, &t.counts, draft, t.prng.random());
+        // penalties in place (touched ids saved/restored): no full-row copy per token
+        const mut: []f32 = @constCast(row);
+        const saved = try sampler.penaliseRow(s.gpa, mut, t.params, &t.counts);
+        defer {
+            sampler.restoreRow(mut, saved);
+            if (saved.len > 0) s.gpa.free(saved);
+        }
+        return sampler.verifyPenalised(s.gpa, row, t.params, draft, t.prng.random());
     }
 
     // item 6: park a grow ticket while its tool runs. The scheduler thread

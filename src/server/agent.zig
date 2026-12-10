@@ -109,7 +109,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     if (root_v != .object) return error.InvalidRequest;
     var root = root_v.object;
     const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
-    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness };
+    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness, .doom_guard = true };
     var list: []Value = undefined;
     if (req.api == .openai) {
         // harness only: an API turn renders exactly what the client sent (no prefetch)
@@ -150,8 +150,9 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var vis = try http.withImages(alloc, cfg, tok, &prompt);
     defer if (vis) |*v| v.deinit(alloc);
     var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
-    // agent turns: model defaults with presence_penalty 0 (tools present)
-    gp.sample = sampler.effective(gp.sample, prompt.thinking, true);
+    // agent turns (harness): model defaults with presence 0 (tools present), under
+    // the server's generation_config defaults; a client field still wins via given
+    gp.sample = sampler.effectiveOver(gp.sample, sampler.effectiveOver(cfg.default_sample, sampler.modelDefaults(prompt.thinking, true)));
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);

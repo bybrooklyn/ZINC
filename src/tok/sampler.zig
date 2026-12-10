@@ -37,13 +37,22 @@ pub fn modelDefaults(thinking: bool, tools_present: bool) SampleParams {
     return if (thinking)
         .{ .temperature = 1.0, .top_p = 0.95, .min_p = 0.0, .top_k = 20, .presence_penalty = presence }
     else
-        .{ .temperature = 0.7, .top_p = 0.8, .min_p = 0.0, .top_k = 20, .presence_penalty = 1.5 };
+        .{ .temperature = 0.7, .top_p = 0.8, .min_p = 0.0, .top_k = 20, .presence_penalty = presence };
 }
 
-/// Fill every field the request did not set from the model defaults above.
+/// generation_config.json / server defaults, under the request's mode defaults:
+/// fields the checkpoint set keep their values, the rest follow thinking/tools.
+/// A client that sent ANY sampling field (given != 0) gets none of this injected,
+/// only its own fields over the neutral base — API callers set given bits in parseGenParams.
 pub fn effective(p: SampleParams, thinking: bool, tools_present: bool) SampleParams {
+    return effectiveOver(p, modelDefaults(thinking, tools_present));
+}
+
+/// effective with an explicit base (the checkpoint's generation_config.json):
+/// given fields win, then base, then that base's own defaults for unset fields.
+pub fn effectiveOver(p: SampleParams, base: SampleParams) SampleParams {
     var out = p;
-    const d = modelDefaults(thinking, tools_present);
+    const d = base;
     if (p.given & SampleParams.given_temperature == 0) out.temperature = d.temperature;
     if (p.given & SampleParams.given_top_p == 0) out.top_p = d.top_p;
     if (p.given & SampleParams.given_top_k == 0) out.top_k = d.top_k;
@@ -52,6 +61,30 @@ pub fn effective(p: SampleParams, thinking: bool, tools_present: bool) SamplePar
     if (p.given & SampleParams.given_frequency == 0) out.frequency_penalty = d.frequency_penalty;
     if (p.given & SampleParams.given_repetition == 0) out.repetition_penalty = d.repetition_penalty;
     return out;
+}
+
+/// /v1 rule: a client that sent ANY sampling field gets NO injected penalties or mode
+/// defaults for the rest; only a client that sent none gets the model defaults.
+/// `base` is the server's default_sample (generation_config.json over mode defaults
+/// is composed by the caller into `defaults`); sent-none keeps `base` values as-is.
+pub fn clientGivenAny(p: SampleParams) bool {
+    return p.given != 0;
+}
+
+pub fn effectiveClient(p: SampleParams, defaults: SampleParams) SampleParams {
+    if (p.given != 0) {
+        // neutral base for the fields the client did not send
+        var out = p;
+        if (p.given & SampleParams.given_temperature == 0) out.temperature = 0;
+        if (p.given & SampleParams.given_top_p == 0) out.top_p = 0.95;
+        if (p.given & SampleParams.given_top_k == 0) out.top_k = 0;
+        if (p.given & SampleParams.given_min_p == 0) out.min_p = 0;
+        if (p.given & SampleParams.given_presence == 0) out.presence_penalty = 0;
+        if (p.given & SampleParams.given_frequency == 0) out.frequency_penalty = 0;
+        if (p.given & SampleParams.given_repetition == 0) out.repetition_penalty = 1.0;
+        return out;
+    }
+    return defaults;
 }
 
 /// Per-request sparse counts of the tokens generated so far (one entry per distinct token).
@@ -89,6 +122,32 @@ pub fn applyPenalty(logits: []f32, p: SampleParams, counts: *const Counts) void 
     }
 }
 
+/// One touched id and its pre-penalty logit, for save/restore in place.
+pub const Saved = struct { id: u32, logit: f32 };
+
+/// Penalise `logits` in place, returning the touched logits to restore. No full-row
+/// copy: the caller saves, samples, then restoreRow. `logits` must be mutable
+/// (the session's own row) and writable only until restoreRow runs.
+pub fn penaliseRow(alloc: std.mem.Allocator, logits: []f32, p: SampleParams, counts: ?*const Counts) ![]Saved {
+    if (counts == null or !p.hasPenalties()) return &.{};
+    const c = counts.?;
+    const saved = try alloc.alloc(Saved, c.map.count());
+    var n: usize = 0;
+    var it = c.map.iterator();
+    while (it.next()) |e| {
+        const id = e.key_ptr.*;
+        if (id >= logits.len) continue;
+        saved[n] = .{ .id = id, .logit = logits[id] };
+        logits[id] = penalise(logits[id], e.value_ptr.*, p);
+        n += 1;
+    }
+    return saved[0..n];
+}
+
+pub fn restoreRow(logits: []f32, saved: []const Saved) void {
+    for (saved) |s| logits[s.id] = s.logit;
+}
+
 /// applyPenalty for a compact (restricted-output) logit row: ids[i] is row i's token id.
 pub fn applyPenaltyIds(logits: []f32, ids: []const u32, p: SampleParams, counts: *const Counts) void {
     if (!p.hasPenalties()) return;
@@ -119,14 +178,21 @@ pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
 
 /// sample with the reply's token counts: penalties applied to a copy, only when set.
 pub fn sampleC(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, counts: ?*const Counts, rnd: std.Random) !u32 {
-    if (counts == null or !params.hasPenalties()) return sampleInner(alloc, logits, params, rnd);
-    const buf = try alloc.dupe(f32, logits);
-    defer alloc.free(buf);
-    applyPenalty(buf, params, counts.?);
-    return sampleInner(alloc, buf, params, rnd);
+    const mut: []f32 = @constCast(logits);
+    const saved = try penaliseRow(alloc, mut, params, counts);
+    defer {
+        restoreRow(mut, saved);
+        if (saved.len > 0) alloc.free(saved);
+    }
+    return sampleInnerAlloc(alloc, logits, params, rnd);
 }
 
-fn sampleInner(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
+/// Sample from an already-penalised row (see penaliseRow); caller passes its allocator.
+pub fn samplePenalised(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
+    return sampleInnerAlloc(alloc, logits, params, rnd);
+}
+
+fn sampleInnerAlloc(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
     if (logits.len == 0) return error.EmptyLogits;
     if (params.temperature <= 0.0) return argmax(logits);
 
@@ -282,18 +348,25 @@ pub fn verify(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
     return verifyC(alloc, logits, params, null, proposal, rnd);
 }
 
-/// verify with the reply's token counts: penalties applied to a copy, only when set.
+/// verify with the reply's token counts: penalties in place (touched ids saved/restored).
 pub fn verifyC(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, counts: ?*const Counts, proposal: ?u32, rnd: std.Random) !u32 {
-    if (counts == null or !params.hasPenalties()) return verifyInner(alloc, logits, params, proposal, rnd);
-    const buf = try alloc.dupe(f32, logits);
-    defer alloc.free(buf);
-    applyPenalty(buf, params, counts.?);
-    return verifyInner(alloc, buf, params, proposal, rnd);
+    const mut: []f32 = @constCast(logits);
+    const saved = try penaliseRow(alloc, mut, params, counts);
+    defer {
+        restoreRow(mut, saved);
+        if (saved.len > 0) alloc.free(saved);
+    }
+    return verifyInner(alloc, logits, params, proposal, rnd);
 }
 
 /// verify with counts and a compact (restricted-output) row: ids[i] maps row i to a token id.
 pub fn verifyIds(alloc: std.mem.Allocator, logits: []f32, ids: []const u32, params: SampleParams, counts: ?*const Counts, proposal: ?u32, rnd: std.Random) !u32 {
     if (counts != null and params.hasPenalties()) applyPenaltyIds(logits, ids, params, counts.?);
+    return verifyInner(alloc, logits, params, proposal, rnd);
+}
+
+/// VerifyPenalised from an already-penalised row (see penaliseRow).
+pub fn verifyPenalised(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, rnd: std.Random) !u32 {
     return verifyInner(alloc, logits, params, proposal, rnd);
 }
 
@@ -368,9 +441,50 @@ test "model defaults follow Qwen guidance; explicit fields win" {
     try std.testing.expectEqual(@as(f32, 0.7), off.temperature);
     try std.testing.expectEqual(@as(f32, 0.8), off.top_p);
     try std.testing.expectEqual(@as(f32, 1.5), off.presence_penalty);
+    // thinking off with tools: presence 0 in both branches (never penalise tool args)
+    try std.testing.expectEqual(@as(f32, 0), modelDefaults(false, true).presence_penalty);
+    try std.testing.expectEqual(@as(f32, 0.7), modelDefaults(false, true).temperature);
     const req: SampleParams = .{ .temperature = 0, .given = SampleParams.given_temperature };
     try std.testing.expectEqual(@as(f32, 0), effective(req, true, false).temperature);
     try std.testing.expectEqual(@as(f32, 0.95), effective(req, true, false).top_p);
+}
+
+test "generation_config under mode defaults; any client field disables injection" {
+    // a checkpoint field (given in default_sample) survives every mode
+    const gen: SampleParams = .{ .temperature = 0.6, .given = SampleParams.given_temperature };
+    const over = effectiveOver(gen, modelDefaults(false, true));
+    try std.testing.expectEqual(@as(f32, 0.6), over.temperature);
+    try std.testing.expectEqual(@as(f32, 0.8), over.top_p); // not set: mode default
+    try std.testing.expectEqual(@as(f32, 0), over.presence_penalty); // tools present
+    // /v1 rule: sending ANY field -> no injected penalties or mode defaults for the rest
+    const sent: SampleParams = .{ .temperature = 0.3, .given = SampleParams.given_temperature };
+    const got = effectiveClient(sent, modelDefaults(true, false));
+    try std.testing.expectEqual(@as(f32, 0.3), got.temperature);
+    try std.testing.expectEqual(@as(f32, 0), got.presence_penalty);
+    try std.testing.expectEqual(@as(f32, 1.0), got.repetition_penalty);
+    // sending none -> the defaults verbatim
+    const none: SampleParams = .{};
+    try std.testing.expectEqual(modelDefaults(true, false), effectiveClient(none, modelDefaults(true, false)));
+}
+
+test "penaliseRow/restoreRow round-trips touched ids only" {
+    const a = std.testing.allocator;
+    var counts: Counts = .{};
+    defer counts.deinit(a);
+    try counts.add(a, 0);
+    try counts.add(a, 2);
+    var lg = [_]f32{ 5, 1, 3 };
+    const saved = try penaliseRow(a, &lg, .{ .presence_penalty = 2 }, &counts);
+    defer if (saved.len > 0) a.free(saved);
+    try std.testing.expectEqual(@as(f32, 3), lg[0]);
+    try std.testing.expectEqual(@as(f32, 1), lg[1]); // untouched
+    try std.testing.expectEqual(@as(f32, 1), lg[2]);
+    restoreRow(&lg, saved);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 1, 3 }, &lg);
+    // no penalties / no counts: empty save, row untouched
+    const none = try penaliseRow(a, &lg, .{}, &counts);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 1, 3 }, &lg);
 }
 
 test "Sampler: greedy argmax and top-p/min-p sampling" {

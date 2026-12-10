@@ -493,6 +493,46 @@ test "answer now during a tool round cancels the call (pairing kept) and an answ
     }
 }
 
+test "doom guard needs the harness flag; off, the same failing call loops to the step cap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    const Fail = struct {
+        fn call(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+            return .{ .ok = false, .text = try std.fmt.allocPrint(c.arena, "{s}", .{"nope"}), .summary = "failed" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Fail.call });
+    _ = bx;
+    const prompt = try tok.encode(a, "hi");
+    // off (the /v1 default): runs to the step cap, no doom note
+    {
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf} };
+        var ev: Events = .{ .a = a };
+        const tenv: tool.Env = .{};
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 6 }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 6), o.gens.len);
+        try testing.expect(std.mem.indexOf(u8, o.content, "same tool call") == null);
+        try testing.expect(std.mem.indexOf(u8, ev.log.items, "doom_loop") == null);
+    }
+    // on (harness): stops after the third identical failure
+    {
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf} };
+        var ev: Events = .{ .a = a };
+        const tenv: tool.Env = .{};
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 6, .doom_guard = true }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 3), o.steps.len);
+        try testing.expect(std.mem.indexOf(u8, o.content, "same tool call") != null);
+        try testing.expect(std.mem.indexOf(u8, ev.log.items, "doom_loop") != null);
+    }
+}
+
 test "manual mode: a denied call reaches the model as denied" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

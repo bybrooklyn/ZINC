@@ -150,16 +150,10 @@ pub const Engine = struct {
         const images = try e.expandImages(arena, &ids, p.images);
         const last = convo.last();
         const cap = if (p.effort == .off) null else think_level.budget(convo.think, if (last) |m| m.content else "");
-        // thinking off: Qwen's non-thinking defaults (temp 0.7, top_p 0.8)
-        if (p.effort == .off) {
-            const d = sampler.modelDefaults(false, false);
-            const g = e.params.given;
-            if (g & sampler.SampleParams.given_temperature == 0) e.params.temperature = d.temperature;
-            if (g & sampler.SampleParams.given_top_p == 0) e.params.top_p = d.top_p;
-            if (g & sampler.SampleParams.given_top_k == 0) e.params.top_k = d.top_k;
-        }
-        if (e.params.given & sampler.SampleParams.given_presence == 0 and p.effort != .off) e.params.presence_penalty = 1.5;
-        return e.run(arena, ids, images, cap, p.effort != .off, sink);
+        // Per-turn params in a local copy: mode defaults fill only fields never given
+        // (given bits set by /temp etc.), so client values survive and never leak.
+        const params = sampler.effectiveOver(e.params, sampler.modelDefaults(p.effort != .off, false));
+        return e.run(arena, ids, images, cap, p.effort != .off, sink, params);
     }
 
     /// Carry on with the last reply from where it was cut (its tokens are in the state).
@@ -169,7 +163,7 @@ pub const Engine = struct {
         defer arena_state.deinit();
         const ids = try arena_state.allocator().dupe(u32, e.last_ids.items);
         const imgs = try arena_state.allocator().dupe(Image, e.last_images);
-        return e.run(arena_state.allocator(), ids, imgs, contCap(e.last_thinking, e.last_cap, e.last_thought), e.last_thinking, sink);
+        return e.run(arena_state.allocator(), ids, imgs, contCap(e.last_thinking, e.last_cap, e.last_thought), e.last_thinking, sink, sampler.effectiveOver(e.params, sampler.modelDefaults(e.last_thinking, false)));
     }
 
     /// A reply cut while still thinking goes on with what is left of its thinking cap (a
@@ -187,7 +181,7 @@ pub const Engine = struct {
         return @min(left, 131072);
     }
 
-    fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap: ?usize, thinking: bool, sink: Sink) !Reply {
+    fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap: ?usize, thinking: bool, sink: Sink, params: sampler.SampleParams) !Reply {
         const s = e.session;
         if (ids.len >= s.max_context) return error.ContextTooLong;
         try e.rewind(ids);
@@ -222,7 +216,10 @@ pub const Engine = struct {
         g.total = ids.len;
         s.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
         defer s.st.chunk_hook = null;
-        const n = s.generateStream(arena, ids, max, im_end, e.params, &g, Gen.onToken) catch |err|
+        // harness turn (zn chat): the repeat guard may end a looping reply
+        s.guard_repeat = true;
+        defer s.guard_repeat = false;
+        const n = s.generateStream(arena, ids, max, im_end, params, &g, Gen.onToken) catch |err|
             if (err == error.ClientDisconnected and g.stopped) 0 else return err; // Ctrl+C in the prefill
         try g.dec.flush(&g, Gen.onEvent);
         e.takeMark();
@@ -401,3 +398,15 @@ pub const Engine = struct {
         e.marks.append(e.gpa, m) catch m.deinit(e.gpa);
     }
 };
+
+test "per-turn params: /presence kept, mode defaults do not overwrite or leak" {
+    const e: sampler.SampleParams = .{ .presence_penalty = 0.25, .given = sampler.SampleParams.given_presence };
+    const off = sampler.effectiveOver(e, sampler.modelDefaults(false, false));
+    try std.testing.expectEqual(@as(f32, 0.25), off.presence_penalty);
+    try std.testing.expectEqual(@as(f32, 0.7), off.temperature);
+    try std.testing.expectEqual(@as(f32, 0.25), e.presence_penalty);
+    try std.testing.expectEqual(@as(f32, 0), e.temperature);
+    const on = sampler.effectiveOver(e, sampler.modelDefaults(true, false));
+    try std.testing.expectEqual(@as(f32, 1.0), on.temperature);
+    try std.testing.expectEqual(@as(f32, 0.25), on.presence_penalty);
+}

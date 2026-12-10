@@ -126,6 +126,9 @@ pub const Session = struct {
     think: ?*think_budget.Budget = null,
     /// Token counts of the reply being generated (sampler penalties), set by streamPlain.
     counts: ?*sampler.Counts = null,
+    /// Set by harness callers (zn chat / the agent loop): the repeat guard ends a
+    /// looping reply. /v1 never sets it, so API replies are never cut or altered.
+    guard_repeat: bool = false,
     /// Repetition guard (tok/repeat_guard.zig): a looping reply ends cleanly with
     /// `looping` set. Owned by the session while generating.
     guard: ?*repeat_guard.Guard = null,
@@ -601,7 +604,45 @@ pub const Session = struct {
         self.last_fit = null;
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
-<<<<<<< HEAD
+        self.looping = false;
+        if (self.guard_repeat and self.guard == null) {
+            self.guard_owned = repeat_guard.Guard.init(self.gpa, 0) catch null;
+            if (self.guard_owned) |*gg| {
+                self.guard = gg;
+                const n = self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token) catch |e| {
+                    self.guard = null;
+                    gg.deinit(self.gpa);
+                    self.guard_owned = null;
+                    return e;
+                };
+                self.guard = null;
+                gg.deinit(self.gpa);
+                self.guard_owned = null;
+                return n;
+            }
+        }
+        // Outer call: a fresh Counts for this reply, restored to the previous value
+        // (think_budget's second leg sees the first leg's through self.counts, by
+        // pointer — never copied, never deinit'd here). The guard-owned nested call
+        // re-enters with self.counts still null and installs its own fresh map.
+        const prev_counts = self.counts;
+        defer self.counts = prev_counts;
+        var fresh: sampler.Counts = .{};
+        defer fresh.deinit(self.gpa);
+        self.counts = &fresh;
+        return try self.streamGenerate(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
+    }
+
+    fn streamGenerate(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        prompt: []const u32,
+        max_tokens: usize,
+        stop_id: ?u32,
+        params: sampler.SampleParams,
+        ctx: anytype,
+        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
+    ) !usize {
         const ptrace = predict_trace.enabled() and self.st.ptrace;
         // Function scope, NOT inside this block: a defer inside the if runs at
         // the block's end, closing the file before any decode lands in it.
@@ -616,36 +657,6 @@ pub const Session = struct {
             // traces nothing rather than interleaving records into its file.
             try predict_trace.beginGen(self.gpa, routers[0..L], c.top_k, c.hc_count, c.vocab_size, c.moe_inter, c.shared_inter, self.speculative != null);
         }
-=======
-        if (self.guard == null) {
-            self.guard_owned = repeat_guard.Guard.init(self.gpa, 0) catch null;
-            if (self.guard_owned) |*gg| {
-                self.guard = gg;
-                self.looping = false;
-                const n = self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token) catch |e| {
-                    self.guard = null;
-                    gg.deinit(self.gpa);
-                    self.guard_owned = null;
-                    return e;
-                };
-                self.guard = null;
-                gg.deinit(self.gpa);
-                self.guard_owned = null;
-                return n;
-            }
-        }
-        // penalties count every token of this reply, thinking included; think_budget
-        // bridges two streamPlain calls, so a session-held counter carries across them
-        var counts: sampler.Counts = .{};
-        defer counts.deinit(self.gpa);
-        var keep_counts: ?*sampler.Counts = &counts;
-        if (self.counts) |c| {
-            counts = c.*;
-            keep_counts = c;
-        }
-        self.counts = keep_counts;
-        defer self.counts = if (keep_counts) |c| c else null;
->>>>>>> 27910039 (sampling: Qwen defaults, repetition penalties and loop guards)
         ttft.ensure();
         const lookup_start = ttft.now();
         // prefill runs on the CPU state; the device step is for decode only (set below)
@@ -735,11 +746,14 @@ pub const Session = struct {
         var next_id: ?u32 = null; // already chosen by the previous stepArgmax
         while (produced < budget) {
             const sample_start = self.st.decodeNow();
-<<<<<<< HEAD
-            const index = if (next_id) |id| id else try sampler.sample(alloc, logits, params, self.prng.random());
-=======
-            const index = try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
->>>>>>> 27910039 (sampling: Qwen defaults, repetition penalties and loop guards)
+            const index = if (next_id) |id| id else blk: {
+                // save only the touched ids: no full-row copy per token
+                const saved = try sampler.penaliseRow(alloc, @constCast(logits), params, self.counts);
+                const picked = try sampler.samplePenalised(alloc, logits, params, self.prng.random());
+                sampler.restoreRow(@constCast(logits), saved);
+                if (saved.len > 0) alloc.free(saved);
+                break :blk picked;
+            };
             self.st.timeDecode(.sample, sample_start);
             if (self.st.decode_profile) |profile| profile.samples += 1;
             const next = if (self.output) |o| o.ids[index] else index;
@@ -808,7 +822,12 @@ pub const Session = struct {
     /// The first sample after the prompt, masked by the constraint if any.
     fn sampleFirst(self: *Session, alloc: std.mem.Allocator, logits: []const f32, params: sampler.SampleParams, stop_id: ?u32) !u32 {
         const c = self.constraint orelse {
-            const index = try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
+            const saved = try sampler.penaliseRow(alloc, @constCast(logits), params, self.counts);
+            defer {
+                sampler.restoreRow(@constCast(logits), saved);
+                if (saved.len > 0) alloc.free(saved);
+            }
+            const index = try sampler.samplePenalised(alloc, logits, params, self.prng.random());
             const id = if (self.output) |o| o.ids[index] else index;
             if (self.counts) |ct| try ct.add(self.gpa, id);
             return id;
@@ -835,7 +854,13 @@ pub const Session = struct {
             const compact_draft: ?u32 = if (index) |j| @intCast(j) else null;
             return o.ids[try sampler.verifyIds(alloc, o.logits, o.ids, params, self.counts, compact_draft, self.prng.random())];
         }
-        return sampler.verifyC(alloc, full, params, self.counts, draft, self.prng.random());
+        // speculative rows live in a scratch buffer the caller owns: penalise in place
+        const saved = try sampler.penaliseRow(alloc, @constCast(full), params, self.counts);
+        defer {
+            sampler.restoreRow(@constCast(full), saved);
+            if (saved.len > 0) alloc.free(saved);
+        }
+        return sampler.verifyPenalised(alloc, full, params, draft, self.prng.random());
     }
 
     fn generateSpeculative(
@@ -1093,7 +1118,8 @@ pub const Session = struct {
     /// Greedy rounds on the device can bring back each row's argmax instead of the rows
     /// (nothing else reads them then); ZINC_ROUND_ROWS=1 keeps the rows (A/B).
     fn greedyRounds(self: *const Session, params: sampler.SampleParams) bool {
-        return params.temperature <= 0 and self.constraint == null and self.output == null and libc.getenv("ZINC_ROUND_ROWS") == null;
+        // no penalty active: argmax fast paths ignore penalties and skip counts
+        return params.temperature <= 0 and !params.hasPenalties() and self.constraint == null and self.output == null and libc.getenv("ZINC_ROUND_ROWS") == null;
     }
 
     /// Plain greedy decode here can likewise bring back only the argmax: at
@@ -1115,7 +1141,7 @@ pub const Session = struct {
             const row = lg[w.position * V ..][0..V];
             if (self.constraint) |c| if (c.apply(row, null) == 0) break stop_id orelse self.model.cfg.eos_token_id;
             const chosen = if (ids) |g| g[w.position] else try self.sampleVerified(alloc, row, params, draft);
-            if (ids == null) if (self.counts) |ct| try ct.add(self.gpa, chosen);
+            if (self.counts) |ct| try ct.add(self.gpa, chosen);
             if (self.constraint) |c| c.advance(chosen);
             w.ns += self.decodeElapsed(start);
             if (chosen != draft) break chosen;
@@ -1141,7 +1167,7 @@ pub const Session = struct {
             const r = if (on[0]) p else la + p;
             const start = self.st.decodeNow();
             const chosen = if (ids) |g| g[r] else try self.sampleVerified(alloc, lg[r * V ..][0..V], params, da orelse db);
-            if (ids == null) if (self.counts) |ct| try ct.add(self.gpa, chosen);
+            if (self.counts) |ct| try ct.add(self.gpa, chosen);
             w.ns += self.decodeElapsed(start);
             const next = [2]bool{ da != null and da.? == chosen, db != null and db.? == chosen };
             if (!next[0] and !next[1]) break chosen;
@@ -1377,7 +1403,6 @@ test "streamed prefill matches one-shot: tokens, next logits, rollback" {
     try ckpt.addSafetensors(testdata.model);
     var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
     defer model.deinit();
-
     var plain = try tinySession(gpa, &model);
     defer plain.deinit();
     var streamed = try tinySession(gpa, &model);
@@ -1458,6 +1483,58 @@ test "streamed prefill matches one-shot: tokens, next logits, rollback" {
     try testing.expectEqualSlices(u32, e, c);
 }
 
+test "Session: streamPlain leaves counts null and restores a previous map" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    const a = try s.generate(gpa, &prompt, 4, null, .{});
+    defer gpa.free(a);
+    try testing.expect(a.len > 0);
+    // no dangling pointer to the freed stack local; second generation works too
+    try testing.expect(s.counts == null);
+    const b = try s.generate(gpa, &prompt, 4, null, .{});
+    defer gpa.free(b);
+    try testing.expectEqualSlices(u32, a, b);
+    try testing.expect(s.counts == null);
+    // a previous counts map (think_budget's bridge) survives by pointer, untouched
+    var prev: sampler.Counts = .{};
+    defer prev.deinit(gpa);
+    try prev.add(gpa, 7);
+    s.counts = &prev;
+    const c = try s.generate(gpa, &prompt, 3, null, .{});
+    defer gpa.free(c);
+    try testing.expect(s.counts == &prev);
+    try testing.expectEqual(@as(u32, 1), prev.map.get(7).?);
+}
+
+test "Session: a strong presence penalty changes greedy output; off matches argmax" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const off = try plain.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(off);
+    var penalised = try Session.init(gpa, &model, null);
+    defer penalised.deinit();
+    const on = try penalised.generate(gpa, &prompt, 24, null, .{ .temperature = 0, .presence_penalty = 100 });
+    defer gpa.free(on);
+    try testing.expect(!std.mem.eql(u32, off, on));
+    // first token identical (no counts yet); from the second token a seen token is penalised
+    try testing.expectEqual(off[0], on[0]);
+    for (on[1..]) |t| try testing.expect(t != off[0]);
+}
+
 test "Session: greedy output is the argmax chain, and an extended prompt reuses state" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);
@@ -1467,7 +1544,6 @@ test "Session: greedy output is the argmax chain, and an extended prompt reuses 
     defer model.deinit();
     var s = try Session.init(gpa, &model, null);
     defer s.deinit();
-
     const prompt = [_]u32{ 11, 22, 33, 44, 55 };
     const a = try s.generate(gpa, &prompt, 6, null, .{});
     defer gpa.free(a);

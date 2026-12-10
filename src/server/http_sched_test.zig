@@ -83,7 +83,7 @@ test "serve batches concurrent streams: each gets its own reply; one leaving sto
     const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64 });
     defer s.destroy();
     try s.start();
-    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 64, .default_sample = .{ .temperature = 0 }, .queue_timeout_ms = 30_000 };
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 64, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
     const reqs = [_][]const u8{ chat("abc", "40"), chat("cabbage", "48"), chat("zz", "30") };
     // alone, one after another
     var solo: [reqs.len]Peer = undefined;

@@ -49,7 +49,7 @@ pub const Guard = struct {
     fn hash(gram: []const u32) u64 {
         var h: u64 = 0x9e3779b97f4a7c15;
         for (gram) |t| {
-            h ^= @as(u64, t) + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2);
+            h ^= @as(u64, t) +% 0x9e3779b97f4a7c15 +% (h <<| 6) +% (h >> 2);
         }
         return h;
     }

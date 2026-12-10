@@ -143,6 +143,9 @@ pub const Env = struct {
     parallel_max: usize = 4,
     /// Prefill tool results as they stream (null: one-shot, as before).
     prefill: ?Prefiller = null,
+    /// Harness callers only (zn chat / agent loop): stop a doom-looping turn.
+    /// A plain /v1 caller never gets its reply cut or altered for repetition.
+    doom_guard: bool = false,
 };
 
 pub const Turn = struct {
@@ -480,7 +483,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 doom_args = p.arguments;
                 doom_streak = @intFromBool(!s.step.ok);
             }
-            if (doom_streak >= 3 and !doom_warned) {
+            if (env.doom_guard and doom_streak >= 3 and !doom_warned) {
                 doom_warned = true;
                 try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"doom_loop\",\"name\":\"{s}\"}}", .{p.name}) });
                 try tee.content.appendSlice(a, repeat_guard.doom_note);

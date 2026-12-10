@@ -32,7 +32,6 @@ const settings_api = @import("settings_api.zig");
 const prompt_srv = @import("prompt_srv.zig");
 const warm_prompt = @import("warm_prompt.zig");
 const turn_mode = @import("turn_mode.zig");
-const repeat_guard = @import("../tok/repeat_guard.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 
@@ -112,7 +111,7 @@ pub const ServerConfig = struct {
     governor: ?*Governor = null,
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
-    default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .presence_penalty = 1.5 },
+    default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .presence_penalty = 1.5, .given = sampler.SampleParams.given_temperature | sampler.SampleParams.given_top_p | sampler.SampleParams.given_top_k | sampler.SampleParams.given_presence },
     chat: chat.Options = .{},
     /// The vision encoder, when the model has one and it loaded (images are refused without).
     vision: ?*const engine.vision.Vision = null,
@@ -765,9 +764,11 @@ fn paramError(root: ?std.json.ObjectMap) ?anyerror {
 
 pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
     // fields a client sends win verbatim; the rest start from the server defaults.
-    // Given-tracking (SamplerParams.given) lets callers fill the gaps with the model
-    // defaults for the request's thinking/tools (sampler.effective) afterwards.
+    // Given-tracking (SamplerParams.given) records only what THIS client sent (the
+    // seeded default_sample's bits are cleared), so effectiveClient can apply the
+    // /v1 rule afterwards.
     var out = ReqGenParams{ .max_tokens = default_max, .sample = default_sample };
+    out.sample.given = 0;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return out;
     defer parsed.deinit();
     if (parsed.value != .object) return out;
@@ -1125,6 +1126,9 @@ fn hasVision(cfg: ServerConfig) bool {
 
 fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
     const ready = hasModel(cfg) and cfg.tokenizer != null;
+    // report the sampling a request that sends none would get: default_sample over
+    // the thinking-on, no-tools mode defaults (generation_config already folded in)
+    const real = sampler.effective(cfg.default_sample, true, false);
     return jsonResponse(alloc, .{
         .role = "model",
         .model_path = cfg.model_path orelse "",
@@ -1135,13 +1139,13 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
             .n_ctx = contextSize(cfg),
             .params = .{
                 .n_predict = cfg.max_tokens,
-                .temperature = cfg.default_sample.temperature,
-                .top_k = cfg.default_sample.top_k,
-                .top_p = cfg.default_sample.top_p,
-                .min_p = cfg.default_sample.min_p,
-                .presence_penalty = cfg.default_sample.presence_penalty,
-                .frequency_penalty = cfg.default_sample.frequency_penalty,
-                .repetition_penalty = cfg.default_sample.repetition_penalty,
+                .temperature = real.temperature,
+                .top_k = real.top_k,
+                .top_p = real.top_p,
+                .min_p = real.min_p,
+                .presence_penalty = real.presence_penalty,
+                .frequency_penalty = real.frequency_penalty,
+                .repetition_penalty = real.repetition_penalty,
             },
         },
         // The encoder is native Zig. Expose its reasoning delimiters for the UI's template check.
@@ -1493,7 +1497,9 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
             defer prompt.deinit(alloc);
             thinking = prompt.thinking;
-            gp.sample = sampler.effective(gp.sample, prompt.thinking, request_tools != null);
+            // /v1: a client sending any sampling field gets no injected defaults;
+            // one sending none gets default_sample over the mode defaults
+            gp.sample = sampler.effectiveClient(gp.sample, sampler.effectiveOver(cfg.default_sample, sampler.modelDefaults(prompt.thinking, request_tools != null)));
             var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
             if (try ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
@@ -1521,11 +1527,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const text = try tok.decode(alloc, gen_ids);
             errdefer alloc.free(text);
             const cut = cutAtStop(text, gp.stops);
-            if (lm.looping) {
-                const noted = try std.fmt.allocPrint(alloc, "{s}{s}", .{ cut, repeat_guard.loop_note });
-                alloc.free(text);
-                break :blk noted;
-            }
+            // API replies are never cut or altered for repetition: no loop note here.
             if (cut.len == text.len) break :blk text;
             const result = try alloc.dupe(u8, cut);
             alloc.free(text);
@@ -2445,7 +2447,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         }
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-        gp.sample = sampler.effective(gp.sample, prompt.thinking, request_tools != null);
+        gp.sample = sampler.effectiveClient(gp.sample, sampler.effectiveOver(cfg.default_sample, sampler.modelDefaults(prompt.thinking, request_tools != null)));
         if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
@@ -3030,7 +3032,7 @@ test "a client that leaves mid-stream ends generation and frees the model" {
     defer model.deinit();
     var session = try engine.Session.init(alloc, &model, null);
     defer session.deinit();
-    const cfg: ServerConfig = .{ .io = std.testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 4000, .default_sample = .{} };
+    const cfg: ServerConfig = .{ .io = std.testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 4000, .default_sample = .{ .temperature = 0, .given = 1 } };
     const Peer = struct { // reads `limit` bytes of the reply, then hangs up
         fn run(fd: libc.fd_t, limit: usize) void {
             var buf: [256]u8 = undefined;
@@ -3202,19 +3204,33 @@ test "a character split across tokens streams whole; a reply cut inside one stay
 
 test "sampling settings do not carry over between requests" {
     const alloc = std.testing.allocator;
-    const defaults: sampler.SampleParams = .{ .temperature = 0.7, .top_p = 0.8, .top_k = 20 };
+    const defaults: sampler.SampleParams = .{ .temperature = 0.7, .top_p = 0.8, .top_k = 20, .given = sampler.SampleParams.given_temperature | sampler.SampleParams.given_top_p | sampler.SampleParams.given_top_k };
     const a = parseGenParams(alloc, "{\"temperature\":0.1,\"top_p\":0.5,\"top_k\":3,\"min_p\":0.2,\"seed\":5,\"max_tokens\":9}", 256, defaults);
     try std.testing.expectEqual(@as(?u64, 5), a.seed);
     try std.testing.expectEqual(@as(u32, 3), a.sample.top_k);
     const b = parseGenParams(alloc, "{}", 256, defaults);
-    try std.testing.expectEqual(defaults, b.sample);
+    try std.testing.expectEqual(@as(f32, 0.7), b.sample.temperature);
+    try std.testing.expectEqual(@as(f32, 0.8), b.sample.top_p);
+    try std.testing.expectEqual(@as(u32, 20), b.sample.top_k);
+    try std.testing.expectEqual(@as(u32, 0), b.sample.given);
     try std.testing.expectEqual(@as(?u64, null), b.seed);
     try std.testing.expectEqual(@as(usize, 256), b.max_tokens);
     try std.testing.expectEqual(@as(usize, 0), b.stops.len);
     // no silent 16K cap; null means unset, not 0 (greedy) or a hidden fallback
     const c = parseGenParams(alloc, "{\"max_tokens\":null,\"max_completion_tokens\":32000,\"temperature\":null,\"top_p\":null}", 256, defaults);
     try std.testing.expectEqual(@as(usize, 32000), c.max_tokens);
-    try std.testing.expectEqual(defaults, c.sample);
+    try std.testing.expectEqual(@as(f32, 0.7), c.sample.temperature);
+    try std.testing.expectEqual(@as(u32, 0), c.sample.given);
+    // /v1 rule: any sampling field sent -> no injected penalties/mode defaults
+    const d0 = parseGenParams(alloc, "{\"temperature\":0.3}", 256, defaults);
+    const d = sampler.effectiveClient(d0.sample, sampler.effectiveOver(defaults, sampler.modelDefaults(true, false)));
+    try std.testing.expectEqual(@as(f32, 0.3), d.temperature);
+    try std.testing.expectEqual(@as(f32, 0), d.presence_penalty);
+    // none sent -> default_sample over the mode defaults
+    const e0 = parseGenParams(alloc, "{}", 256, defaults);
+    const e = sampler.effectiveClient(e0.sample, sampler.effectiveOver(defaults, sampler.modelDefaults(true, false)));
+    try std.testing.expectEqual(@as(f32, 0.7), e.temperature); // default_sample wins
+    try std.testing.expectEqual(@as(f32, 1.5), e.presence_penalty); // mode default
 }
 
 test "--api-key: a remote peer needs the key as Bearer or x-api-key, on every route" {

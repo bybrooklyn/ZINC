@@ -176,7 +176,7 @@ pub fn generate(t: *Turn) !void {
     defer if (vis) |*v| v.deinit(t.a);
     t.after_end_think = !prompt.thinking;
     var gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
-    gp.sample = sampler.effective(gp.sample, prompt.thinking, false);
+    gp.sample = sampler.effectiveOver(gp.sample, sampler.effectiveOver(t.cfg.default_sample, sampler.modelDefaults(prompt.thinking, false)));
     const lm = try http.sessionFor(t.cfg, prompt.ids, if (vis) |o| o.images else &.{});
     defer lm.images = &.{};
     defer http.doneWith(t.cfg);
@@ -193,6 +193,9 @@ pub fn generate(t: *Turn) !void {
     var g: Gen = .{ .t = t, .lm = lm, .dec = .initWithThinking(t.a, prompt.thinking) };
     lm.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
     defer lm.st.chunk_hook = null;
+    // conversations are harness turns (zn's own UI): the repeat guard may end a loop
+    lm.guard_repeat = true;
+    defer lm.guard_repeat = false;
     const n = lm.generateStream(t.a, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &g, Gen.onToken) catch |e| blk: {
         // /stop in the prefill, or a server stop (sys/shutdown.zig) anywhere: what came stays
         if ((e == error.ClientDisconnected and g.stopped) or shutdown.requested()) {

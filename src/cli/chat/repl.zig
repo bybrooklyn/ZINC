@@ -268,13 +268,31 @@ pub const Chat = struct {
                 const r = if (c.eng == .remote) c.send("go on from exactly where you stopped") else c.reply(true);
                 r catch |err| if (err != error.ReplyFailed) return err;
             },
-            .now => try c.fail("nothing is running (during a reply: Ctrl+A, or type /now and Enter)", .{}),
-            .temp => |v| k.params.temperature = v,
-            .top_p => |v| k.params.top_p = v,
-            .top_k => |v| k.params.top_k = v,
-            .presence => |v| k.params.presence_penalty = v,
-            .frequency => |v| k.params.frequency_penalty = v,
-            .repetition => |v| k.params.repetition_penalty = v,
+.now => try c.fail("nothing is running (during a reply: Ctrl+A, or type /now and Enter)", .{}),
+            .temp => |v| {
+                k.params.temperature = v;
+                k.params.given |= sampler.SampleParams.given_temperature;
+            },
+            .top_p => |v| {
+                k.params.top_p = v;
+                k.params.given |= sampler.SampleParams.given_top_p;
+            },
+            .top_k => |v| {
+                k.params.top_k = v;
+                k.params.given |= sampler.SampleParams.given_top_k;
+            },
+            .presence => |v| {
+                k.params.presence_penalty = v;
+                k.params.given |= sampler.SampleParams.given_presence;
+            },
+            .frequency => |v| {
+                k.params.frequency_penalty = v;
+                k.params.given |= sampler.SampleParams.given_frequency;
+            },
+            .repetition => |v| {
+                k.params.repetition_penalty = v;
+                k.params.given |= sampler.SampleParams.given_repetition;
+            },
             .seed => |v| {
                 k.seed.* = v;
                 if (v == null and c.eng == .local) {
