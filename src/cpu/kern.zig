@@ -120,7 +120,8 @@ pub const x86 = struct {
         .mm_q8 = zinc_gemm_q8,
     };
     // the .S Q4 gemv and Q4/BP3/BP2 gemm (zen5 builds); the C above stays their oracle
-    const asm_table: Table = .{
+    // the .S files are SysV asm and not built on Windows (build.zig): never name their symbols there
+    const asm_table: Table = if (builtin.os.tag == .windows) table else .{
         .isa = .zen5,
         .bp2 = zinc_gemv_bp2g_avx512,
         .bp3 = bp3Best,

@@ -119,7 +119,7 @@ pub fn mergeUsers(a: std.mem.Allocator, into: []User, extra: []const User) ![]Us
 /// The biggest other VRAM users now (nvidia-smi compute apps joined with /proc names),
 /// ours excluded; at most `n`, biggest first, each >= min_mib. Empty when nothing answers.
 pub fn topUsers(io: std.Io, a: std.mem.Allocator, n: usize) []User {
-    const own: u32 = @intCast(std.c.getpid());
+    const own: u32 = @intCast(@import("../sys/pc.zig").c.getpid());
     var users: []User = &.{};
     // compute apps first (CUDA processes), then the default table's Processes section
     // (graphics type-G users: Discord, browsers, compositors) - merged by pid, max MiB.
