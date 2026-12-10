@@ -1517,15 +1517,15 @@ extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned ch
     }
     float acc[4];
 #pragma unroll
-    for (unsigned k = 0; k < 4; k++) acc[k] = s[k] * sx * (float)d[k];
+    for (unsigned k = 0; k < 4; k++) acc[k] = __fmul_rn(__fmul_rn(s[k], sx), (float)d[k]);
     for (int o = 8; o > 0; o >>= 1) {
 #pragma unroll
-        for (unsigned k = 0; k < 4; k++) acc[k] += __shfl_down_sync(0xffffffffu, acc[k], o);
+        for (unsigned k = 0; k < 4; k++) acc[k] = __fadd_rn(acc[k], __shfl_down_sync(0xffffffffu, acc[k], o));
     }
     if (t == 0) {
         float m = 0.f;
 #pragma unroll
-        for (unsigned k = 0; k < 4; k++) m += sigm(acc[k]) * nv[k];
+        for (unsigned k = 0; k < 4; k++) m = __fmaf_rn(sigm(acc[k]), nv[k], m); // _rn: clang (sm_61) fused the first reduction step above into a FMA; the mix stays FMA, as in k_mix_q/k_hc_up_mix_ref on both compilers
         sm[rr] = m;
     }
     __syncthreads();
