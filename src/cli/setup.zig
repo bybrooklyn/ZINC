@@ -119,6 +119,11 @@ fn runArgv(io: std.Io, argv: []const []const u8) !std.process.Child.Term {
 
 /// Run this zn binary with `args`; true on success, else says how it ended.
 pub fn runSelf(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) bool {
+    // in a test build "self" is the test binary: running it would run the whole suite again
+    if (@import("builtin").is_test) {
+        out.print("zn: (test build) not running zn {s}\n", .{args[0]}) catch {};
+        return false;
+    }
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const argv = a.alloc([]const u8, args.len + 1) catch return false;
     argv[0] = @import("../sys/os.zig").selfExe(&buf) orelse "zn";
@@ -157,11 +162,12 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
     try out.flush();
 
-    // the ready-made package (zn pull) replaces the checkpoint, experts and MTP head
+    // the ready-made package (zn pull) replaces the checkpoint, experts and MTP head; like the
+    // checkpoint below, only a typed yes or --yes downloads it (Enter and EOF do not)
     const pkg_dir = try std.fmt.allocPrint(a, "{s}/zir", .{models});
     var have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
     const official = @import("zir_pull.zig").official_repo;
-    if (!have_pkg and !have_model and official.len > 0 and try ask.yes(out, "Download the ready-made package (signed, ~29-42 GiB: no checkpoint or experts build needed)?", true)) {
+    if (!have_pkg and !have_model and official.len > 0 and try ask.yes(out, "Download the ready-made package (signed, ~29-42 GiB: no checkpoint or experts build needed)?", false)) {
         if (!runSelf(io, a, &.{ "pull", official }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
         have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
     }
