@@ -219,6 +219,49 @@ test "pull: from a directory with variants; no room is refused before any shard"
     try testing.expectError(error.NoVariant, pull.run(io, testing.allocator, &o));
 }
 
+test "pull: chosen variant is stored; resume honours it, fresh pull with little space picks lite" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    const io = testing.io;
+    const a = e.f.arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const sig = try cwd.readFileAlloc(io, e.f.path("pkg/" ++ sign.sig_name), a, .limited(4096));
+    for ([_][]const u8{ "default", "lite" }) |n| {
+        try cwd.createDirPath(io, e.f.path(try std.fmt.allocPrint(a, "mirror/{s}", .{n})));
+        try cwd.writeFile(io, .{ .sub_path = e.f.path(try std.fmt.allocPrint(a, "mirror/{s}/manifest.json", .{n})), .data = e.raw });
+        try cwd.writeFile(io, .{ .sub_path = e.f.path(try std.fmt.allocPrint(a, "mirror/{s}/" ++ sign.sig_name, .{n})), .data = sig });
+    }
+    try cwd.rename(e.f.path("pkg/shards"), cwd, e.f.path("mirror/shards"), io);
+    try cwd.writeFile(io, .{ .sub_path = e.f.path("mirror/variants.json"), .data =
+        \\{"variants":[{"name":"default","path":"default","bytes":45097156608,"min_ram_gib":8},{"name":"lite","path":"lite","bytes":33285996544,"min_ram_gib":8}]}
+    });
+    var o: pull.Options = .{ .dest = e.f.path("dl"), .source = .{ .dir = e.f.path("mirror") }, .keys = &e.keys, .ram_gib = 30 };
+    // fresh, little space: 35 GiB free fits lite (31+1) but not default (42+1)
+    o.free = 35 << 30;
+    var r = try pull.run(io, testing.allocator, &o);
+    try testing.expectEqualStrings("lite", r.variant().?);
+    r = try pull.run(io, testing.allocator, &o); // marker says lite, still honoured
+    try testing.expectEqualStrings("lite", r.variant().?);
+    // explicit --variant overrides the stored choice and rewrites the marker
+    o.variant = "default";
+    r = try pull.run(io, testing.allocator, &o);
+    try testing.expectEqualStrings("default", r.variant().?);
+    const mark = try cwd.readFileAlloc(io, e.f.path("dl/" ++ pull.marker_name), a, .limited(4096));
+    try testing.expectEqualStrings("default", std.mem.trim(u8, mark, " \r\n"));
+    // resume with the user's --variant gone: stored default wins even though
+    // 35 GiB free would not fit a fresh default (42+1)
+    o.variant = null;
+    r = try pull.run(io, testing.allocator, &o);
+    try testing.expectEqualStrings("default", r.variant().?);
+    // fresh destination, little space: still picks lite
+    o.dest = e.f.path("dl2");
+    r = try pull.run(io, testing.allocator, &o);
+    try testing.expectEqualStrings("lite", r.variant().?);
+    try testing.expectEqualStrings("lite", std.mem.trim(u8, try cwd.readFileAlloc(io, e.f.path("dl2/" ++ pull.marker_name), a, .limited(4096)), " \r\n"));
+}
+
 test "pull --from: a directory mirror installs, verifies, stamps and mounts (no checkpoint)" {
     var e = try env();
     defer e.f.deinit();

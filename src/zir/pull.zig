@@ -47,12 +47,35 @@ pub fn minRamGib(experts_bytes: u64, ple_bytes: u64) f64 {
 
 /// The best variant this machine has the RAM and disk for, else the smallest (the last).
 /// `bytes` is the variant's full package size; 0 means unknown (disk not considered).
-pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64) ?*const Variant {
+/// `have` bytes are already at the destination (a resumed pull), so only the remaining
+/// bytes must fit the free space.
+pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64, have: u64) ?*const Variant {
     for (vs) |*v| {
-        const disk_ok = v.bytes == 0 or v.bytes + (1 << 30) <= free_bytes;
+        const disk_ok = v.bytes == 0 or v.bytes -| have + (1 << 30) <= free_bytes;
         if (v.min_ram_gib <= ram_gib and disk_ok) return v;
     }
     return if (vs.len > 0) &vs[vs.len - 1] else null;
+}
+
+/// File at the destination recording the chosen variant, so a resumed pull stays on it.
+pub const marker_name = "variant";
+
+fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8 {
+    const path = std.fmt.allocPrint(a, "{s}/" ++ marker_name, .{dest}) catch return null;
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096)) catch return null;
+    const name = std.mem.trim(u8, raw, " \r\n");
+    return if (name.len == 0 or name.len > 64 or !safe(name)) null else name;
+}
+
+/// Bytes already at the destination: complete shards plus their `.part` resumes.
+fn haveBytes(io: std.Io, a: std.mem.Allocator, dest: []const u8) u64 {
+    const cwd = std.Io.Dir.cwd();
+    var d = cwd.openDir(io, std.fmt.allocPrint(a, "{s}/shards", .{dest}) catch return 0, .{ .iterate = true }) catch return 0;
+    defer d.close(io);
+    var it = d.iterate();
+    var tot: u64 = 0;
+    while (it.next(io) catch null) |en| tot += (d.statFile(io, en.name, .{}) catch continue).size;
+    return tot;
 }
 
 /// https://huggingface.co/REPO/resolve/REV/ for an "owner/name" id; a URL as given.
@@ -235,15 +258,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     if (try get(a, io, cp, o.source, "variants.json", 1 << 20)) |vj| {
         const vs = std.json.parseFromSliceLeaky(Variants, a, vj, .{ .ignore_unknown_fields = true }) catch return bad("variants.json is malformed");
         for (vs.variants) |v| if (!safe(v.path) or std.mem.startsWith(u8, v.path, "/")) return bad("variants.json names an unsafe path");
-        const v = if (o.variant) |name| for (vs.variants) |*v| {
+        // an explicit --variant wins, else the stored choice of an earlier pull, else choose()
+        const wanted = o.variant orelse storedVariant(io, a, o.dest);
+        const v = if (wanted) |name| for (vs.variants) |*v| {
             if (std.mem.eql(u8, v.name, name)) break v;
         } else {
             diag.set("no variant '{s}' in this repository", .{name});
             return error.NoVariant;
-        } else choose(vs.variants, o.ram_gib orelse 64, free_at_dest) orelse return bad("variants.json lists none");
+        } else choose(vs.variants, o.ram_gib orelse 64, free_at_dest, haveBytes(io, a, o.dest)) orelse return bad("variants.json lists none");
         if (v.name.len == 0 or v.name.len > r.name_buf.len) return bad("variants.json: bad variant name");
         @memcpy(r.name_buf[0..v.name.len], v.name);
         r.name_len = v.name.len;
+        // record it at the destination before any shard moves, so an interrupted
+        // pull resumes on this variant instead of silently switching
+        try atomicWrite(io, a, o.dest, marker_name, v.name);
         prefix = try std.fmt.allocPrint(a, "{s}/", .{v.path});
     } else if (o.variant != null) return bad("this repository has one package, no variants");
 
@@ -364,14 +392,16 @@ test "variants: the best one the RAM and disk allow, else the smallest; URLs" {
         .{ .name = "lite", .path = "lite", .bytes = 31 << 30, .min_ram_gib = minRamGib(13 << 30, 11 << 30) },
     };
     const plenty: u64 = 1 << 40;
-    try std.testing.expectEqualStrings("default", choose(&vs, 30, plenty).?.name);
-    try std.testing.expectEqualStrings("lite", choose(&vs, 24, plenty).?.name);
-    try std.testing.expectEqualStrings("lite", choose(&vs, 16, plenty).?.name);
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, plenty, 0).?.name);
+    try std.testing.expectEqualStrings("lite", choose(&vs, 24, plenty, 0).?.name);
+    try std.testing.expectEqualStrings("lite", choose(&vs, 16, plenty, 0).?.name);
     // 35 GiB free: default (42+1) does not fit, lite (31+1) does
-    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 35 << 30).?.name);
+    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 35 << 30, 0).?.name);
+    // half of default (21 GiB) already there: the remaining 21+1 GiB fit in 35
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, 35 << 30, 21 << 30).?.name);
     // neither fits: the smallest, and the exact need check below refuses it
-    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 1 << 30).?.name);
-    try std.testing.expectEqual(null, choose(&.{}, 30, plenty));
+    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 1 << 30, 0).?.name);
+    try std.testing.expectEqual(null, choose(&.{}, 30, plenty, 0));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
