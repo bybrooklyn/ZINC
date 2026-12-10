@@ -506,6 +506,24 @@ const c_env = struct { // namespaced: another test in this file declares its own
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 };
 
+test "gen: the tiny fixture dir generates tokens (tokenizer.json ships with it)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const td = @import("../engine/testdata.zig");
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(gpa, td.tokenizer);
+    defer tok.deinit();
+    const ids = try tok.encode(gpa, "hi");
+    defer gpa.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 104, 105 }, ids); // 'h','i' keep their byte ids
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const args = [_][]const u8{ "--model", "src/testdata/qwen4_tiny", "--prompt", "hi", "--gpu", "off", "--experts", "none", "--threads", "1", "--no-ascii-only", "--max-tokens", "4", "--spec", "0" };
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "prompt tokens") != null);
+}
+
 test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" {
     const testing = std.testing;
     const gpa = testing.allocator;

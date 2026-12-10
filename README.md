@@ -13,7 +13,7 @@ Qwen4-35B-A3B, a 35-billion-parameter model, running on a gaming PC with an 8 GB
 
 The model download is about 104 GB. The graphics card holds 8 GB. The machine Zinc is built on has 30 GB of RAM, a Ryzen 9700X and an RTX 3070 Ti from 2021, with a desktop and a browser open the whole time.
 
-It runs at 80+ tokens a second.
+It runs at 80+ tokens a second on an RTX 3070 Ti 8 GB + Ryzen 9700X, short context (measured 2026-12-08/09: decode chat 84-88, code 82-85, prose 91-97 tok/s, median of 3; prefill ~2,600 tok/s at 8K; agentic coding runs median 62-64 tok/s).
 
 Only about 3B of the 35B parameters work on any one token. The model has 256 experts per layer and each token asks a few of them, so Zinc keeps what every token needs on the GPU and runs the experts on the CPU with AVX-512. That is about 13 GB of experts, squeezed to roughly 3.5 bits a weight. Another table of about 22 GB never leaves the SSD. Every token reads 16 small rows of it from disk while the rest of the model works.
 
