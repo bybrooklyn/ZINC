@@ -26,7 +26,7 @@ pub const Tier = enum {
             .l0_512k => "L0-512K (512K ctx, 4-bit KV)",
             .l1_512k => "L1 (512K ctx, 4-bit KV, no engram cache)",
             .l2_512k => "L2 (512K ctx, 4-bit KV, 12.5 GiB pack)",
-            .l3_lite => "L3 (below the recommendation; runs with --lite / a smaller --ram budget)",
+            .l3_lite => "L3 (--lite: 256K ctx, 4-bit KV, 8 GiB pack)",
         };
     }
 };
@@ -266,10 +266,11 @@ fn sizeMachine(pf: *Result) void {
         s.pack_bytes = @intFromFloat(12.5 * GiB);
         s.ctx_bytes = @intFromFloat(2.90 * GiB);
     } else if (avail >= gib(minRamBytes())) {
+        // --lite-sized: ram_budget.lite (8 GiB) pack, half L2's context/KV. Not L2's figures.
         s.tier = .l3_lite;
-        s.ctx_tokens = 524_288;
-        s.pack_bytes = @intFromFloat(12.5 * GiB);
-        s.ctx_bytes = @intFromFloat(2.90 * GiB);
+        s.ctx_tokens = 262_144;
+        s.pack_bytes = ram_budget.lite;
+        s.ctx_bytes = @intFromFloat(1.45 * GiB);
     } else {
         pf.refuse_ram = true;
     }
@@ -386,7 +387,7 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
 
     try w.print("tier: {s}\n", .{pf.sizing.tier.label()});
     if (pf.refuse_ram) {
-        try w.print("zn: refused — less than the {d:.1} GiB the engine needs to run at all. Add RAM; --lite / a smaller --ram budget cannot go below that minimum.\n", .{gib(minRamBytes())});
+        try w.print("zn: refused — {d:.1} GiB available is less than the {d:.1} GiB the engine needs to run at all. Preflight sizes on available RAM, not total RAM (doctor checks total). Add RAM; --lite / a smaller --ram budget cannot go below that minimum.\n", .{ gib(pf.ram_avail), gib(minRamBytes()) });
     } else {
         try w.print("  ctx={d} ({d}-bit KV, {d:.2} GiB)  pack={d:.2} GiB  engram={d:.2} GiB  vram_cache={d:.2} GiB ({d} slots/layer)\n", .{
             pf.sizing.ctx_tokens,
@@ -397,7 +398,36 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
             gib(pf.sizing.expert_cache),
             pf.sizing.slots_per_layer,
         });
-        if (pf.sizing.tier == .l3_lite) try w.print("  below the recommendation (20 GiB free; 28 for 1M, 24 for 512K): runs; use --lite / a smaller --ram budget for best results\n", .{});
+        if (pf.sizing.tier == .l3_lite) try w.print("  below the recommendation ({d:.1} GiB available < 20 GiB available; 28 for 1M, 24 for 512K): runs; use --lite / a smaller --ram budget for best results\n", .{gib(pf.ram_avail)});
         if (pf.swap_used > 256 * 1024 * 1024) try w.print("  swap in use: model pages may be swapped out; close apps, then `sudo swapoff /dev/zram0 && sudo swapon /dev/zram0`\n", .{});
     }
+}
+
+test "preflight sizing: l3_lite is smaller than l2 and keyed on available RAM" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    // > minimum (~3.3 GiB) but < 20 GiB available: must get the lite figures, not L2's.
+    var pf: Result = .{ .ram_avail = 8 * GiB, .ram_total = 32 * GiB, .physical_cores = 8 };
+    sizeMachine(&pf);
+    try t.expect(!pf.refuse_ram);
+    try t.expectEqual(Tier.l3_lite, pf.sizing.tier);
+    try t.expectEqual(@as(u32, 262_144), pf.sizing.ctx_tokens);
+    try t.expectEqual(ram_budget.lite, pf.sizing.pack_bytes);
+    try t.expect(pf.sizing.pack_bytes < @as(u64, 12 * GiB));
+    try t.expect(pf.sizing.ctx_bytes < @as(u64, 2 * GiB));
+    try t.expectEqualStrings("L3 (--lite: 256K ctx, 4-bit KV, 8 GiB pack)", pf.sizing.tier.label());
+    // Same total RAM, but below the engine minimum available: refused (avail, not total).
+    var poor: Result = .{ .ram_avail = 1 * GiB, .ram_total = 32 * GiB, .physical_cores = 8 };
+    sizeMachine(&poor);
+    try t.expect(poor.refuse_ram);
+    // Human wording names available RAM and distinguishes it from doctor's total.
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try printHuman(&w, &pf);
+    try t.expect(std.mem.indexOf(u8, buf[0..w.end], "8.0 GiB available < 20 GiB available") != null);
+    var buf2: [8192]u8 = undefined;
+    var w2: std.Io.Writer = .fixed(&buf2);
+    try printHuman(&w2, &poor);
+    try t.expect(std.mem.indexOf(u8, buf2[0..w2.end], "available is less than") != null);
+    try t.expect(std.mem.indexOf(u8, buf2[0..w2.end], "not total RAM (doctor checks total)") != null);
 }

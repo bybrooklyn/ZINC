@@ -517,9 +517,18 @@ test "gen: the tiny fixture dir generates tokens (tokenizer.json ships with it)"
     defer gpa.free(ids);
     try testing.expectEqualSlices(u32, &.{ 104, 105 }, ids); // 'h','i' keep their byte ids
 
+    // Like the other gen tests: write the embedded fixture to a tmp dir (no cwd-relative path).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = td.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = td.model });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = td.tokenizer });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    const args = [_][]const u8{ "--model", "src/testdata/qwen4_tiny", "--prompt", "hi", "--gpu", "off", "--experts", "none", "--threads", "1", "--no-ascii-only", "--max-tokens", "4", "--spec", "0" };
+    const args = [_][]const u8{ "--model", path, "--prompt", "hi", "--gpu", "off", "--experts", "none", "--threads", "1", "--no-ascii-only", "--max-tokens", "4", "--spec", "0" };
     try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "prompt tokens") != null);
 }
