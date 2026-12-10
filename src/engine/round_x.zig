@@ -108,7 +108,6 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
             try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
             try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
         }
-        }
         return cnt;
     }
     moe.routeBatch(c, li, &ch.mb, n);
