@@ -20,6 +20,7 @@ pub fn commands(io: std.Io, a: std.mem.Allocator, home: []const u8, out: *std.Io
         \\  zn claude|codex  run Claude Code or Codex on the local model
         \\  zn compile       build the model package
         \\  zn bench model   measure speed and quality here
+        \\  zn bench --share  one Markdown table to paste (system, placement, medians)
         \\
         \\  web UI: http://127.0.0.1:{d}   (when `zn serve` runs)
         \\  zn --help lists every command.

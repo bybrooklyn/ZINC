@@ -209,6 +209,9 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "perf")) return zinc.perf.run(io, init.gpa, rest, stdout);
     if (std.mem.eql(u8, cmd, "eval")) return zinc.eval_cmd.run(io, init.gpa, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "bench")) {
+        // zn bench --share: one Markdown block on stdout, progress on stderr.
+        // (`rest` had `--ram` stripped; `--share` keeps its place there.)
+        if (rest.len > 0 and std.mem.eql(u8, rest[0], "--share")) return zinc.share_bench.run(io, init.gpa, rest[1..], stdout, stderr);
         if (rest.len > 0 and std.mem.eql(u8, rest[0], "model")) return zinc.perf.run(io, init.gpa, rest[1..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return zinc.gpu_bench.run(arena, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "step")) return zinc.step_bench.run(io, init.gpa, args[3..], stdout);

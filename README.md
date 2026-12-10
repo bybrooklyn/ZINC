@@ -77,10 +77,20 @@ zn status     # or zn stop
 
 Zinc is made by two people on their own gaming PCs. Sponsoring pays for test hardware (an AMD card, a 16 GB Mac, a 50-series card to compare against), power, and GPU time for the tests: [sponsor on GitHub](https://github.com/sponsors/bybrooklyn).
 
+## Benchmarks
+
+- `zn bench model` (`just perf`) measures speed and quality on your machine (history, KL, load/RAM/VRAM validity) — for bisecting changes, not for posting numbers.
+- To share numbers other people can compare, run:
+
+```sh
+zn bench --share
+```
+
+It runs a short, fixed, deterministic suite on the installed model (built-in frozen prompts, greedy decoding, temperature 0, no thinking): prefill at 512 and 4,096 tokens, 256-token single-stream decode with `--spec 0` and with the default speculation, and first-token latency — median of 3 runs each — and prints ONE Markdown table (GPU/VRAM/driver, CPU/cores/ISA level, RAM, OS, zn version, model and expert format, expert-cache placement) to stdout; progress goes to stderr. It finishes in a few minutes on an 8 GB card (`--ram`/`--lite` and the usual `--model`/`--gpu`/`--threads` flags are accepted). Paste the table into an issue or PR.
+
 ## More
 
 - [docs/27](docs/27-status.md): status of every part, commands and flags.
 - [docs/](docs/): design notes.
-- `zn bench model` (`just perf`) measures speed and quality on your machine.
 
 Dual-licensed [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Contributions are welcome, AI-assisted ones too, under the DCO: see [CONTRIBUTING.md](CONTRIBUTING.md). Bundled: Wuffs (Apache-2.0 OR MIT), the llama.cpp chat UI (MIT). The model weights are Qwen's (Apache-2.0).

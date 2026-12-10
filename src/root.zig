@@ -115,6 +115,7 @@ pub const xhot_bench = @import("cli/xhot_bench.zig");
 pub const vram_bench = @import("cli/vram_bench.zig");
 pub const xpf_bench = @import("cli/xpf_bench.zig");
 pub const pf_bench = @import("cli/pf_bench.zig");
+pub const share_bench = @import("cli/share_bench.zig");
 pub const long_bench = @import("cli/long_bench.zig");
 pub const mtp_bench = @import("cli/mtp_bench.zig");
 pub const vision_check = @import("cli/vision_check.zig");
