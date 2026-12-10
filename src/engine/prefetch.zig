@@ -84,7 +84,7 @@ pub const Ahead = struct {
     io: std.Io,
     o: Opts,
     layers: []bpx.Layer,
-    routers: []Mat, // owned copies (nothing faults mid-token); [0] unused, empty in the bench
+    routers: []Mat, // owned copies of every router (layer 0 included): the threads read these, never the model's
     k: usize,
     // main -> leader (futexes: post for jobs, ev for gen and rel changes)
     gen: U32 = .init(0), // bumped at each layer's handoff: cancels the touching in flight
@@ -137,7 +137,7 @@ pub const Ahead = struct {
             d.* = r;
             d.data = &.{};
         }
-        if (routers.len > 1) for (a.routers[1..], routers[1..]) |*d, r| {
+        if (routers.len > 0) for (a.routers, routers) |*d, r| {
             d.data = try gpa.dupe(u8, r.data);
         };
         a.x = try gpa.alloc(f32, hidden);
@@ -164,6 +164,8 @@ pub const Ahead = struct {
         return a;
     }
 
+    /// Stop and join every thread. Call before freeing or moving anything the threads read:
+    /// the model's expert bytes (the layer copies here only point into them).
     pub fn destroy(a: *Ahead) void {
         a.stop.store(true, .seq_cst);
         for ([_]*U32{ &a.post, &a.ev, &a.tseq }) |w| {
@@ -177,7 +179,7 @@ pub const Ahead = struct {
     }
 
     fn free(a: *Ahead) void {
-        for (a.routers) |r| a.gpa.free(r.data); // router 0 is not copied: empty
+        for (a.routers) |r| a.gpa.free(r.data); // every router here is a copy made in create
         inline for (.{ "layers", "routers", "x", "pred", "tag", "logits", "asked", "st", "prev", "prev_n", "main_logits" }) |f| a.gpa.free(@field(a, f));
         a.gpa.destroy(a);
     }
@@ -197,6 +199,7 @@ pub const Ahead = struct {
         if (!(a.on or a.o.stats or a.tokens % probe == 0)) return;
         const t = (li + 1) % a.layers.len;
         const set = given orelse if (t == 0) a.prev[0..a.prev_n[0]] else null;
+        if (set) |s| if (s.len == 0) return; // nothing to read ahead (layer 0 resident on the first token)
         if (set == null and (x == null or a.routers.len <= t)) return;
         if (a.o.threads == 0) { // stats only: predict here
             const pr = a.pred[t * max_k ..][0..max_k];
@@ -379,6 +382,10 @@ fn dotBf16(w: [*]align(1) const u16, x: []const f32) f32 {
 
 /// predict into all of pr (no expert past the router's count).
 fn predictAll(router: Mat, x: []const f32, logits: []f32, pr: []u32) void {
+    if (router.data.len < router.rows * router.rowBytes()) { // a router this prefetcher does not own: predict nothing
+        @memset(pr, std.math.maxInt(u32));
+        return;
+    }
     const n = @min(pr.len, router.rows);
     predict(router, x, logits[0..router.rows], pr[0..n]);
     @memset(pr[n..], std.math.maxInt(u32));
@@ -432,8 +439,12 @@ pub const Slot = struct {
     tried: bool = false,
 
     pub fn get(s: *Slot, gpa: std.mem.Allocator, model: *const Model, st: *const State, xc: ?*const XCache) ?*Ahead {
+        if (s.tried) { // the cache may have been freed and replaced since (mtp_x, tests): refresh, never dangle
+            if (s.a) |a| a.cached = if (xc) |x| x.s.slot_of else null;
+            if (st.bf16_experts) return null;
+            return s.a;
+        }
         if (st.bf16_experts) return null;
-        if (s.tried) return s.a;
         s.tried = true;
         // Anti-regret (docs/38): with a partial RAM tier the SSD tail is on the critical
         // path, so the layer-ahead prefetch turns itself on in advise mode when no
@@ -468,6 +479,12 @@ pub const Slot = struct {
         made += 1;
         if (xc) |x| a.cached = x.s.slot_of;
         return a;
+    }
+
+    /// The expert cache behind `cached` is about to be freed or replaced: stop reading it.
+    /// Call before freeing it (the next get() re-reads the new one).
+    pub fn detach(s: *Slot) void {
+        if (s.a) |a| a.cached = null;
     }
 
     pub fn deinit(s: *Slot) void {

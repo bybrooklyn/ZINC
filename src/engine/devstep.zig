@@ -338,6 +338,7 @@ pub const Dev = struct {
     }
 
     pub fn deinit(d: *Dev) void {
+        d.ahead.deinit(); // its threads stop before the expert cache (slot_of) and anything else is freed
         if (d.qd) |q| {
             q.deinit(d.gpu);
             d.gpa.destroy(q);
@@ -353,7 +354,6 @@ pub const Dev = struct {
         if (d.pfa) |x| x.deinit();
         if (d.pfs) |x| x.deinit();
         if (d.ad) |a| a.deinit();
-        d.ahead.deinit();
         if (d.vf) |v| v.deinit(d);
         if (d.xr) |r| r.deinit(d.gpu);
         // int8 slots are found by buffer address: none may outlive the buffers freed here

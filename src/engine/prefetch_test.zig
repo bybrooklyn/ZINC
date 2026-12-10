@@ -16,6 +16,45 @@ fn envGuard(name: [*:0]const u8, value: ?[*:0]const u8) void {
     if (value) |v| _ = setenv(name, v, 1) else _ = unsetenv(name);
 }
 
+test "lifetime: every router is an owned copy (layer 0 too); freeing the owner's and destroying before the experts is safe" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const L = 3;
+    var ls: [L]bpx.Layer = undefined;
+    for (&ls) |*l| l.* = try layer(a, 16, 256, 128);
+    // the owner's router buffers, freed below while the threads are still running
+    const owned = try gpa.alloc(u8, L * 16 * 32 * 2);
+    @memset(owned, 0x3c);
+    var rs: [L]Mat = undefined;
+    for (&rs, 0..) |*r, li| r.* = .{ .enc = .bf16, .rows = 16, .cols = 32, .data = owned[li * 16 * 32 * 2 ..][0 .. 16 * 32 * 2] };
+    // small hidden: create's x is 32 wide, so the leader copies 32 floats from a.handoff's x below
+    const ah = try pf.Ahead.create(gpa, testing.io, &ls, &rs, 4, 32, .{ .threads = 3, .min_pct = 0 });
+    // the documented lifetime: the prefetcher owns its router copies (layer 0 included - the old
+    // code left its data empty), so the owner's may go now; the model's expert bytes are pointed
+    // into by the layer copies, so destroy (join) comes before arena.deinit
+    gpa.free(owned);
+    for (ah.routers) |r| try testing.expectEqual(@as(usize, 16 * 32 * 2), r.data.len);
+    const xs: [32]f32 = @splat(0.01);
+    const sel = [_]u32{ 1, 2, 3, 4 };
+    ah.handoff(0, &xs, null, &sel); // posts layer 1: the leader predicts from routers[1], the owned copy
+    ah.release();
+    var spins: usize = 0;
+    while (ah.tag[1].load(.acquire) == 0 and spins < 10_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    try testing.expect(spins < 10_000_000);
+    for (ah.pred[pf.max_k..][0..4]) |e| try testing.expect(e < 16); // real predictions, not maxInt padding
+    // keep the threads busy a little, then destroy: joins before the arena (ls' bytes) is freed
+    for (0..64) |tok| {
+        for (0..L) |li| {
+            ah.handoff(li, &xs, null, &sel);
+            ah.release();
+        }
+        _ = tok;
+    }
+    ah.destroy();
+}
+
 test "predict picks the router's top experts, best first" {
     inline for (.{ 96, 128 }) |H| try predictCase(H); // matvec, then the bf16 kernel
 }

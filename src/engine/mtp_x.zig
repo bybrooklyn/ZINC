@@ -80,6 +80,7 @@ pub fn take(gpa: std.mem.Allocator, d: *Dev, bp: bpx.Layer, c: *const Config) !v
 /// Back to the CPU's rows (between steps).
 pub fn give(d: *Dev) void {
     const x = d.xc orelse return;
+    d.ahead.detach(); // the prefetcher stops reading this cache's slot_of before it is freed
     d.xc = null;
     x.deinit();
 }
