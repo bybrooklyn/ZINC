@@ -118,19 +118,45 @@ pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, 
     var nrm = norm;
     var normed = b.normed;
     var eps: f32 = c.rms_norm_eps;
-    var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &H, &eps, &hc };
-    try gpu.launch(d.k.rms, .{ hc * nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+    // each multiply's int8 x made by the kernel before it (Gpu.rowsQ), as the step does
+    const nq = if (H % 64 == 0) try gpu.rowsQ(b.normed, H * hc, n) else null; // (each group in 64s)
+    if (nq) |q| {
+        var xq = q.xq;
+        var xs = q.xs;
+        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+        try gpu.launch(d.k.rms_q, .{ hc * nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+    } else {
+        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &H, &eps, &hc };
+        try gpu.launch(d.k.rms, .{ hc * nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+    }
     if (with_inject) try gpu.mmDevEach(&.{ h.down, h.inject.? }, n, b.normed, &.{ b.rank, b.inj }) else try gpu.mmDev(h.down, n, b.normed, b.rank);
     var rank = b.rank;
     var nr: u32 = @intCast(c.hc_lowrank * n);
     var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
-    var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
-    try gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
+    if (try gpu.rowsQ(b.rank, c.hc_lowrank, n)) |q| {
+        var xq = q.xq;
+        var xs = q.xs;
+        var p2 = [_]?*anyopaque{ &rank, &xq, &xs, &nr, &inv_hc };
+        try gpu.launch(d.k.rank_q, .{ (nr / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+    } else {
+        var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
+        try gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
+    }
     try gpu.mmDev(h.up, n, b.rank, b.gate);
     var gate = b.gate;
     var x = b.x;
-    var p3 = [_]?*anyopaque{ &normed, &gate, &x, &H, &hc, &nn };
-    try gpu.launch(d.k.mix, grid(H * nn), .{ 256, 1, 1 }, 0, &p3);
+    // (not the mixer's: q.apply changes its x before the lm_head)
+    const mq = if (with_inject and !hal.vulkan() and H % 64 == 0) try gpu.rowsQ(b.x, H, n) else null;
+    if (mq) |q| {
+        if (d.k_mix_qn == null) d.k_mix_qn = try gpu.func("k_mix_qn");
+        var xq = q.xq;
+        var xs = q.xs;
+        var p3 = [_]?*anyopaque{ &normed, &gate, &x, &xq, &xs, &H, &hc, &nn };
+        try gpu.launch(d.k_mix_qn.?, .{ (H * nn / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p3);
+    } else {
+        var p3 = [_]?*anyopaque{ &normed, &gate, &x, &H, &hc, &nn };
+        try gpu.launch(d.k.mix, grid(H * nn), .{ 256, 1, 1 }, 0, &p3);
+    }
     if (with_inject) {
         var inj = b.inj;
         var p4 = [_]?*anyopaque{ &inj, &hc, &nn };

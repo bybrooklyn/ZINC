@@ -156,7 +156,7 @@ fn measure(out: *std.Io.Writer, h: *engine.Mtp, name: []const u8, hid: []const f
         const pos = h.state.pos;
         const t0 = engine.Gpu.now();
         const d1 = try h.draftNext(hid[(r % 16) * W ..][0..W], toks[r % 64], pos);
-        _ = try h.draftNext(h.hidden(), d1, pos + 1);
+        _ = try h.draftNext(try h.hidden(), d1, pos + 1);
         const t1 = engine.Gpu.now();
         try h.truncate(pos + 1);
         try h.feed(hid[(r % 16 + 1) * W ..][0..W], toks[(r + 1) % 64], pos + 1);

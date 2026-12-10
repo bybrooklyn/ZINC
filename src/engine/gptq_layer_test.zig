@@ -172,6 +172,38 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     const kl_gptq = try meanKl(gpa, &model);
     try testing.expect(kl_gptq > 0 and kl_gptq < kl_rtn);
 
+    // two chunks into one file are the same bytes as a single run, but no chunk writes the
+    // header: without it the loader refuses the file (layers not written yet would read as zero)
+    const gc = try gpa.alloc(u8, l.fileBytes());
+    defer gpa.free(gc);
+    @memset(gc, 0);
+    var s5: xwrite.MemSink = .{ .bytes = gc };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 0, 2 } }, .{ .xfile = l }, &s5, null);
+    const hs = @sizeOf(xfile.Header);
+    try testing.expect(std.mem.allEqual(u8, gc[0..hs], 0));
+    try testing.expectError(error.BadExpertsFile, xfile.attach(&model, gc));
+    var s6: xwrite.MemSink = .{ .bytes = gc };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 2, c.numLayers() } }, .{ .xfile = l }, &s6, null);
+    try testing.expectError(error.BadExpertsFile, xfile.attach(&model, gc)); // every layer is in, the header is not
+    var hb: [gl.header_max]u8 = undefined;
+    const fp = xfile.fingerprint(&model);
+    // what the caller writes once its record lists every layer
+    @memcpy(gc[0..hs], gl.header(.{}, .{ .xfile = l }, fp, &hb));
+    _ = try xfile.attach(&model, gc);
+    try testing.expectEqualSlices(u8, gq, gc);
+    try testing.expectError(error.BadLayerRange, gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 0, c.numLayers() + 1 } }, .{ .xfile = l }, &s5, null));
+    try testing.expectError(error.BadLayerRange, gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 3, 2 } }, .{ .xfile = l }, &s5, null));
+
+    // a chunk with nothing left to do writes nothing: neither a layer nor the header
+    @memset(gc, 0);
+    var s7: xwrite.MemSink = .{ .bytes = gc };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ c.numLayers(), c.numLayers() } }, .{ .xfile = l }, &s7, null);
+    try testing.expect(std.mem.indexOfNone(u8, gc, &.{0}) == null);
+    // the header tells the plan: another format's is not the same bytes (what a resume compares)
+    try testing.expectEqualSlices(u8, gq[0..hs], gl.header(.{}, .{ .xfile = l }, fp, &hb));
+    const l2 = xfile.Layout.forModel(&model, fmt, .{ .bits = 4, .levels = 16 });
+    try testing.expect(!std.mem.eql(u8, gq[0..hs], gl.header(.{}, .{ .xfile = l2 }, fp, &hb)));
+
     @memset(gq, 0);
     var s3: xwrite.MemSink = .{ .bytes = gq };
     const rt = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .refine = 2 }, .{ .xfile = l }, &s3, null);

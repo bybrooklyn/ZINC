@@ -114,6 +114,10 @@ pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
 /// The last run's GPU-routed layers and, of them, those with every expert cached (xroute.zig).
 pub var last_xr: [2]u64 = .{ 0, 0 };
 pub var last_xr_made = false;
+/// The last run's host round trips (Gpu.trips: upload-launch-download-wait).
+pub var last_trips: u64 = 0;
+/// The last run's misses whose expert ran from mapped host memory (xroute.loop).
+pub var last_host_misses: u64 = 0;
 pub var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
@@ -128,7 +132,13 @@ pub fn tokens() [n_tok]u32 {
 /// Every position's logits from a fresh state (and a fresh device step with `slots` cache
 /// slots a layer, 0 for none, when gpu is set).
 pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
+    return runN(w, gpu, pool, slots, stats, n_tok);
+}
+
+/// run over the first n of tokens(), with the host round trips in last_trips.
+pub fn runN(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64, n: usize) ![]f32 {
     const gpa = testing.allocator;
+    const trips0 = if (gpu) |g| g.trips else 0;
     const m = &w.model;
     const V = m.cfg.vocab_size;
     var st = try qwen4.State.init(gpa, m);
@@ -165,15 +175,18 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         try d.push(&st);
         st.dev = d;
     }
-    const out = try gpa.alloc(f32, n_tok * V);
+    const out = try gpa.alloc(f32, n * V);
     errdefer gpa.free(out);
-    for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    const toks = tokens();
+    for (toks[0..n], 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    last_trips = if (gpu) |g| g.trips - trips0 else 0;
     if (dev) |d| if (d.dfr) |f| {
         last_dfr = .{ f.kicked, f.landed, f.wrong };
     };
     if (dev) |d| if (stats) |s| {
         s.* = .{ d.xc.?.s.hits, d.xc.?.s.fills };
     };
+    last_host_misses = if (dev) |d| if (d.xr) |r| r.misses else 0 else 0;
     last_xr = if (dev) |d| if (d.xr) |r| .{ r.routed, r.all_hit } else .{ 0, 0 } else .{ 0, 0 };
     last_xr_made = if (dev) |d| d.xr != null else false;
     return out;

@@ -116,6 +116,10 @@ pub const Dev = struct {
     ad_cap: ?usize = null, // the mirror's AttnDev.own_cap
     ad_no_keys: bool = false, // an MTP head's mirror: no keys-only layers, no long grant (mtp.zig)
     want_streams: bool = false, // step leaves the final streams in st.streams
+    chain_hid: bool = false, // fuse norms d.streams on the device in place of uploading hid
+    hid_norm: Ptr = 0, // device copy of the hidden norm (chain_hid)
+    k_rms_w: ?hal.Func = null, // k_rms_w, looked up at the first chained draft
+    logits_dst: Ptr = 0, // where the next logits step writes its row (0: d.logits)
     bank: usize = 0, // graph banks of its steps (Gpu.stepBeginAt): bank, bank + 1
     vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
@@ -125,6 +129,7 @@ pub const Dev = struct {
     step_id: u32 = 0, // that id
     am_part: Ptr = 0, // k_argmax stage one for one row: [argmax_split][2]
     am_ids: Ptr = 0, // k_argmax's id for one row (as f32 bits)
+    k_mix_qn: ?hal.Func = null, // prefill_dev.pre's k_mix_qn (CUDA only), looked up on use
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
@@ -172,6 +177,10 @@ pub const Dev = struct {
         d.ad_cap = null;
         d.ad_no_keys = false;
         d.want_streams = false;
+        d.chain_hid = false;
+        d.hid_norm = 0;
+        d.k_rms_w = null;
+        d.logits_dst = 0;
         d.bank = 0;
         d.vf = null;
         d.dfr = null;
@@ -181,6 +190,7 @@ pub const Dev = struct {
         d.step_id = 0;
         d.am_part = 0;
         d.am_ids = 0;
+        d.k_mix_qn = null;
         d.xr = null;
         d.xr_off = false;
         d.ple_state = null;
@@ -280,7 +290,9 @@ pub const Dev = struct {
         // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
         if (@import("descr.zig").match(c)) |m| {
             gpu.spec.model = m;
-        } else if (!@import("gpu_prec.zig").trunk_q6) {
+        } else if (!@import("gpu_prec.zig").trunk_q6 and c.numLayers() != 1) {
+            // a second device step on this GPU (the MTP head: one layer, no descriptor's pattern)
+            // keeps the main model's, or its rounds and steps would fall back to the generic matvecs
             gpu.spec.model = null;
         }
         if (!@import("builtin").is_test) std.debug.print("kernels: {s}\n", .{if (gpu.spec.model) |m| m.name else "generic"});
@@ -289,6 +301,8 @@ pub const Dev = struct {
             xroute.on = v[0] != '0';
             xroute.pipe = v[0] != '1';
         }
+        // the cached layers' misses on the GPU too, nothing of them back to the host
+        if (std.c.getenv("ZINC_GPU_LOOP")) |v| xroute.loop = v[0] != '0';
         d.xc = try makeCache(gpa, gpu, model);
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
@@ -812,7 +826,7 @@ pub const Dev = struct {
     /// routes when something on the host needs its choices, or for lru2.
     fn xrFor(d: *Dev, model: *const Model, st: *const State) !?*xroute.XRoute {
         const x = d.xc orelse return null;
-        if (!xroute.on or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal or hal.vulkan()) return null; // (k_xroute, k_xland: CUDA's)
+        if (!(xroute.on or xroute.loop) or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal or hal.vulkan()) return null; // (k_xroute, k_xland: CUDA's)
         if (st.trace != null or route_trace.on() or st.route_hist != null or st.min_expert_w != 0) return null;
         if (x.s.o.policy != .lfu or d.pinned[0].host_ptr == null or d.pinned[1].host_ptr == null) return null;
         // slots to look up, for this model's layers (an MTP head's cache is one resident layer)
@@ -823,6 +837,11 @@ pub const Dev = struct {
             d.xr_off = true;
             return null;
         };
+        if (xroute.loop) if (!(d.xr.?.mapLayers(d.gpu, x, model) catch |e| {
+            std.debug.print("gpu loop: {s}, the CPU routes instead\n", .{@errorName(e)});
+            d.xr_off = true;
+            return null;
+        })) return null; // (pages still moving into RAM: the CPU routes this step)
         try d.xr.?.begin(d.gpu, x);
         return d.xr;
     }
@@ -962,7 +981,8 @@ pub const Dev = struct {
 
     /// An MTP head's input: its normed embedding [H] and normed hidden streams [hc * H],
     /// fused on the GPU as fc_e(emb) + fc_h(each stream) instead of the token's embedding.
-    pub const Fuse = struct { emb: []const f32, hid: []const f32, fc_e: Mat, fc_h: Mat };
+    /// hid_dev: the hidden streams are already in d.streams and are normed there (hid unused).
+    pub const Fuse = struct { emb: []const f32, hid: []const f32, fc_e: Mat, fc_h: Mat, hid_dev: bool = false };
 
     /// step, from fused streams when `fuse` is set. Logits steps and others record their
     /// graphs in banks d.bank and d.bank + 1.
@@ -979,7 +999,19 @@ pub const Dev = struct {
         errdefer if (d.dfr) |f| f.abort();
         if (fuse) |f| {
             try gpu.put(d.shy, f.emb);
-            try gpu.put(d.normed, f.hid);
+            if (f.hid_dev) {
+                // the previous draft's streams are still in d.streams: norm them there,
+                // exactly as math.rmsNorm would on the host (k_rms_w keeps its order)
+                if (d.k_rms_w == null) d.k_rms_w = try gpu.func("k_rms_w");
+                std.debug.assert(d.hid_norm != 0);
+                var streams = d.streams;
+                var nrm = d.hid_norm;
+                var normed = d.normed;
+                var n: u32 = @intCast(H * c.hc_count);
+                var eps: f32 = c.rms_norm_eps;
+                var p = [_]?*anyopaque{ &streams, &nrm, &normed, &n, &eps };
+                try gpu.launch(d.k_rms_w.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+            } else try gpu.put(d.normed, f.hid);
             try gpu.mvDev(f.fc_e, d.shy, d.y);
             try gpu.mmDev(f.fc_h, c.hc_count, d.normed, d.streams);
             var streams = d.streams;
@@ -1160,13 +1192,22 @@ pub const Dev = struct {
         if (!want_logits) {
             if (ga) |a| try a.send();
             try gpu.getWithPinned(d.host_xl[0..1], d.xl, pinned_xl); // keep the step synchronous
+            if (xr) |r| if (xroute.loop) try r.finish(gpu, d.xc.?);
             try d.streamsOut(st);
             if (ga) |a| try a.land(st, pos);
             try d.fill(st);
             return null;
         }
         if (d.qd) |q| try q.apply(gpu, d.xl, 1);
-        try gpu.mvDev(model.lm_head, d.xl, d.logits);
+        const lrow = if (d.logits_dst != 0) d.logits_dst else d.logits;
+        d.logits_dst = 0;
+        try gpu.mvDev(model.lm_head, d.xl, lrow);
+        if (xr) |r| if (xroute.loop) { // the counts while the lm_head runs
+            gpu.waiting = true;
+            defer gpu.waiting = false;
+            try gpu.segEnd();
+            try r.finish(gpu, d.xc.?);
+        };
         if (d.xc) |x| if (x.decide() > 0) { // staged while the lm_head runs
             gpu.waiting = true; // (the logits' copy waits on this segment)
             defer gpu.waiting = false;
@@ -1180,7 +1221,7 @@ pub const Dev = struct {
         if (d.greedy_step) {
             // stepArgmax: k_argmax over the row on the device, the id only down
             // (output is null on that path). st.logits stays stale.
-            try @import("round_dev.zig").argmax(d, d.logits, model.lm_head.rows, 1, d.am_part, d.am_ids);
+            try @import("round_dev.zig").argmax(d, lrow, model.lm_head.rows, 1, d.am_part, d.am_ids);
             var id_bits: [1]f32 = undefined;
             try gpu.get(&id_bits, d.am_ids);
             d.step_id = @as(u32, @bitCast(id_bits[0]));
@@ -1189,7 +1230,7 @@ pub const Dev = struct {
             try d.fill(st);
             return null;
         }
-        try gpu.get(lg, d.logits);
+        try gpu.get(lg, lrow);
         try d.streamsOut(st);
         if (ga) |a| try a.land(st, pos);
         try d.fill(st);

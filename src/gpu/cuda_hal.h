@@ -58,6 +58,7 @@ bool        zinc_cuda_event_sync(ZincEvent e);
 bool        zinc_cuda_stream_wait_event(ZincStream s, ZincEvent e);
 bool        zinc_cuda_host_register(void *p, size_t bytes);
 void        zinc_cuda_host_unregister(void *p);
+uint64_t    zinc_cuda_host_map(void *p, size_t bytes, bool *owned);
 
 bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out);
 void zinc_cuda_host_ring_free(ZincHostRing *ring);

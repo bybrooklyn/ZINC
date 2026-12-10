@@ -332,6 +332,21 @@ extern "C" __global__ void k_group_rms(const float *x, const float *w, float *ou
     for (unsigned i = threadIdx.x; i < group; i += blockDim.x) out[(size_t)blockIdx.x * group + i] = g[i] * inv * ww[i];
 }
 
+// out = x * w / rms(x) for the whole of x: the MTP head's chained draft norm. The sum of
+// squares is one thread's in index order, and every operation is rounded, as Zig's
+// math.rmsNorm (Zig does not fuse; the intrinsics keep nvcc from contracting).
+extern "C" __global__ void k_rms_w(const float *x, const float *w, float *out, unsigned n, float eps) {
+    __shared__ float inv;
+    if (threadIdx.x == 0) {
+        float ss = 0.f;
+        for (unsigned i = 0; i < n; i++) ss = __fadd_rn(ss, __fmul_rn(x[i], x[i]));
+        inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(ss, (float)n), eps)));
+    }
+    __syncthreads();
+    const float iv = inv;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) out[i] = __fmul_rn(__fmul_rn(x[i], iv), w[i]);
+}
+
 extern "C" __global__ void k_rank_act(float *r, unsigned n, float inv_hc) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) r[i] = siluf(r[i] * inv_hc);
@@ -972,8 +987,66 @@ extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, sign
 
 // moe.route on the GPU, one warp: the k largest logits (lower index on ties), ascending
 // by expert, into table [k, ids..]; weights exp(l - max) over their sum (norm) or over every
-// logit's, summed in the CPU's order.
+// logit's, summed in the CPU's order. Lane x holds logits x + 32j (E <= 256); each pass takes
+// lane 0's pick of the warp's best untaken logit, the same as the serial scan in ad_route_old.
+__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w);
 __device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
+    if (E > 256) return ad_route_old(l, E, k, norm, ids, w);
+    __shared__ unsigned sel[32];
+    const unsigned full = 0xffffffffu, none = 0xffffffffu;
+    unsigned lane = threadIdx.x;
+    float mx = -INFINITY;
+    for (unsigned e = lane; e < E; e += 32) mx = fmaxf(mx, l[e]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, o));
+    mx = __shfl_sync(full, mx, 0);
+    unsigned taken = 0;
+    float lv[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8; j++) {
+        unsigned e = lane + 32 * j;
+        lv[j] = e < E ? l[e] : 0.f;
+        if (e >= E) taken |= 1u << j;
+    }
+    for (unsigned i = 0; i < k; i++) {
+        float bv = -INFINITY;
+        unsigned bi = none;
+#pragma unroll
+        for (unsigned j = 0; j < 8; j++)
+            if (!(taken >> j & 1) && (bi == none || lv[j] > bv)) bv = lv[j], bi = lane + 32 * j;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(full, bv, o);
+            unsigned oi = __shfl_xor_sync(full, bi, o);
+            if (oi != none && (bi == none || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+        }
+        bi = __shfl_sync(full, bi, 0);
+        if (lane == 0) sel[i] = bi;
+        if (bi != none && (bi & 31) == lane) taken |= 1u << (bi >> 5);
+    }
+    __syncwarp();
+    if (lane == 0)
+        for (unsigned i = 1; i < k; i++)
+            for (unsigned j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+                unsigned t = sel[j];
+                sel[j] = sel[j - 1];
+                sel[j - 1] = t;
+            }
+    __syncwarp();
+    float v = 0.f, d = 0.f;
+    if (lane < k) v = (float)exp((double)(l[sel[lane]] - mx));
+    if (norm) {
+        for (unsigned i = 0; i < k; i++) d += __shfl_sync(full, v, i);
+    } else {
+        for (unsigned base = 0; base < E; base += 32) {
+            unsigned e = base + lane;
+            float ex = e < E ? (float)exp((double)(l[e] - mx)) : 0.f;
+            unsigned cnt = E - base < 32 ? E - base : 32;
+            for (unsigned s = 0; s < cnt; s++) d += __shfl_sync(full, ex, s);
+        }
+    }
+    if (lane < k) ids[lane] = sel[lane], w[lane] = v / d;
+}
+
+__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
     __shared__ unsigned sel[32];
     unsigned lane = threadIdx.x;
     float mx = -INFINITY;
@@ -1020,6 +1093,33 @@ extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsig
 extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
     size_t t = blockIdx.x;
     ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
+}
+
+// test-only (route_test.zig): the serial ad_route_old behind k_route and k_route_n
+extern "C" __global__ void k_route_ref(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    if (threadIdx.x == 0) table[0] = k;
+    ad_route_old(l, E, k, norm, table + 1, w);
+}
+
+extern "C" __global__ void k_route_ref_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
+    size_t t = blockIdx.x;
+    ad_route_old(l + t * E, E, k, norm, sel + t * k, w + t * k);
+}
+
+// k_route for n tokens into runOn's tables (block t: table + t ts, w + t ws): a round's rows
+extern "C" __global__ void k_route_t(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w, unsigned ts, unsigned ws) {
+    size_t t = blockIdx.x;
+    if (threadIdx.x == 0) table[t * ts] = k;
+    ad_route(l + t * E, E, k, norm, table + t * ts + 1, w + t * ws);
+}
+
+// k_route for a verify round's n rows in one launch (block r: logits row r into table
+// [r (1 + k)], its weights at w + r k): the bytes n k_route launches write, each at its row.
+extern "C" __global__ void k_route_rows(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    size_t r = blockIdx.x;
+    unsigned *t = table + r * (1 + k);
+    if (threadIdx.x == 0) t[0] = k;
+    ad_route(l + r * E, E, k, norm, t + 1, w + r * k);
 }
 
 // Decode routing for a cached layer (k <= 8), one block: ad_route on warp 0, then the
@@ -1080,6 +1180,74 @@ extern "C" __global__ void k_xland(const unsigned *st, const volatile unsigned *
         s = __fadd_rn(s, __fmul_rn(__uint_as_float(log[8 + o]), v));
     }
     y[i] = s;
+}
+
+// Decode routing for a cached layer run wholly on the GPU (ZINC_GPU_LOOP), one warp:
+// ad_route, then each of the k experts' matrices in route order: a hit's in its slot (pool +
+// slot * stride + the slot's offsets o0..o3), a miss's in scratch slot t (sbytes apart),
+// where k_xloop_copy brings it from the mapped experts file (src [8][4] its regions there,
+// from htab [E][4]: gate_up tiles, scales, down tiles, scales; 0 for a hit). ent [8][4],
+// cnt[0] = k, w [8] the weights; to mapped host memory the log [ids 8 | wts 8 | hit mask |
+// k] for the host's counts, then *flag = 1 (all hit) or 2. Nothing waits for the host.
+extern "C" __global__ void k_xloop_route(const float *l, unsigned E, unsigned k, unsigned norm, const unsigned *map,
+                                         const unsigned long long *htab, unsigned long long pool, unsigned long long stride,
+                                         unsigned long long o0, unsigned long long o1, unsigned long long o2,
+                                         unsigned long long o3, unsigned long long *ent, unsigned *cnt, float *w,
+                                         unsigned *log, volatile unsigned *flag, unsigned long long scratch,
+                                         unsigned long long sbytes, unsigned long long *src) {
+    __shared__ unsigned sel[8];
+    __shared__ float wv[8];
+    unsigned t = threadIdx.x;
+    ad_route(l, E, k, norm, sel, wv);
+    __syncwarp();
+    unsigned e = t < k ? sel[t] : 0, s = t < k ? map[e] : ~0u;
+    unsigned mask = __ballot_sync(0xffffffffu, s != ~0u);
+    if (t < k) {
+        unsigned long long *q = ent + 4 * t;
+        if (s != ~0u) {
+            unsigned long long b = pool + (unsigned long long)s * stride;
+            q[0] = b + o0, q[1] = b + o1, q[2] = b + o2, q[3] = b + o3;
+            src[4 * t] = 0;
+        } else {
+            const unsigned long long *h = htab + 4 * (size_t)e;
+            unsigned long long b = scratch + t * sbytes;
+            q[0] = b + o0, q[1] = b + o1, q[2] = b + o2, q[3] = b + o3;
+            src[4 * t] = h[0], src[4 * t + 1] = h[1], src[4 * t + 2] = h[2], src[4 * t + 3] = h[3];
+        }
+        w[t] = wv[t];
+        log[t] = e, log[8 + t] = __float_as_uint(wv[t]);
+    }
+    if (t == 0) cnt[0] = k, log[16] = mask, log[17] = k;
+    if (t >= k && t < 8) src[4 * t] = 0;
+    __threadfence_system();
+    __syncwarp();
+    if (t == 0) *flag = mask == (1u << k) - 1 ? 1 : 2;
+}
+
+// k_xloop_route's misses into their scratch slots (src [8][4]: an entry's four regions in
+// mapped host memory, 0 for a hit): n0..n3 bytes each to slot t + o0..o3, read once over
+// the bus in whole lines (grid.y: the entry).
+extern "C" __global__ void k_xloop_copy(const unsigned long long *src, unsigned char *scratch, unsigned long long sbytes,
+                                        unsigned long long o0, unsigned long long o1, unsigned long long o2,
+                                        unsigned long long o3, unsigned n0, unsigned n1, unsigned n2, unsigned n3) {
+    unsigned t = blockIdx.y;
+    if (src[4 * t] == 0) return;
+    unsigned long long off[4] = {o0, o1, o2, o3};
+    unsigned n[4] = {n0, n1, n2, n3};
+    size_t i0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x, step = (size_t)gridDim.x * blockDim.x;
+    for (int j = 0; j < 4; j++) {
+        const unsigned char *a = (const unsigned char *)src[4 * t + j];
+        unsigned char *b = scratch + t * sbytes + off[j];
+        if ((((size_t)a | n[j]) & 15) == 0) {
+            const uint4 *a4 = (const uint4 *)a;
+            uint4 *b4 = (uint4 *)b;
+            for (size_t i = i0; i < n[j] / 16; i += step) b4[i] = a4[i];
+        } else {
+            const unsigned short *a2 = (const unsigned short *)a; // (scales: 2-byte aligned)
+            unsigned short *b2 = (unsigned short *)b;
+            for (size_t i = i0; i < n[j] / 2; i += step) b2[i] = a2[i];
+        }
+    }
 }
 
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
@@ -1216,11 +1384,26 @@ extern "C" __global__ void k_mix_q(const float *normed, const float *gate, float
     put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
 }
 
+// k_mix then k_quant_x for n tokens (k_mix_q's sums), H a multiple of 64
+extern "C" __global__ void k_mix_qn(const float *normed, const float *gate, float *out, signed char *xq, float *xs, unsigned H, unsigned hc, unsigned n) {
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= H * n) return;
+    unsigned t = g * 64 / H, j0 = g * 64 % H + lane, j1 = j0 + 32;
+    const float *nr = normed + (size_t)t * hc * H, *gt = gate + (size_t)t * hc * H;
+    float s0 = 0.f, s1 = 0.f;
+    for (unsigned k = 0; k < hc; k++) {
+        s0 += sigm(gt[k * H + j0]) * nr[k * H + j0];
+        s1 += sigm(gt[k * H + j1]) * nr[k * H + j1];
+    }
+    put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
+}
+
 // k_rank_act_q, mvs_q8q8_256_16 (the up projection, rank 256 -> 4 streams of H) and k_mix_q in one
 // launch (hc = 4). Block g owns outputs 64g..64g+63 of every stream: rows k * H + 64g + 0..63,
 // 16 threads a row, so the sums are mvs_q8q8_256_16's and the outputs k_mix_q's, bit for bit.
-extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned char *w, const float *r, const float *normed, float *out,
-                                                               signed char *xq, float *xs, unsigned H, float inv_hc) {
+// k_hc_up_mix_ref is the original three-phase form, kept test-only as the bit-exact oracle.
+extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix_ref(const unsigned char *w, const float *r, const float *normed, float *out,
+                                                                  signed char *xq, float *xs, unsigned H, float inv_hc) {
     __shared__ __align__(16) signed char sq[256];
     __shared__ float ss[4], sg[4][64], sn[4][64];
     constexpr size_t RB = (256 + 256 / 32 + 15) & ~15u;
@@ -1274,6 +1457,81 @@ extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned ch
             s1 += sg[k][lane + 32] * sn[k][lane + 32];
         }
         put64q(out, xq, xs, base, lane, s0 / 4, s1 / 4);
+    }
+}
+
+// k_hc_up_mix_ref, restructured without changing any summation order: every load (weights,
+// scales, the rank values the quantizers need, normed) is issued before any shuffle or expf, the
+// weights stream through __ldcs (read once), all 16 dp4a land before the four shuffle reductions
+// (interleaved step by step, the same tree per k), and each row's t == 0 thread accumulates the
+// k-ordered mix sum in a register -- warp 0 then only stores sm[] through put64q.
+extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned char *w, const float *r, const float *normed, float *out,
+                                                               signed char *xq, float *xs, unsigned H, float inv_hc) {
+    __shared__ __align__(16) signed char sq[256];
+    __shared__ float ss[4], sm[64];
+    constexpr size_t RB = (256 + 256 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 15, rr = threadIdx.x >> 4, base = blockIdx.x * 64;
+    float nv[4]; // the mixed values, issued with everything else
+    if (t == 0) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) nv[k] = normed[k * H + base + rr];
+    }
+    float q0 = 0.f, q1 = 0.f; // the rank values the quantizer threads need
+    if (threadIdx.x < 128) {
+        unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
+        q0 = r[b0 + lane];
+        q1 = r[b0 + 32 + lane];
+    }
+    int4 v[4];
+    float s[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        const unsigned char *row = w + (size_t)(k * H + base + rr) * RB;
+#if defined(__clang__) || defined(ZINC_HIP) // no __ldcs(int4 *): clang's sm_61 libdevice, ROCm
+        v[k] = ((const int4 *)row)[t];
+#else
+        v[k] = __ldcs(((const int4 *)row) + t);
+#endif
+        s[k] = __half2float(((const __half *)(row + 256))[t / 4]);
+    }
+    if (threadIdx.x < 128) { // the rank's int8 copy: a warp per 64, as put64q
+        unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
+        float a = siluf(q0 * inv_hc), b = siluf(q1 * inv_hc);
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        sq[b0 + lane] = (signed char)__float2int_rn(a * iv);
+        sq[b0 + 32 + lane] = (signed char)__float2int_rn(b * iv);
+        if (lane == 0) ss[b0 / 64] = m / 127.f;
+    }
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+    int d[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        d[k] = __dp4a(v[k].x, a.x, 0);
+        d[k] = __dp4a(v[k].y, a.y, d[k]);
+        d[k] = __dp4a(v[k].z, a.z, d[k]);
+        d[k] = __dp4a(v[k].w, a.w, d[k]);
+    }
+    float acc[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) acc[k] = s[k] * sx * (float)d[k];
+    for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) acc[k] += __shfl_down_sync(0xffffffffu, acc[k], o);
+    }
+    if (t == 0) {
+        float m = 0.f;
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) m += sigm(acc[k]) * nv[k];
+        sm[rr] = m;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        unsigned lane = threadIdx.x;
+        put64q(out, xq, xs, base, lane, sm[lane] / 4, sm[lane + 32] / 4);
     }
 }
 

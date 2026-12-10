@@ -515,11 +515,22 @@ pub const MtpDrafter = struct {
         return n;
     }
 
-    /// Mtp.draftNext, the draft's top probability kept as conf[i].
-    fn next(self: *MtpDrafter, hidden: []const f32, token: u32, pos: usize, i: usize) !u32 {
+    /// Mtp.draftNext, the draft's top probability kept as conf[i]. hidden null: the
+    /// chained path, the previous draft's streams in VRAM.
+    fn next(self: *MtpDrafter, hidden: ?[]const f32, token: u32, pos: usize, i: usize) !u32 {
         const m = self.mtp;
-        if (!self.conf_on or i >= self.conf.len) return m.draftNext(hidden, token, pos);
-        const lg = try m.draftLogits(hidden, token, pos);
+        const want_conf = self.conf_on and i < self.conf.len;
+        if (hidden == null and m.chainOn()) {
+            const r = try m.draftChain(token, pos, want_conf);
+            if (want_conf) {
+                self.conf[i] = topProb(r.logits.?, r.index);
+                self.n_conf = i + 1;
+            }
+            return r.id;
+        }
+        const h = hidden.?;
+        if (!want_conf) return m.draftNext(h, token, pos);
+        const lg = try m.draftLogits(h, token, pos);
         const j = sampler.argmax(lg);
         self.conf[i] = topProb(lg, j);
         self.n_conf = i + 1;
@@ -573,13 +584,15 @@ pub const MtpDrafter = struct {
         self.sib_n = 0;
         var n: usize = 0;
         while (n < out.len) : (n += 1) {
-            const tok = self.next(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n, n) catch break;
+            const chained = n > 0 and m.chainOn();
+            const h: ?[]const f32 = if (n == 0) self.hidden else if (chained) null else m.hidden() catch break;
+            const tok = self.next(h, if (n == 0) history[history.len - 1] else out[n - 1], pos + n, n) catch break;
             self.fed = true;
             if (n == 0 and self.sib_len > 0) if (self.runnerUp(tok)) |t| {
                 self.sib[0] = t;
                 self.sib_n = 1;
                 self.sib_at = history.len;
-                @memcpy(self.sib_hidden, m.hidden());
+                if (m.hidden()) |hh| @memcpy(self.sib_hidden, hh) else |_| self.sib_n = 0;
             };
             if (self.min_p > 0 and n < self.n_conf) {
                 path *= self.conf[n];
@@ -591,7 +604,7 @@ pub const MtpDrafter = struct {
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
         if (self.sib_n > 0 and self.sib_len > 1) { // the sibling's own chain, then cut back
             while (self.sib_n < @min(self.sib_len, self.sib.len)) : (self.sib_n += 1) {
-                const h = if (self.sib_n == 1) self.sib_hidden else m.hidden();
+                const h = if (self.sib_n == 1) self.sib_hidden else (m.hidden() catch break);
                 self.sib[self.sib_n] = m.draftNext(h, self.sib[self.sib_n - 1], pos + self.sib_n) catch break;
             }
             m.truncate(pos + 1) catch unreachable;

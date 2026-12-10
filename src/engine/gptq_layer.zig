@@ -53,6 +53,10 @@ pub const Options = struct {
     err_samples: usize = 32,
     /// Write the experts (off: only the error table).
     write: bool = true,
+    /// Quantize only layers [first, last): one chunk of a longer build, resumed into the
+    /// same file. The walk still runs the layers before them (they feed the later ones).
+    /// The header is not written: the caller writes it once its record lists every layer.
+    layers: ?[2]usize = null,
     /// The GPU-resident trunk for the walk (walk_dev.zig), or null: the CPU.
     dev: ?*@import("devstep.zig").Dev = null,
     /// Streamed Hessians (no per-expert activations held) and a resumable layer
@@ -864,7 +868,8 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 }
 
 /// Walk ids through the model (teacher-forced) and write every layer's GPTQ experts to
-/// sink (`put(offset, bytes)`), then the header. st must run bf16 experts.
+/// sink (`put(offset, bytes)`), then the header: only a run without `layers`, which writes
+/// the whole file. st must run bf16 experts.
 /// With `stream_dir` (GPTQ, no gptaq/whole/tcq3/errors): Hessians stream in 256-row
 /// flushes and the walk streams spill to disk past 65536 tokens, so peak RAM does not
 /// grow with the token count; each finished layer is checkpointed under stream_dir
@@ -883,12 +888,18 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     var tot: Totals = .{};
     const saved = st.collect;
     defer st.collect = saved;
-    for (0..m.layers.len) |li| {
+    const lo = if (o.layers) |r| r[0] else 0;
+    const hi = if (o.layers) |r| r[1] else m.layers.len;
+    if (lo > hi or hi > m.layers.len) return error.BadLayerRange;
+    // nothing of this chunk is left: only the header is written again, no walk
+    for (0..if (lo == hi) 0 else hi) |li| {
         try shutdown.check();
-        st.collect = col.hook();
+        const mine = li >= lo;
+        if (mine) st.collect = col.hook();
         const t0 = now();
         try walk.layer(li);
         const t1 = now();
+        if (!mine) continue;
         tot.walk_ns += t1 - t0;
         defer tot.quant_ns += now() - t1;
         st.collect = null;
@@ -914,17 +925,31 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
             try w.flush();
         }
     }
-    if (o.write) switch (target) {
+    if (o.write and o.layers == null) {
+        var hbuf: [header_max]u8 = undefined;
+        try sink.put(0, header(o, target, xfile.fingerprint(m), &hbuf));
+    }
+    return tot;
+}
+
+pub const header_max = @max(@sizeOf(bpx.Header), @sizeOf(xfile.Header));
+
+/// The file's header, the last thing written to it: a file without it is an unfinished build,
+/// which the loader refuses. `fill` writes it after a whole run; the caller of a chunk writes
+/// it once its record lists every layer.
+pub fn header(o: Options, target: Target, fp: u64, buf: *[header_max]u8) []const u8 {
+    switch (target) {
         .bpx => |l| {
-            const h = bpx.Header.make(xfile.fingerprint(m), l, o.rot_seed);
-            try sink.put(0, std.mem.asBytes(&h));
+            const h = bpx.Header.make(fp, l, o.rot_seed);
+            @memcpy(buf[0..@sizeOf(bpx.Header)], std.mem.asBytes(&h));
+            return buf[0..@sizeOf(bpx.Header)];
         },
         .xfile => |l| {
-            const h = l.header(xfile.fingerprint(m));
-            try sink.put(0, std.mem.asBytes(&h));
+            const h = l.header(fp);
+            @memcpy(buf[0..@sizeOf(xfile.Header)], std.mem.asBytes(&h));
+            return buf[0..@sizeOf(xfile.Header)];
         },
-    };
-    return tot;
+    }
 }
 
 fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {

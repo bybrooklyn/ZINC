@@ -386,6 +386,29 @@ void zinc_cuda_host_unregister(void *p) {
     if (G.ready && G.cuMemHostUnregister && p) G.cuMemHostUnregister(p);
 }
 
+/* page-lock existing host memory and map it into the device address space: the pointer a
+   kernel reads it at (0: failed). *owned: this call registered it (unregister it with
+   zinc_cuda_host_unregister); else it lay in a range registered already (xpf's file). */
+uint64_t zinc_cuda_host_map(void *p, size_t bytes, bool *owned) {
+    bind();
+    *owned = false;
+    if (!G.ready || !G.cuMemHostRegister || !G.cuMemHostGetDevicePointer) return 0;
+    uint64_t d = 0;
+    /* CU_MEMHOSTREGISTER_DEVICEMAP (2) | CU_MEMHOSTREGISTER_READ_ONLY (8) */
+    if (G.cuMemHostRegister(p, bytes, 0x0a) == 0 || G.cuMemHostRegister(p, bytes, 0x02) == 0) {
+        *owned = true;
+        if (G.cuMemHostGetDevicePointer(&d, p, 0) == 0) return d;
+        G.cuMemHostUnregister(p);
+        *owned = false;
+        return 0;
+    }
+    /* registered already: its mapping, if the whole range lies in it */
+    uint64_t e = 0;
+    if (G.cuMemHostGetDevicePointer(&d, p, 0) != 0) return 0;
+    if (G.cuMemHostGetDevicePointer(&e, (char *)p + bytes - 1, 0) != 0 || e != d + bytes - 1) return 0;
+    return d;
+}
+
 bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out) {
     bind();
     if (!G.ready || !out || !G.cuMemHostAlloc || !G.cuMemHostGetDevicePointer) return false;

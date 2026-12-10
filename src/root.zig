@@ -139,4 +139,5 @@ test {
     _ = @import("sys/ui.zig");
     _ = @import("cli/startup_ui.zig");
     _ = @import("server/reqlog.zig");
+    _ = @import("cli/quant_gptq.zig"); // reached from root only through quant.zig's run
 }
