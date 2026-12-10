@@ -1,6 +1,7 @@
 //! zn's tool loop behind /v1/chat/completions and the conversations API (docs/29).
 //! chatTurn is the one entry: request in, events out through a Sink, the turn back.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const reqlog = @import("reqlog.zig");
 const ctx_limit = @import("ctx_limit.zig");
@@ -33,7 +34,7 @@ pub const Request = struct {
     /// File ids from POST /zinc/files, for the last user message.
     attachments: []const []const u8 = &.{},
     /// The client's socket: the turn stops when it leaves (keep-alives go through sink.tick).
-    fd: ?std.c.fd_t = null,
+    fd: ?libc.fd_t = null,
     /// Untrusted content is already in the conversation (earlier turns' pages and files).
     tainted: bool = false,
     /// The stored history `body` came from: its replies' own ids go in (conv_ids.zig).
@@ -199,7 +200,7 @@ const Gen = struct {
     tools: []const Value,
     images: []const Image,
     gp: http.ReqGenParams,
-    fd: ?std.c.fd_t,
+    fd: ?libc.fd_t,
     reg: ?*const tools.tool.Registry = null,
     /// How many of `tools` are the head; the rest is the loaded tail, rebuilt
     /// (not re-appended) each step so steps never duplicate it.
@@ -265,7 +266,7 @@ const Live = struct {
     tok: *const bpe.Tokenizer,
     dec: stream_decoder.StreamDecoder,
     sink: loop.Sink,
-    fd: ?std.c.fd_t,
+    fd: ?libc.fd_t,
     ids: std.ArrayList(u32) = .empty,
     calls: std.ArrayList([]const u8) = .empty,
     text: std.ArrayList(u8) = .empty,
@@ -304,7 +305,7 @@ const Live = struct {
 };
 
 /// /v1/chat/completions with zn's tools: SSE (deltas + `event: zinc`) or one JSON reply.
-pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: libc.fd_t) void {
     const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const stream = http.wantsStream(alloc, req);
     var conv: []const u8 = "";
@@ -352,7 +353,7 @@ const choice_open = "\"choices\":[{\"index\":0,\"delta\":";
 /// The HTTP side of the sink.
 const Out = struct {
     alloc: std.mem.Allocator,
-    fd: std.c.fd_t,
+    fd: libc.fd_t,
     stream: bool,
     calls: usize = 0,
     usage: bool = false, // stream_options.include_usage

@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat = @import("../tok/chat.zig");
 const tool_call = @import("tool_call.zig");
@@ -199,8 +200,8 @@ pub fn freshSeed(io: ?std.Io) u64 {
 }
 
 fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
@@ -266,7 +267,7 @@ fn gpuOf(cfg: ServerConfig) ?*engine.Gpu {
 /// event for minutes (comments do not count for all of them), and a write that fails means
 /// the client left, so the work stops.
 /// resp_id and seq: the Responses stream's id and sequence_number counter.
-pub const KeepAlive = struct { fd: std.c.fd_t, api: chat.Api, resp_id: u64 = 0, seq: ?*usize = null };
+pub const KeepAlive = struct { fd: libc.fd_t, api: chat.Api, resp_id: u64 = 0, seq: ?*usize = null };
 
 fn keepAlive(ctx: *anyopaque) anyerror!void {
     const k: *const KeepAlive = @ptrCast(@alignCast(ctx));
@@ -304,7 +305,7 @@ fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
 }
 
 /// Access for `req` from the socket's peer (docs/29): see access.zig.
-fn verdict(cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) access.Verdict {
+fn verdict(cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t) access.Verdict {
     const peer = cfg.test_peer orelse if (fd) |f| access.ofFd(f) else .loopback;
     return access.check(cfg.api_key, peer, req);
 }
@@ -539,20 +540,21 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
     return out.toOwnedSlice(alloc);
 }
 
-pub fn ignoreSigpipe(previous: ?*std.c.Sigaction) !void {
-    const action: std.c.Sigaction = .{
-        .handler = .{ .handler = std.c.SIG.IGN },
+pub fn ignoreSigpipe(previous: ?*libc.Sigaction) !void {
+    if (@import("builtin").os.tag == .windows) return; // no SIGPIPE: send() fails instead
+    const action: libc.Sigaction = .{
+        .handler = .{ .handler = libc.SIG.IGN },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    if (std.c.sigaction(.PIPE, &action, previous) != 0) return error.SigpipeSetupFailed;
+    if (libc.sigaction(.PIPE, &action, previous) != 0) return error.SigpipeSetupFailed;
 }
 
-pub fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
+pub fn writeAll(fd: libc.fd_t, data: []const u8) error{SocketWriteFailed}!void {
     var off: usize = 0;
     while (off < data.len) {
-        const n = std.c.write(fd, data.ptr + off, data.len - off);
-        if (n < 0 and std.c.errno(n) == .INTR) continue;
+        const n = libc.write(fd, data.ptr + off, data.len - off);
+        if (n < 0 and libc.errno(n) == .INTR) continue;
         if (n <= 0) return error.SocketWriteFailed;
         off += @intCast(n);
     }
@@ -698,12 +700,12 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
     return ctx.out.toOwnedSlice(alloc);
 }
 
-pub fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
+pub fn sendHttp(fd: libc.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
     sendHttpWith(fd, status, content_type, "", body);
 }
 
 /// sendHttp with `extra` header lines, each ending in \r\n.
-fn sendHttpWith(fd: std.c.fd_t, status: []const u8, content_type: []const u8, extra: []const u8, body: []const u8) void {
+fn sendHttpWith(fd: libc.fd_t, status: []const u8, content_type: []const u8, extra: []const u8, body: []const u8) void {
     var hdr_buf: [384]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
@@ -942,19 +944,19 @@ pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.
 }
 
 // A read EOF can be a client half-close. Only cancel on a socket error or hangup.
-pub fn checkConnection(fd: std.c.fd_t) !void {
-    var fds = [_]std.c.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
-    if (std.c.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
+pub fn checkConnection(fd: libc.fd_t) !void {
+    var fds = [_]libc.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
+    if (libc.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
 }
 
 fn clientGone(ctx: *anyopaque) anyerror!void {
     if (shutdown.requested()) return error.ShuttingDown;
-    try checkConnection(@as(*const std.c.fd_t, @ptrCast(@alignCast(ctx))).*);
+    try checkConnection(@as(*const libc.fd_t, @ptrCast(@alignCast(ctx))).*);
 }
 
-fn generateBuffered(fd: ?std.c.fd_t, lm: *engine.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams, tok: ?*const bpe.Tokenizer, stop_list: []const []const u8) ![]u32 {
+fn generateBuffered(fd: ?libc.fd_t, lm: *engine.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams, tok: ?*const bpe.Tokenizer, stop_list: []const []const u8) ![]u32 {
     const Buffer = struct {
-        fd: ?std.c.fd_t,
+        fd: ?libc.fd_t,
         alloc: std.mem.Allocator,
         tok: ?*const bpe.Tokenizer,
         filt: stops.StopFilter,
@@ -1234,7 +1236,7 @@ const ChatFailure = struct {
     }
 };
 
-pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool, fit: ?usize) void {
+pub fn reportChatFailure(fd: libc.fd_t, api: chat.Api, err: anyerror, streaming: bool, fit: ?usize) void {
     std.debug.print("{s}: {s}\n", .{ switch (api) {
         .openai => "/v1/chat/completions",
         .anthropic => "/v1/messages",
@@ -1285,7 +1287,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
     };
 }
 
-fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) !Response {
+fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t) !Response {
     switch (verdict(cfg, req, fd)) {
         .ok => {},
         .forbidden => return .{
@@ -1329,7 +1331,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         var mode_buf: [48]u8 = undefined;
         // how the experts stay in RAM: locked, cgroup, ram or mapped
         const mode = if (cfg.experts_mode.len == 0) "" else try std.fmt.bufPrint(&mode_buf, "\"experts\":\"{s}\",", .{cfg.experts_mode});
-        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}{s}", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, mode, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
+        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}{s}", .{ libc.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, mode, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
         const ctx_json = try @import("compact.zig").json(alloc, cfg.compact, contextSize(cfg));
         defer alloc.free(ctx_json);
         const pre2 = try std.fmt.allocPrint(alloc, "{s}{s},", .{ pre, ctx_json });
@@ -1564,10 +1566,10 @@ fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap
     return .{ .array = std.json.Array.fromOwnedSlice(arena, arena.dupe(std.json.Value, list) catch return null) };
 }
 
-fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
+fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
     if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const Sink = struct {
-        fd: std.c.fd_t,
+        fd: libc.fd_t,
         pub fn write(self: @This(), data: []const u8) !void {
             try writeAll(self.fd, data);
         }
@@ -1661,7 +1663,7 @@ const ChatTimings = struct {
     }
 };
 
-fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     created_at = time(null);
     if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .openai };
@@ -1671,7 +1673,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
     const stop_id = tok.special_to_id.get("<|im_end|>");
 
     const LiveCtx = struct {
-        fd: std.c.fd_t,
+        fd: libc.fd_t,
         alloc: std.mem.Allocator,
         tok: *const bpe.Tokenizer,
         dec: stream_decoder.StreamDecoder,
@@ -1811,7 +1813,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
     try writeAll(fd, "data: [DONE]\n\n");
 }
 
-fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
     setHook(lm, &ka);
@@ -1824,7 +1826,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     const stop_id = tok.special_to_id.get("<|im_end|>");
 
     const LiveAnt = struct {
-        fd: std.c.fd_t,
+        fd: libc.fd_t,
         alloc: std.mem.Allocator,
         tok: *const bpe.Tokenizer,
         dec: stream_decoder.StreamDecoder,
@@ -1950,15 +1952,15 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     const sock = try listenOn(cfg.host, cfg.port);
     var sock_open = true;
     defer if (sock_open) {
-        _ = std.c.close(sock);
+        _ = libc.close(sock);
     };
     // the Tailscale address too, when it is not covered already (a failure only warns)
-    const extra: ?std.c.fd_t = if (cfg.extra_host) |h| (if (std.mem.eql(u8, &h, &cfg.host) or cfg.host[0] == 0) null else listenOn(h, cfg.port) catch blk: {
+    const extra: ?libc.fd_t = if (cfg.extra_host) |h| (if (std.mem.eql(u8, &h, &cfg.host) or cfg.host[0] == 0) null else listenOn(h, cfg.port) catch blk: {
         try out.print("zn serve: cannot listen on {d}.{d}.{d}.{d}:{d}; local only\n", .{ h[0], h[1], h[2], h[3], cfg.port });
         break :blk null;
     }) else null;
     defer if (extra) |e| {
-        _ = std.c.close(e);
+        _ = libc.close(e);
     };
 
     started_s.store(time(null), .monotonic);
@@ -1970,9 +1972,9 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     try out.flush();
 
     // Ctrl+C wakes the poll through the self-pipe (sys/shutdown.zig)
-    var fds = [_]std.c.pollfd{ .{ .fd = sock, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = extra orelse -1, .events = std.c.POLL.IN, .revents = 0 } };
+    var fds = [_]libc.pollfd{ .{ .fd = sock, .events = libc.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = libc.POLL.IN, .revents = 0 }, .{ .fd = extra orelse -1, .events = libc.POLL.IN, .revents = 0 } };
     while (!shutdown.requested()) {
-        if (std.c.poll(&fds, fds.len, 1000) <= 0) continue;
+        if (libc.poll(&fds, fds.len, 1000) <= 0) continue;
         for ([_]usize{ 0, 2 }) |k| {
             if (fds[k].revents == 0) continue;
             // CLOEXEC: a restart (exec) must not inherit the sockets
@@ -1981,18 +1983,18 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
             if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
         }
     }
-    _ = std.c.close(sock);
+    _ = libc.close(sock);
     sock_open = false;
     return drained(cfg.io, 1500);
 }
 
 fn writePid(path: [:0]const u8) void {
-    const f = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    const f = libc.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o644));
     if (f < 0) return;
-    defer _ = std.c.close(f);
+    defer _ = libc.close(f);
     var b: [24]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, "{d}\n", .{std.c.getpid()}) catch return;
-    _ = std.c.write(f, s.ptr, s.len);
+    const s = std.fmt.bufPrint(&b, "{d}\n", .{libc.getpid()}) catch return;
+    _ = libc.write(f, s.ptr, s.len);
 }
 
 /// After a stop: whether every connection ended within `ms` (else the model is still in use).
@@ -2005,15 +2007,15 @@ fn drained(io: ?std.Io, ms: i64) bool {
     return true;
 }
 
-fn listenOn(host: [4]u8, port: u16) !std.c.fd_t {
+fn listenOn(host: [4]u8, port: u16) !libc.fd_t {
     const sock = @import("../sys/os.zig").tcpSocket();
     if (sock < 0) return error.SocketFailed;
-    errdefer _ = std.c.close(sock);
+    errdefer _ = libc.close(sock);
     var one: c_int = 1;
-    _ = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(host) };
-    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
-    if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
+    _ = libc.setsockopt(sock, libc.SOL.SOCKET, libc.SO.REUSEADDR, &one, @sizeOf(c_int));
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(host) };
+    if (libc.bind(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) < 0) return error.BindFailed;
+    if (libc.listen(sock, 32) < 0) return error.ListenFailed;
     return sock;
 }
 
@@ -2022,11 +2024,11 @@ const max_connections = 64;
 var open_connections: std.atomic.Value(usize) = .init(0);
 
 /// Answer `cfd` on its own thread, or 503 and close it when max_connections are open.
-fn dispatch(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
+fn dispatch(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) void {
     if (open_connections.fetchAdd(1, .acq_rel) >= max_connections) {
         _ = open_connections.fetchSub(1, .acq_rel);
         sendHttp(cfd, "503 Service Unavailable", "application/json", "{\"error\":{\"type\":\"overloaded\",\"message\":\"too many connections\"}}");
-        _ = std.c.close(cfd);
+        _ = libc.close(cfd);
         return;
     }
     if (std.Thread.spawn(.{}, connectionThread, .{ alloc, cfg, cfd })) |t| {
@@ -2037,22 +2039,22 @@ fn dispatch(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
     }
 }
 
-fn connectionThread(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
+fn connectionThread(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) void {
     defer _ = open_connections.fetchSub(1, .acq_rel);
     connection(alloc, cfg, cfd);
 }
 
 /// Read one request from `cfd`, answer it, close it.
-pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
-    defer _ = std.c.close(cfd);
+pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) void {
+    defer _ = libc.close(cfd);
     const max_req_bytes: usize = 16 * 1024 * 1024;
     const max_header_bytes: usize = 64 * 1024;
     var tmp: [8192]u8 = undefined;
 
     // 30s socket read/write timeout to block slowloris stalls
-    var tv: std.c.timeval = .{ .sec = 30, .usec = 0 };
-    _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
-    _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
+    var tv: libc.timeval = .{ .sec = 30, .usec = 0 };
+    _ = libc.setsockopt(cfd, libc.SOL.SOCKET, libc.SO.RCVTIMEO, &tv, @sizeOf(libc.timeval));
+    _ = libc.setsockopt(cfd, libc.SOL.SOCKET, libc.SO.SNDTIMEO, &tv, @sizeOf(libc.timeval));
 
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(alloc);
@@ -2063,15 +2065,15 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
 
     while (req_buf.items.len < max_req_bytes) {
         const left = deadline - nowMs();
-        var pfd = [_]std.c.pollfd{ .{ .fd = cfd, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 } };
-        const ready = if (left > 0) std.c.poll(&pfd, pfd.len, @intCast(@min(left, 30_000))) else 0;
-        if (ready < 0 and std.c.errno(ready) == .INTR) continue;
+        var pfd = [_]libc.pollfd{ .{ .fd = cfd, .events = libc.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = libc.POLL.IN, .revents = 0 } };
+        const ready = if (left > 0) libc.poll(&pfd, pfd.len, @intCast(@min(left, 30_000))) else 0;
+        if (ready < 0 and libc.errno(ready) == .INTR) continue;
         if (shutdown.requested()) return sendShuttingDown(cfd, chatApi(req_buf.items) orelse .openai);
         if (ready == 0) {
             sendHttp(cfd, "408 Request Timeout", "application/json", "{\"error\":{\"message\":\"request not received in time\"}}");
             return;
         }
-        const n = std.c.read(cfd, &tmp, tmp.len);
+        const n = libc.read(cfd, &tmp, tmp.len);
         if (n <= 0) break;
         req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
         if (hdr_end == null) {
@@ -2163,13 +2165,13 @@ fn tooDeep(body: []const u8) bool {
     return false;
 }
 
-fn sendShuttingDown(fd: std.c.fd_t, api: chat.Api) void {
+fn sendShuttingDown(fd: libc.fd_t, api: chat.Api) void {
     const f = ChatFailure.shuttingDown(api);
     sendHttp(fd, f.status, "application/json", f.body);
 }
 
 /// The model for a turn outside the /v1 chat routes (agent.chatTurn); unlockModel after.
-pub fn lockModel(cfg: ServerConfig, fd: std.c.fd_t) !void {
+pub fn lockModel(cfg: ServerConfig, fd: libc.fd_t) !void {
     if (cfg.io == null) return;
     switch (waitForModel(cfg, fd)) {
         .locked => {},
@@ -2186,7 +2188,7 @@ pub fn unlockModel(cfg: ServerConfig) void {
 
 /// Take model_lock (with a scheduler: a seat, one per slot) within the queue timeout; a
 /// client that leaves while queued gives up its turn, a stop 503s it.
-pub fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone, shutdown } {
+pub fn waitForModel(cfg: ServerConfig, fd: libc.fd_t) enum { locked, timeout, gone, shutdown } {
     const io = cfg.io.?;
     _ = model_arrivals.fetchAdd(1, .monotonic);
     const deadline = nowMs() + cfg.queue_timeout_ms;
@@ -2207,7 +2209,7 @@ pub fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, g
     return .locked;
 }
 
-fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) bool {
+fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: libc.fd_t) bool {
     if (cfg.ui_dir == null and cfg.ui_bundle == null) return false;
     const head = std.mem.startsWith(u8, req, "HEAD ");
     if ((!head and !std.mem.startsWith(u8, req, "GET ")) or verdict(cfg, req, fd) != .ok) return false;
@@ -2233,7 +2235,7 @@ fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd:
     return true;
 }
 
-fn serveDisk(alloc: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: []const u8, head: bool, fd: std.c.fd_t) void {
+fn serveDisk(alloc: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: []const u8, head: bool, fd: libc.fd_t) void {
     const asset = static_ui.resolve(io, root, relative) catch {
         sendHttp(fd, "404 Not Found", "text/plain", "");
         return;
@@ -2268,7 +2270,7 @@ fn serveDisk(alloc: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: [
 }
 
 /// Sends the stored gzip as is when the client takes it, else inflates on the way out.
-fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: []const u8, relative: []const u8, head: bool, fd: std.c.fd_t) void {
+fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: []const u8, relative: []const u8, head: bool, fd: libc.fd_t) void {
     const e = bundle.resolve(relative) orelse {
         sendHttp(fd, "404 Not Found", "text/plain", "");
         return;
@@ -2312,14 +2314,14 @@ fn badParams(alloc: std.mem.Allocator, req: []const u8) ?anyerror {
     return if (j.value == .object) paramError(j.value.object) else null;
 }
 
-fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: libc.fd_t) void {
     reqlog.begin(req);
     reply_truncated = false;
     defer reqlog.end(reply_truncated);
     serveRequestInner(alloc, cfg, req, fd);
 }
 
-fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []const u8, fd: std.c.fd_t) void {
+fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []const u8, fd: libc.fd_t) void {
     // API turn (/v1/*): classify once (turn_mode.zig); harness features gate on it below.
     // The plain /v1 path renders the client's body as sent: no Zinc prompt, no runtime block.
     const api = chatApi(req_in);
@@ -2425,16 +2427,16 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
 }
 
 pub fn isServerAlive(port: u16) bool {
-    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    const sock = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
     if (sock < 0) return false;
-    defer _ = std.c.close(sock);
+    defer _ = libc.close(sock);
 
-    var addr: std.c.sockaddr.in = .{
-        .family = std.c.AF.INET,
+    var addr: libc.sockaddr.in = .{
+        .family = libc.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
     };
-    return std.c.connect(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) == 0;
+    return libc.connect(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) == 0;
 }
 
 test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
@@ -2753,14 +2755,14 @@ test "Host and Origin must name localhost exactly, once" {
 
 /// Send `req` to connection() over a socketpair; the reply must start with `status`.
 fn expectConnection(cfg: ServerConfig, req: []const u8, status: []const u8) !void {
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     try writeAll(fds[1], req);
-    _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+    _ = libc.shutdown(fds[1], libc.SHUT.WR);
     connection(std.testing.allocator, cfg, fds[0]); // closes fds[0]
     var buf: [256]u8 = undefined;
-    const n = std.c.read(fds[1], &buf, buf.len);
+    const n = libc.read(fds[1], &buf, buf.len);
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 ");
     try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], status);
@@ -2787,7 +2789,7 @@ test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
 
 test "a request that drips in past the read deadline gets 408" {
     const Drip = struct {
-        fn run(fd: std.c.fd_t) void {
+        fn run(fd: libc.fd_t) void {
             const t0 = nowMs();
             const line = "GET /health HTTP/1.1\r\nHost: localhost\r\n";
             var i: usize = 0;
@@ -2795,42 +2797,42 @@ test "a request that drips in past the read deadline gets 408" {
                 writeAll(fd, line[i % line.len ..][0..1]) catch return;
                 std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch return;
             }
-            _ = std.c.shutdown(fd, std.c.SHUT.WR);
+            _ = libc.shutdown(fd, libc.SHUT.WR);
         }
     };
-    var previous: std.c.Sigaction = undefined;
+    var previous: libc.Sigaction = undefined;
     try ignoreSigpipe(&previous);
-    defer _ = std.c.sigaction(.PIPE, &previous, null);
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     const drip = try std.Thread.spawn(.{}, Drip.run, .{fds[1]});
     connection(std.testing.allocator, .{ .read_timeout_ms = 200 }, fds[0]); // closes fds[0]
     var buf: [64]u8 = undefined;
-    const n = std.c.read(fds[1], &buf, buf.len);
+    const n = libc.read(fds[1], &buf, buf.len);
     drip.join();
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 408");
 }
 
 test "a body cut before Content-Length gets 400, a chunked one 411" {
-    var previous: std.c.Sigaction = undefined;
+    var previous: libc.Sigaction = undefined;
     try ignoreSigpipe(&previous);
-    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
     for ([_][2][]const u8{
         .{ "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 40\r\n\r\n{\"content\":\"ab", "400" },
         .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n", "400" }, // headers never end
         .{ "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n0\r\n\r\n", "411" },
         .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "200" },
     }) |c| {
-        var fds: [2]std.c.fd_t = undefined;
-        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-        defer _ = std.c.close(fds[1]);
+        var fds: [2]libc.fd_t = undefined;
+        try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+        defer _ = libc.close(fds[1]);
         try writeAll(fds[1], c[0]);
-        _ = std.c.shutdown(fds[1], std.c.SHUT.WR); // the client sends nothing more
+        _ = libc.shutdown(fds[1], libc.SHUT.WR); // the client sends nothing more
         connection(std.testing.allocator, .{}, fds[0]); // closes fds[0]
         var buf: [256]u8 = undefined;
-        const n = std.c.read(fds[1], &buf, buf.len);
+        const n = libc.read(fds[1], &buf, buf.len);
         try std.testing.expect(n > 0);
         try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], c[1]);
     }
@@ -2846,13 +2848,13 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
         .{ "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost" ++ body, "503" },
         .{ "POST /zinc/conversations/c1/messages HTTP/1.1\r\nHost: localhost" ++ body, "503" },
     }) |c| {
-        var fds: [2]std.c.fd_t = undefined;
-        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-        defer _ = std.c.close(fds[1]);
+        var fds: [2]libc.fd_t = undefined;
+        try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+        defer _ = libc.close(fds[1]);
         try writeAll(fds[1], c[0]);
         connection(std.testing.allocator, cfg, fds[0]); // closes fds[0]
         var buf: [512]u8 = undefined;
-        const n = std.c.read(fds[1], &buf, buf.len);
+        const n = libc.read(fds[1], &buf, buf.len);
         try std.testing.expect(n > 0);
         try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 ");
         try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], c[1]);
@@ -2860,9 +2862,9 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "overloaded") != null);
     }
     { // Ctrl+C while queued: 503 at once
-        var fds: [2]std.c.fd_t = undefined;
-        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-        defer _ = std.c.close(fds[1]);
+        var fds: [2]libc.fd_t = undefined;
+        try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+        defer _ = libc.close(fds[1]);
         try writeAll(fds[1], "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost" ++ body);
         const later = try std.Thread.spawn(.{}, struct {
             fn f() void {
@@ -2876,16 +2878,16 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
         connection(std.testing.allocator, .{ .io = std.testing.io, .queue_timeout_ms = 60_000 }, fds[0]);
         try std.testing.expect(nowMs() - t0 < 5_000);
         var buf: [512]u8 = undefined;
-        const n = std.c.read(fds[1], &buf, buf.len);
+        const n = libc.read(fds[1], &buf, buf.len);
         try std.testing.expect(n > 0);
         try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 503");
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "shutting down") != null);
     }
     // a queued client that hangs up is dropped without waiting out the timeout
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     try writeAll(fds[1], "POST /v1/messages HTTP/1.1\r\nHost: localhost" ++ body);
-    _ = std.c.close(fds[1]);
+    _ = libc.close(fds[1]);
     const t0 = nowMs();
     connection(std.testing.allocator, .{ .io = std.testing.io, .queue_timeout_ms = 60_000 }, fds[0]);
     try std.testing.expect(nowMs() - t0 < 30_000);
@@ -2894,26 +2896,26 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
 test "connections past max_connections get 503, not a thread" {
     open_connections.store(max_connections, .monotonic);
     defer open_connections.store(0, .monotonic);
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     dispatch(std.testing.allocator, .{}, fds[0]); // closes fds[0]
     var buf: [64]u8 = undefined;
-    const n = std.c.read(fds[1], &buf, buf.len);
+    const n = libc.read(fds[1], &buf, buf.len);
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 503");
     try std.testing.expectEqual(max_connections, open_connections.load(.monotonic));
 
     // under the cap: a thread answers and frees its slot
     open_connections.store(0, .monotonic);
-    var fds2: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds2));
-    defer _ = std.c.close(fds2[1]);
+    var fds2: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds2));
+    defer _ = libc.close(fds2[1]);
     try writeAll(fds2[1], "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     dispatch(std.testing.allocator, .{}, fds2[0]);
     var reply: [16]u8 = undefined;
     while (true) { // until the thread closes the socket
-        const m = std.c.read(fds2[1], &reply, reply.len);
+        const m = libc.read(fds2[1], &reply, reply.len);
         if (m <= 0) break;
     }
     while (open_connections.load(.acquire) != 0) std.Thread.yield() catch {};
@@ -2927,9 +2929,9 @@ fn fixtureTokenizer(alloc: std.mem.Allocator) !bpe.Tokenizer {
 }
 
 test "a client that leaves mid-stream ends generation and frees the model" {
-    var previous: std.c.Sigaction = undefined;
+    var previous: libc.Sigaction = undefined;
     try ignoreSigpipe(&previous);
-    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
     defer tok.deinit();
@@ -2942,15 +2944,15 @@ test "a client that leaves mid-stream ends generation and frees the model" {
     defer session.deinit();
     const cfg: ServerConfig = .{ .io = std.testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 4000, .default_sample = .{} };
     const Peer = struct { // reads `limit` bytes of the reply, then hangs up
-        fn run(fd: std.c.fd_t, limit: usize) void {
+        fn run(fd: libc.fd_t, limit: usize) void {
             var buf: [256]u8 = undefined;
             var got: usize = 0;
             while (got < limit) {
-                const n = std.c.read(fd, &buf, buf.len);
+                const n = libc.read(fd, &buf, buf.len);
                 if (n <= 0) break;
                 got += @intCast(n);
             }
-            _ = std.c.close(fd);
+            _ = libc.close(fd);
         }
     };
     const msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]";
@@ -2961,13 +2963,13 @@ test "a client that leaves mid-stream ends generation and frees the model" {
     }) |req| {
         var produced: [2]u64 = undefined; // whole reply, then cut short
         for ([_]usize{ std.math.maxInt(usize), 1500 }, &produced) |limit, *p| {
-            var fds: [2]std.c.fd_t = undefined;
-            try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+            var fds: [2]libc.fd_t = undefined;
+            try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
             // a small send buffer: the reply cannot run ahead of the peer
             var small: c_int = 1;
-            _ = std.c.setsockopt(fds[0], std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small, @sizeOf(c_int));
+            _ = libc.setsockopt(fds[0], libc.SOL.SOCKET, libc.SO.SNDBUF, &small, @sizeOf(c_int));
             try writeAll(fds[1], req);
-            _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+            _ = libc.shutdown(fds[1], libc.SHUT.WR);
             const peer = try std.Thread.spawn(.{}, Peer.run, .{ fds[1], limit });
             const before = session.tokens_generated;
             connection(alloc, cfg, fds[0]); // closes fds[0]
@@ -3076,22 +3078,22 @@ test "a character split across tokens streams whole; a reply cut inside one stay
     var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
     defer tok.deinit();
     const Run = struct {
-        fn responses(fd: std.c.fd_t, a: std.mem.Allocator, lm: *engine.Session, t: *const bpe.Tokenizer, p: Prompt, gp: ReqGenParams) !void {
+        fn responses(fd: libc.fd_t, a: std.mem.Allocator, lm: *engine.Session, t: *const bpe.Tokenizer, p: Prompt, gp: ReqGenParams) !void {
             return streamLiveResponses(fd, a, lm, t, p, gp, &.{});
         }
     };
     inline for (.{ streamLiveOpenAi, streamLiveAnthropic, Run.responses }) |stream| {
         for ([_]usize{ 4, 2 }) |max| {
-            var fds: [2]std.c.fd_t = undefined;
-            try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-            defer _ = std.c.close(fds[1]);
+            var fds: [2]libc.fd_t = undefined;
+            try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+            defer _ = libc.close(fds[1]);
             try stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, .{ .max_tokens = max, .sample = .{} });
-            _ = std.c.close(fds[0]);
+            _ = libc.close(fds[0]);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(alloc);
             var buf: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(fds[1], &buf, buf.len);
+                const n = libc.read(fds[1], &buf, buf.len);
                 if (n <= 0) break;
                 try out.appendSlice(alloc, buf[0..@intCast(n)]);
             }
@@ -3180,17 +3182,17 @@ fn expectSocketResponseWithout(alloc: std.mem.Allocator, cfg: ServerConfig, req:
 }
 
 fn socketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) ![]u8 {
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     serveRequest(alloc, cfg, req, fds[0]);
-    _ = std.c.close(fds[0]);
+    _ = libc.close(fds[0]);
 
     var response: std.ArrayList(u8) = .empty;
     errdefer response.deinit(alloc);
     var buf: [1024]u8 = undefined;
     while (true) {
-        const n = std.c.read(fds[1], &buf, buf.len);
+        const n = libc.read(fds[1], &buf, buf.len);
         if (n == 0) break;
         if (n < 0) return error.SocketReadFailed;
         try response.appendSlice(alloc, buf[0..@intCast(n)]);
@@ -3271,9 +3273,9 @@ test "streamed turns of one conversation come back to its slot" {
 }
 
 test "Ctrl+C mid-stream: each API's stream gets its normal end" {
-    var previous: std.c.Sigaction = undefined;
+    var previous: libc.Sigaction = undefined;
     try ignoreSigpipe(&previous);
-    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
     const alloc = std.testing.allocator;
     var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
@@ -3288,10 +3290,10 @@ test "Ctrl+C mid-stream: each API's stream gets its normal end" {
     var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
     defer tok.deinit();
     const Peer = struct { // asks for the stop at the first token, then reads to the end
-        fn run(fd: std.c.fd_t, got: *std.ArrayList(u8)) void {
+        fn run(fd: libc.fd_t, got: *std.ArrayList(u8)) void {
             var buf: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(fd, &buf, buf.len);
+                const n = libc.read(fd, &buf, buf.len);
                 if (n <= 0) return;
                 got.appendSlice(std.testing.allocator, buf[0..@intCast(n)]) catch return;
                 if (std.mem.indexOfScalar(u8, buf[0..@intCast(n)], 'Z') != null) shutdown.request();
@@ -3303,16 +3305,16 @@ test "Ctrl+C mid-stream: each API's stream gets its normal end" {
     const ends = [_][]const u8{ "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", "\"status\":\"completed\"" };
     inline for (.{ streamLiveAnthropic, streamLiveResponsesNoNs }, ends) |stream, end| {
         defer shutdown.reset();
-        var fds: [2]std.c.fd_t = undefined;
-        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        var fds: [2]libc.fd_t = undefined;
+        try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
         var got: std.ArrayList(u8) = .empty;
         defer got.deinit(alloc);
         const peer = try std.Thread.spawn(.{}, Peer.run, .{ fds[1], &got });
         const before = session.tokens_generated;
         const result = stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
-        _ = std.c.close(fds[0]);
+        _ = libc.close(fds[0]);
         peer.join();
-        _ = std.c.close(fds[1]);
+        _ = libc.close(fds[1]);
         try result;
         try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
         try std.testing.expect(std.mem.indexOf(u8, got.items, end) != null);
@@ -3333,18 +3335,18 @@ test "Anthropic live stream: usage in message_start, the matched stop_sequence a
     @memset(vocab, "Z");
     var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
     defer tok.deinit();
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     var ids = [_]u32{ 11, 22, 33, 44, 55 };
     const gp: ReqGenParams = .{ .max_tokens = 8, .sample = .{}, .stops = &.{"ZZ"} };
     try streamLiveAnthropic(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
-    _ = std.c.close(fds[0]);
+    _ = libc.close(fds[0]);
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(alloc);
     var buf: [4096]u8 = undefined;
     while (true) {
-        const n = std.c.read(fds[1], &buf, buf.len);
+        const n = libc.read(fds[1], &buf, buf.len);
         if (n <= 0) break;
         try got.appendSlice(alloc, buf[0..@intCast(n)]);
     }
@@ -3352,14 +3354,14 @@ test "Anthropic live stream: usage in message_start, the matched stop_sequence a
     try std.testing.expect(std.mem.indexOf(u8, got.items, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"ZZ\"") != null);
 }
 
-fn streamLiveResponsesNoNs(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+fn streamLiveResponsesNoNs(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     return streamLiveResponses(fd, alloc, lm, tok, prompt, gp, &.{});
 }
 
 test "live streams stop on peer close and the fixture session can generate again" {
-    var previous: std.c.Sigaction = undefined;
+    var previous: libc.Sigaction = undefined;
     try ignoreSigpipe(&previous);
-    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
 
     const alloc = std.testing.allocator;
     var ckpt = engine.Checkpoint.init(alloc);
@@ -3386,11 +3388,11 @@ test "live streams stop on peer close and the fixture session can generate again
     defer tok.deinit();
 
     const Peer = struct {
-        fn closeOnContent(fd: std.c.fd_t, saw_content: *bool) void {
-            defer _ = std.c.close(fd);
+        fn closeOnContent(fd: libc.fd_t, saw_content: *bool) void {
+            defer _ = libc.close(fd);
             var buf: [1024]u8 = undefined;
             while (true) {
-                const n = std.c.read(fd, &buf, buf.len);
+                const n = libc.read(fd, &buf, buf.len);
                 if (n <= 0) return;
                 if (std.mem.indexOfScalar(u8, buf[0..@intCast(n)], 'Z') != null) {
                     saw_content.* = true;
@@ -3405,16 +3407,16 @@ test "live streams stop on peer close and the fixture session can generate again
         const seed = try session.generate(alloc, ids[0..2], 0, null, gp.sample);
         alloc.free(seed);
         const before = session.tokens_generated;
-        var fds: [2]std.c.fd_t = undefined;
-        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        var fds: [2]libc.fd_t = undefined;
+        try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
         var saw_content = false;
         const peer = std.Thread.spawn(.{}, Peer.closeOnContent, .{ fds[1], &saw_content }) catch |err| {
-            _ = std.c.close(fds[0]);
-            _ = std.c.close(fds[1]);
+            _ = libc.close(fds[0]);
+            _ = libc.close(fds[1]);
             return err;
         };
         const result = stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
-        _ = std.c.close(fds[0]);
+        _ = libc.close(fds[0]);
         peer.join();
 
         try std.testing.expect(saw_content);
@@ -3614,25 +3616,25 @@ test "live OpenAI and Anthropic streams start inside prefilled thinking" {
     defer tok.deinit();
 
     for ([_]struct {
-        stream: *const fn (std.c.fd_t, std.mem.Allocator, *engine.Session, *const bpe.Tokenizer, Prompt, ReqGenParams) anyerror!void,
+        stream: *const fn (libc.fd_t, std.mem.Allocator, *engine.Session, *const bpe.Tokenizer, Prompt, ReqGenParams) anyerror!void,
         reasoning: []const u8,
         answer: []const u8,
     }{
         .{ .stream = streamLiveOpenAi, .reasoning = "\"reasoning_content\":\"private\"", .answer = "\"content\":\"answer\"" },
         .{ .stream = streamLiveAnthropic, .reasoning = "\"thinking\":\"private\"", .answer = "\"text\":\"answer\"" },
     }) |case| {
-        var fds: [2]std.c.fd_t = undefined;
-        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-        defer _ = std.c.close(fds[1]);
+        var fds: [2]libc.fd_t = undefined;
+        try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+        defer _ = libc.close(fds[1]);
         {
-            defer _ = std.c.close(fds[0]);
+            defer _ = libc.close(fds[0]);
             try case.stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = true }, .{ .max_tokens = 4, .sample = .{}, .include_usage = true });
         }
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
         var buf: [1024]u8 = undefined;
         while (true) {
-            const n = std.c.read(fds[1], &buf, buf.len);
+            const n = libc.read(fds[1], &buf, buf.len);
             if (n <= 0) break;
             try out.appendSlice(alloc, buf[0..@intCast(n)]);
         }
@@ -3659,6 +3661,7 @@ test "live OpenAI and Anthropic streams start inside prefilled thinking" {
 }
 
 test "external UI serves assets and SPA fallback without exposing paths or bypassing API auth" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: symlinks need privilege
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3710,8 +3713,8 @@ test "external UI serves assets and SPA fallback without exposing paths or bypas
     }
     try expectSocketResponse(alloc, remote, "GET /app.js HTTP/1.1\r\nHost: 10.1.2.3\r\nAuthorization: Bearer test-key\r\n\r\n", "200", "console.log(1);");
 
-    try std.testing.expectEqual(0, std.c.symlinkat("../outside.js", root.handle, "link.js"));
-    try std.testing.expectEqual(0, std.c.symlinkat("..", root.handle, "parent"));
+    try std.testing.expectEqual(0, libc.symlinkat("../outside.js", root.handle, "link.js"));
+    try std.testing.expectEqual(0, libc.symlinkat("..", root.handle, "parent"));
     try expectSocketResponse(alloc, cfg, "GET /link.js HTTP/1.1\r\nHost: localhost\r\n\r\n", "404", "");
     try expectSocketResponse(alloc, cfg, "GET /parent/outside.js HTTP/1.1\r\nHost: localhost\r\n\r\n", "404", "");
 }
@@ -3726,12 +3729,12 @@ test "external UI sends an asset larger than the socket and file buffers" {
     for (data, 0..) |*byte, i| byte.* = @truncate(i % 251);
     try tmp.dir.writeFile(io, .{ .sub_path = "large.wasm", .data = data });
 
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     const thread = try std.Thread.spawn(.{}, struct {
-        fn send(dir: std.Io.Dir, fd: std.c.fd_t) void {
-            defer _ = std.c.close(fd);
+        fn send(dir: std.Io.Dir, fd: libc.fd_t) void {
+            defer _ = libc.close(fd);
             serveRequest(std.heap.page_allocator, .{ .io = std.testing.io, .ui_dir = dir }, "GET /large.wasm HTTP/1.1\r\nHost: localhost\r\n\r\n", fd);
         }
     }.send, .{ tmp.dir, fds[0] });
@@ -3741,7 +3744,7 @@ test "external UI sends an asset larger than the socket and file buffers" {
     defer response.deinit(alloc);
     var chunk: [8192]u8 = undefined;
     while (true) {
-        const n = std.c.read(fds[1], &chunk, chunk.len);
+        const n = libc.read(fds[1], &chunk, chunk.len);
         if (n == 0) break;
         if (n < 0) return error.SocketReadFailed;
         try response.appendSlice(alloc, chunk[0..@intCast(n)]);
@@ -3852,9 +3855,9 @@ test {
 }
 
 /// accept with CLOEXEC set (accept4 is Linux-only; elsewhere accept + fcntl).
-fn acceptCloexec(fd: std.c.fd_t) std.c.fd_t {
-    if (@import("builtin").os.tag == .linux) return std.c.accept4(fd, null, null, std.c.SOCK.CLOEXEC);
-    const c = std.c.accept(fd, null, null);
-    if (c >= 0) _ = std.c.fcntl(c, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+fn acceptCloexec(fd: libc.fd_t) libc.fd_t {
+    if (@import("builtin").os.tag == .linux) return libc.accept4(fd, null, null, libc.SOCK.CLOEXEC);
+    const c = libc.accept(fd, null, null);
+    if (c >= 0) _ = libc.fcntl(c, libc.F.SETFD, @as(c_int, libc.FD_CLOEXEC));
     return c;
 }

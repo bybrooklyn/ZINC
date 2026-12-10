@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Config = @import("config.zig").Config;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
@@ -34,7 +35,7 @@ const max_k = 64;
 
 /// ZINC_BF16_DOWN=1: with a qmat experts file, down stays BF16 (measures down's share of the KL).
 pub fn bf16Down() bool {
-    if (bf16_down == null) bf16_down = std.c.getenv("ZINC_BF16_DOWN") != null;
+    if (bf16_down == null) bf16_down = libc.getenv("ZINC_BF16_DOWN") != null;
     return bf16_down.?;
 }
 pub var bf16_down: ?bool = null;
@@ -443,7 +444,7 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
     };
     // (timed by the caller, moe.step) The env override is cached once; the default is
     // derived from THIS call's pool every time, never from the first caller's pool.
-    const np = parts orelse (if (std.c.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch defaultParts(st.pool) else defaultParts(st.pool));
+    const np = parts orelse (if (libc.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch defaultParts(st.pool) else defaultParts(st.pool));
     if (np > 1) {
         // each expert's rows in parts (zn bench experts, 8 threads: 2 beat 1 and 4; a 4-core
         // pool gets 1 -- 8 experts already fill it and each extra part redoes the activation)

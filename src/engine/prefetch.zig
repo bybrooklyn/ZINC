@@ -8,6 +8,7 @@
 //! ranges: the SSD tier, docs/38). ZINC_ROUTE_PREDICT=1 prints, at exit, how well the
 //! prediction and the last token's experts matched (route_stats.zig).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const prio = @import("../gov/prio.zig");
 const bpx = @import("bpx.zig");
 const bp3 = @import("../quant/bp3.zig");
@@ -395,12 +396,12 @@ pub fn envOpts() ?Opts {
     if (!on and !stats) return null;
     var o: Opts = .{ .stats = stats, .threads = if (on) num("ZINC_PF_THREADS") orelse 3 else 0 };
     o.min_pct = @intCast(num("ZINC_PF_MIN") orelse o.min_pct);
-    if (std.c.getenv("ZINC_PF_MODE")) |v| o.mode = if (std.mem.eql(u8, std.mem.span(v), "hint")) .hint else if (std.mem.eql(u8, std.mem.span(v), "advise")) .advise else .load;
+    if (libc.getenv("ZINC_PF_MODE")) |v| o.mode = if (std.mem.eql(u8, std.mem.span(v), "hint")) .hint else if (std.mem.eql(u8, std.mem.span(v), "advise")) .advise else .load;
     return o;
 }
 
 fn flag(name: [*:0]const u8) bool {
-    const v = std.c.getenv(name) orelse return false;
+    const v = libc.getenv(name) orelse return false;
     return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
@@ -410,7 +411,7 @@ fn flag_is(name: [*:0]const u8, want: []const u8) bool {
 }
 
 fn num(name: [*:0]const u8) ?usize {
-    const v = std.c.getenv(name) orelse return null;
+    const v = libc.getenv(name) orelse return null;
     return std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
 }
 

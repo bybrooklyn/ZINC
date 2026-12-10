@@ -5,6 +5,8 @@
 //! model (file sizes and times, experts fingerprint) and this converter's version. Any
 //! mismatch and it is rewritten; a run that misses entries writes a new file with what it used.
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 const Mat = @import("mat.zig").Mat;
 const quantRowQ8G = @import("gpu.zig").quantRowQ8G;
 const quantRowQ6G = @import("gpu.zig").quantRowQ6G;
@@ -24,11 +26,11 @@ pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;
 pub fn openDefault(gpa: std.mem.Allocator, ck: *const @import("checkpoint.zig").Checkpoint, id: u64) ?*Cache {
     if (ck.mappings.items.len == 0 or @import("builtin").is_test) return null;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const env = if (std.c.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
+    const env = if (libc.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
     if (std.mem.eql(u8, env, "0")) return null;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = if (env.len > 0) env else blk: {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+        const home = std.mem.span(libc.getenv("HOME") orelse return null);
         break :blk std.fmt.bufPrint(&buf, "{s}/{s}/cache/gpu", .{ home, @import("../config.zig").dataDirName(io, home) }) catch return null;
     };
     const bases: []const []const u8 = @ptrCast(ck.mappings.items);
@@ -70,7 +72,7 @@ pub const Cache = struct {
         defer f.close(c.io);
         const size: usize = @intCast((try f.stat(c.io)).size);
         if (size < @sizeOf(Header)) return error.Bad;
-        c.old = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+        c.old = try vmem.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
         const h = std.mem.bytesToValue(Header, c.old[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &h.magic, "ZNTC") or h.version != version or h.id != c.id) return error.Bad;
         const ilen = std.math.mul(u64, h.n, @sizeOf(Entry)) catch return error.Bad;
@@ -83,11 +85,11 @@ pub const Cache = struct {
             c.index.putAssumeCapacity(e.key, e);
         }
         // read ahead in big requests: the upload walks the file in order
-        std.posix.madvise(@constCast(c.old.ptr), c.old.len, std.posix.MADV.SEQUENTIAL) catch {};
+        vmem.madvise(@constCast(c.old.ptr), c.old.len, vmem.MADV.SEQUENTIAL) catch {};
     }
 
     fn drop(c: *Cache) void {
-        if (c.old.len > 0) std.posix.munmap(c.old);
+        if (c.old.len > 0) vmem.munmap(c.old);
         c.old = &.{};
         c.index.clearRetainingCapacity();
     }
@@ -163,7 +165,7 @@ pub const Cache = struct {
     }
 
     fn begin(c: *Cache) !void {
-        const pid = std.c.getpid();
+        const pid = libc.getpid();
         c.new_path = try std.fmt.allocPrint(c.gpa, "{s}.{d}.tmp", .{ c.path, pid });
         c.new = try std.Io.Dir.cwd().createFile(c.io, c.new_path, .{ .truncate = true });
         noCompressFd(c.new.?.handle);
@@ -244,14 +246,15 @@ fn pidAlive(name: []const u8) bool {
     const stem = name[0 .. name.len - ".tmp".len];
     const dot = std.mem.lastIndexOfScalar(u8, stem, '.') orelse return false;
     const pid = std.fmt.parseInt(i32, stem[dot + 1 ..], 10) catch return false;
-    if (pid == std.c.getpid()) return true;
+    if (pid == libc.getpid()) return true;
     if (!@import("../sys/os.zig").linux) { // EPERM: it runs, as another user
-        const rc = std.c.kill(pid, @fromBackingInt(@intCast(0)));
-        return rc == 0 or std.c.errno(rc) == .PERM;
+        const rc = libc.kill(pid, @fromBackingInt(@intCast(0)));
+        if (@import("builtin").os.tag == .windows) return rc == 0; // OpenProcess on a live pid
+        return rc == 0 or libc.errno(rc) == .PERM;
     }
     var buf: [32]u8 = @splat(0);
     _ = std.fmt.bufPrint(buf[0 .. buf.len - 1], "/proc/{d}", .{pid}) catch return false;
-    return std.c.access(@ptrCast(&buf), 0) == 0;
+    return libc.access(@ptrCast(&buf), 0) == 0;
 }
 
 /// chattr +m (btrfs: no compression) on a directory, so new files in it inherit it.

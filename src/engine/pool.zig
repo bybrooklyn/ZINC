@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const mat = @import("mat.zig");
 
 /// Pause iterations a worker spins before sleeping (~0.5 ms): long enough to bridge a
@@ -18,7 +19,7 @@ pub const Pin = enum { off, core, cpu };
 
 /// .core unless ZINC_PIN=0 (or off); ZINC_PIN=cpu: .cpu. Tests: off (their pools run side by side).
 pub fn pinFromEnv() Pin {
-    const v = std.mem.span(std.c.getenv("ZINC_PIN") orelse return if (@import("builtin").is_test) .off else .core);
+    const v = std.mem.span(libc.getenv("ZINC_PIN") orelse return if (@import("builtin").is_test) .off else .core);
     if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return .off;
     return if (std.mem.eql(u8, v, "cpu")) .cpu else .core;
 }

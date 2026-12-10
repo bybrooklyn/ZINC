@@ -4,6 +4,7 @@
 //! message or replaces the one with its id, {"t":"drop",id}, {"t":"title",title}. A torn
 //! or bad line is skipped. The index is a cache: entries whose file size changed are rebuilt.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Value = std.json.Value;
 
 pub const Conv = struct {
@@ -391,8 +392,8 @@ pub fn newId(a: std.mem.Allocator, io: std.Io, prefix: u8) ![]u8 {
 }
 
 pub fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.REALTIME, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 

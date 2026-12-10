@@ -5,6 +5,8 @@
 //! Mapped file pages are what the kernel keeps longest; a 19 GB PLE table read at random
 //! would otherwise fill the page cache and push a mapped experts file out.
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 
 const Map = struct { lo: usize, hi: usize, off: usize, fd: c_int };
 const Range = struct { lo: usize, hi: usize };
@@ -23,14 +25,18 @@ fn release() void {
 }
 
 /// m maps fd from byte `off` of the file; fd is duplicated (the caller may close its own).
-pub fn add(m: []const u8, fd: c_int, off: usize) void {
+pub fn add(m: []const u8, fd: anytype, off: usize) void {
     if (@import("builtin").os.tag != .linux) return;
-    const d = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0)); // not into a restart's exec
+    addFd(m, fd, off);
+}
+
+fn addFd(m: []const u8, fd: c_int, off: usize) void {
+    const d = libc.fcntl(fd, libc.F.DUPFD_CLOEXEC, @as(c_int, 0)); // not into a restart's exec
     if (d < 0) return;
     acquire();
     defer release();
     if (n == max) {
-        _ = std.c.close(d);
+        _ = libc.close(d);
         return;
     }
     maps[n] = .{ .lo = @intFromPtr(m.ptr), .hi = @intFromPtr(m.ptr) + m.len, .off = off, .fd = d };
@@ -55,7 +61,7 @@ pub fn remove(m: []const u8) void {
     var j: usize = 0;
     while (j < n) {
         if (maps[j].lo >= lo and maps[j].hi <= hi) {
-            _ = std.c.close(maps[j].fd);
+            _ = libc.close(maps[j].fd);
             maps[j] = maps[n - 1];
             n -= 1;
         } else j += 1;
@@ -102,7 +108,7 @@ pub fn drop(b: []const u8) void {
         };
     }
     if (fd < 0) return;
-    std.posix.madvise(@ptrFromInt(lo), hi - lo, std.posix.MADV.DONTNEED) catch return;
+    vmem.madvise(@ptrFromInt(lo), hi - lo, vmem.MADV.DONTNEED) catch return;
     _ = posix_fadvise(fd, @intCast(off), @intCast(hi - lo), 4); // DONTNEED
 }
 
@@ -155,7 +161,7 @@ pub fn advise(b: []const u8) void {
     }
     const page = std.heap.pageSize();
     const lo = std.mem.alignBackward(usize, @intFromPtr(b.ptr), page);
-    std.posix.madvise(@ptrFromInt(lo), @intFromPtr(b.ptr) + b.len - lo, std.posix.MADV.WILLNEED) catch {};
+    vmem.madvise(@ptrFromInt(lo), @intFromPtr(b.ptr) + b.len - lo, vmem.MADV.WILLNEED) catch {};
 }
 
 /// The registered file and offset behind address `p` (the fd lives with the mapping).
@@ -167,14 +173,14 @@ pub fn lookup(p: usize) ?At {
 }
 
 test "the kept descriptor closes on exec (a restart re-execs serve)" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // add keeps nothing elsewhere
-    const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    defer _ = std.c.close(fd);
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // add keeps nothing elsewhere (Windows: no exec, so no CLOEXEC)
+    const fd = libc.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    defer _ = libc.close(fd);
     const page: [*]const u8 = @ptrFromInt(std.heap.pageSize());
     const m = page[0..1];
     add(m, fd, 0);
     defer remove(m);
-    try std.testing.expect(std.c.fcntl(maps[n - 1].fd, std.c.F.GETFD) & std.posix.FD_CLOEXEC != 0);
+    try std.testing.expect(libc.fcntl(maps[n - 1].fd, libc.F.GETFD) & std.posix.FD_CLOEXEC != 0);
 }
 
 test "filemap: remove clears every entry inside the mapping (mount adds one per part)" {
@@ -193,5 +199,5 @@ test "filemap: remove clears every entry inside the mapping (mount adds one per 
     try std.testing.expectEqual(n0 + 3, n);
     remove(whole);
     try std.testing.expectEqual(n0, n); // parts 1..N-1 must not leak a slot
-    for (fds) |d| try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(d, std.c.F.GETFD)); // each dup closed
+    for (fds) |d| try std.testing.expectEqual(@as(c_int, -1), libc.fcntl(d, libc.F.GETFD)); // each dup closed
 }

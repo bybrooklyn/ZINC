@@ -1,6 +1,7 @@
 //! `zn zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
 //! weights are read through mmap or 4 MiB reads and written through one shard buffer.
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const shutdown = @import("../sys/shutdown.zig");
 const mf = @import("manifest.zig");
 const diag = @import("../engine/diag.zig");
@@ -317,7 +318,7 @@ fn dontNeed(d: []const u8) void {
     const pg = std.heap.pageSize();
     const lo = std.mem.alignForward(usize, @intFromPtr(d.ptr), pg);
     const hi = std.mem.alignBackward(usize, @intFromPtr(d.ptr) + d.len, pg);
-    if (hi > lo) std.posix.madvise(@ptrFromInt(lo), hi - lo, std.posix.MADV.DONTNEED) catch {};
+    if (hi > lo) vmem.madvise(@ptrFromInt(lo), hi - lo, vmem.MADV.DONTNEED) catch {};
 }
 
 fn exists(io: std.Io, path: []const u8) bool {

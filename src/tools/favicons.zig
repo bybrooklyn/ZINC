@@ -2,6 +2,7 @@
 //! (else /favicon.ico on its origin), fetched through web.zig like a page, sniffed,
 //! and cached one file per domain under <data>/favicons/. Never a third-party service.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const web = @import("web.zig");
 const tags = @import("tags.zig");
 const cites = @import("cites.zig");
@@ -13,8 +14,8 @@ pub const ttl_s: i64 = 30 * 24 * 60 * 60;
 pub const max_entries_default: usize = 500;
 
 pub fn nowSeconds() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.REALTIME, &ts);
     return @as(i64, @intCast(ts.sec)) + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_s);
 }
 

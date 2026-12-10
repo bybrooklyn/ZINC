@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "cuda_hal.h"
 
-#include <dlfcn.h>
+#include "sys/dl.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>

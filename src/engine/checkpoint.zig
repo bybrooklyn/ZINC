@@ -1,4 +1,5 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const diag = @import("diag.zig");
 const safetensors = @import("../pack/safetensors.zig");
 const mat_zig = @import("mat.zig");
@@ -71,7 +72,7 @@ pub const Checkpoint = struct {
     pub fn deinit(self: *Checkpoint) void {
         for (self.mappings.items) |m| {
             @import("filemap.zig").remove(m);
-            std.posix.munmap(m);
+            vmem.munmap(m);
         }
         self.arena.deinit();
         self.* = undefined;
@@ -109,9 +110,9 @@ pub const Checkpoint = struct {
         const st = try f.stat(io);
         if (st.size < 8) return Error.InvalidCheckpoint;
         const len: usize = @intCast(st.size);
-        last_stat = .{ st.size, @bitCast(@as(i64, @truncate(st.mtime.nanoseconds))), st.inode };
-        const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
-        errdefer std.posix.munmap(m);
+        last_stat = .{ st.size, @bitCast(@as(i64, @truncate(st.mtime.nanoseconds))), @as(u64, @bitCast(st.inode)) };
+        const m = try vmem.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+        errdefer vmem.munmap(m);
         try self.mappings.append(self.arena.allocator(), m);
         @import("filemap.zig").add(m, f.handle, 0);
         self.file_bytes += len;

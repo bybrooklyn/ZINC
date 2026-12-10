@@ -1,6 +1,7 @@
 //! `zn chat` as a client of a running `zn serve`: each turn is one streamed OpenAI chat
 //! request with the whole conversation, so the server's slots and prefix cache apply.
 const std = @import("std");
+const libc = @import("../../sys/pc.zig").c;
 const hc = @import("../hclient.zig");
 const sampler = @import("../../tok/sampler.zig");
 const turn = @import("turn.zig");
@@ -98,7 +99,7 @@ pub const Remote = struct {
         const a = arena_state.allocator();
         r.err_msg = "";
         const fd = hc.connect(r.port, 600) orelse return r.fail("the server stopped answering", .{});
-        defer _ = std.c.close(fd);
+        defer _ = libc.close(fd);
         try hc.send(a, fd, "POST", r.port, "/v1/chat/completions", r.key, try r.body(a, convo));
         var s: Stream = .{ .r = r, .sink = sink, .a = a };
         errdefer s.out.deinit(r.gpa);
@@ -127,7 +128,7 @@ const Stream = struct {
     head: bool = false,
     status: u16 = 0,
 
-    fn run(s: *Stream, fd: std.c.fd_t) !void {
+    fn run(s: *Stream, fd: libc.fd_t) !void {
         var pending: std.ArrayList(u8) = .empty;
         var buf: [8192]u8 = undefined;
         while (true) {
@@ -135,9 +136,9 @@ const Stream = struct {
                 s.stats.interrupted = true;
                 return;
             }
-            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-            if (std.c.poll(&pfd, 1, 100) == 0) continue;
-            const n = std.c.read(fd, &buf, buf.len);
+            var pfd = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+            if (libc.poll(&pfd, 1, 100) == 0) continue;
+            const n = libc.read(fd, &buf, buf.len);
             if (n <= 0) break;
             try pending.appendSlice(s.a, buf[0..@intCast(n)]);
             if (!s.head) {

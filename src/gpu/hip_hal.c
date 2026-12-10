@@ -4,11 +4,15 @@
 // RDNA (wave32) only. Not run on a real AMD GPU yet (docs/37).
 #include "cuda_hal.h"
 
-#include <dlfcn.h>
+#include "sys/dl.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define mkdir(p, m) _mkdir(p)
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>

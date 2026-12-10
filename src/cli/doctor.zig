@@ -1,6 +1,7 @@
 //! `zn doctor [--model DIR] [--experts FILE] [--deep]`: checks the machine and the files,
 //! says how to fix each problem, exits 2 when something blocks running.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const chk = @import("doctor_check.zig");
 const fsinfo = @import("fsinfo.zig");
@@ -56,7 +57,7 @@ fn size(io: std.Io, path: []const u8) ?u64 {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const p = try setup.Paths.init(a, data);
     var model_dir = p.model;
@@ -76,7 +77,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
             return @backingInt(config.ExitCode.usage);
         }
     }
-    var r: Report = .{ .out = out, .color = std.c.isatty(1) != 0 };
+    var r: Report = .{ .out = out, .color = libc.isatty(1) != 0 };
     var pf: preflight.Result = .{};
     preflight.probeBasic(io, &pf);
 
@@ -101,7 +102,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
         try r.line(.info, "run_code", "the code tool is off on macOS: its sandbox is bubblewrap, which is Linux only", .{});
     } else if (sandbox.check(a, io)) |why| {
         try r.line(.warn, "run_code", "{s}: the code tool is off", .{why});
-        try r.fix("install bubblewrap (pacman -S bubblewrap, apt install bubblewrap) and allow user namespaces", .{});
+        if (@import("builtin").os.tag == .windows)
+            try r.fix("run_code has no sandbox on Windows yet; the other tools work", .{})
+        else
+            try r.fix("install bubblewrap (pacman -S bubblewrap, apt install bubblewrap) and allow user namespaces", .{});
     } else try r.line(.ok, "run_code", "bubblewrap sandbox works (no network, workspace only)", .{});
 
     try out.print("\n{d} blocking, {d} warnings\n", .{ r.blocks, r.warns });
@@ -159,7 +163,7 @@ fn gpu(r: *Report, pf: *const preflight.Result) !void {
     if (!pf.cuda.gpu_available) {
         if (vk) return;
         try r.line(.warn, "GPU", "no CUDA or Vulkan GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
-        try r.fix("an NVIDIA GPU with compute 6.1+ and its driver (libcuda.so.1), or an AMD or Intel GPU with a Vulkan 1.2 driver, speeds up decode and prefill", .{});
+        try r.fix("an NVIDIA GPU with compute 6.1+ and its driver ({s}), or an AMD or Intel GPU with a Vulkan 1.2 driver, speeds up decode and prefill", .{if (@import("builtin").os.tag == .windows) "nvcuda.dll" else "libcuda.so.1"});
         return;
     }
     const cc = pf.cuda.cc_major * 10 + pf.cuda.cc_minor;
@@ -326,7 +330,8 @@ test "audit-ram: a 16 GB box (MemTotal ~15.5 GiB) is not blocked" {
 
 /// The login name: USER, else the password entry of our uid.
 fn userName() []const u8 {
-    if (std.c.getenv("USER")) |u| return std.mem.span(u);
-    const pw = std.c.getpwuid(std.c.getuid()) orelse return "you";
+    if (libc.getenv("USER")) |u| return std.mem.span(u);
+    if (@import("builtin").os.tag == .windows) return std.mem.span(libc.getenv("USERNAME") orelse return "you");
+    const pw = libc.getpwuid(libc.getuid()) orelse return "you";
     return std.mem.span(pw.name orelse return "you");
 }

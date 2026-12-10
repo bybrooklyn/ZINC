@@ -1,5 +1,6 @@
 //! Request framing limits and static-UI paths against hostile input.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const fuzz = @import("../fuzz.zig");
 const http = @import("http.zig");
 const static_ui = @import("static_ui.zig");
@@ -55,16 +56,16 @@ test "headers past 64 KiB are 431, ended or not; many small headers under it pas
 
 test "a body that stops short of Content-Length gets 408 at the deadline" {
     try http.ignoreSigpipe(null);
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     const req = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n{\"messages\":";
-    try std.testing.expectEqual(@as(isize, req.len), std.c.write(fds[1], req, req.len));
+    try std.testing.expectEqual(@as(isize, req.len), libc.write(fds[1], req, req.len));
     const t0 = std.Io.Clock.awake.now(std.testing.io);
     http.connection(std.testing.allocator, .{ .read_timeout_ms = 300 }, fds[0]); // closes fds[0]
     const ms = t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds();
     var buf: [64]u8 = undefined;
-    const n = std.c.read(fds[1], &buf, buf.len);
+    const n = libc.read(fds[1], &buf, buf.len);
     try std.testing.expect(n > 0);
     try std.testing.expectEqualStrings("408", status(buf[0..@intCast(n)]));
     try std.testing.expect(ms >= 250 and ms < 5000);
@@ -109,6 +110,7 @@ fn uiOne(c: UiCtx, a: std.mem.Allocator, in: []const u8) !void {
 }
 
 test "fuzz: --ui DIR never serves a file outside it (symlinks, encodings, NULs)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: symlinks need privilege
     const io = std.testing.io;
     try http.ignoreSigpipe(null);
     var tmp = std.testing.tmpDir(.{});
@@ -121,9 +123,9 @@ test "fuzz: --ui DIR never serves a file outside it (symlinks, encodings, NULs)"
     try root.writeFile(io, .{ .sub_path = "index.html", .data = "<head></head>index" });
     try root.writeFile(io, .{ .sub_path = "_app/a.js", .data = "js" });
     try root.writeFile(io, .{ .sub_path = ".env", .data = "SECRET-dotfile" });
-    _ = std.c.symlinkat("../secret.txt", root.handle, "link.txt");
-    _ = std.c.symlinkat("..", root.handle, "up");
-    _ = std.c.symlinkat("/etc", root.handle, "etc");
+    _ = libc.symlinkat("../secret.txt", root.handle, "link.txt");
+    _ = libc.symlinkat("..", root.handle, "up");
+    _ = libc.symlinkat("/etc", root.handle, "etc");
     { // positive control: the invariant is not passing on 404s alone
         const r = try hf.exchange(std.testing.allocator, .{ .io = io, .ui_dir = root }, "GET /_app/a.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
         defer std.testing.allocator.free(r);

@@ -1,5 +1,6 @@
 //! `zn service install|uninstall|status|print`: `zn serve` as a systemd user service.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const resid = @import("../sys/resid.zig");
 
@@ -71,10 +72,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         try out.flush();
         return bad;
     }
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
+    const n = libc.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
     // the port zn serve would take (ZINC_PORT, config.json), so zn chat/status find it
     var o: Opts = .{ .exe = if (n > 0) exe_buf[0..@intCast(n)] else "zn", .port = @import("running.zig").servePort(io, a, home), .env_file = try std.fmt.allocPrint(a, "{s}/serve.env", .{data}) };
     var start = true;
@@ -90,7 +91,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         const v = args[i];
         if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch return bad else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch return bad else return bad;
     }
-    const cfg_home = if (std.c.getenv("XDG_CONFIG_HOME")) |x| std.mem.span(x) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
+    const cfg_home = if (libc.getenv("XDG_CONFIG_HOME")) |x| std.mem.span(x) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
     const dir = try std.fmt.allocPrint(a, "{s}/systemd/user", .{cfg_home});
     const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, unit_name });
     const cmd = args[0];
@@ -127,7 +128,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
 
 /// User services stop at logout and start at login unless lingering is on.
 fn lingerHint(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !void {
-    const user = std.mem.span(std.c.getenv("USER") orelse return);
+    const user = std.mem.span(libc.getenv("USER") orelse return);
     const p = try std.fmt.allocPrint(a, "/var/lib/systemd/linger/{s}", .{user});
     if (std.Io.Dir.cwd().access(io, p, .{})) |_| return else |_| {}
     try out.print("  to start at boot without logging in:  loginctl enable-linger {s}\n", .{user});

@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("zinc").libc;
 const zinc = @import("zinc");
 
 /// The terminal goes back to normal even on a panic.
@@ -16,6 +17,7 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn run(init: std.process.Init) !u8 {
     zinc.child.dieWithParent(); // started by another zn (sys/child.zig)
+    zinc.sys_pc.initConsole();
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;
@@ -28,7 +30,7 @@ fn run(init: std.process.Init) !u8 {
     var err_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
     const stderr = &err_w.interface;
 
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     if (args.len < 2) {
         try zinc.ctl.commands(io, arena, home, stdout);
         return 0;

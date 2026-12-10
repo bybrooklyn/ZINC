@@ -3,6 +3,7 @@
 //! ladder. It changes memory only between requests: it holds the gate that serve's
 //! requests take (Slots.hook), and never blocks on it.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const ladder = @import("ladder.zig");
 const sample = @import("sample.zig");
 const prio = @import("prio.zig");
@@ -71,7 +72,7 @@ pub const Governor = struct {
     rungs: [4]Rung = undefined,
     reader: sample.Reader,
     prev: ?sample.Reading = null,
-    psi_fd: ?std.posix.fd_t = null,
+    psi_fd: ?libc.fd_t = null,
     xl: ?XLock = null,
     gate: std.atomic.Value(u32) = .init(0), // requests in flight, or gov_held: the governor
     level: std.atomic.Value(u8) = .init(0),
@@ -106,7 +107,7 @@ pub const Governor = struct {
             g.cfg.green = @import("../engine/ram_budget.zig").ladder_target;
         }
         if (o.experts) |e| g.xl = .{ .bytes = e, .cg = o.floor_cg, .floor = o.floor };
-        if (std.c.getenv("ZINC_GOV_IDLE_MIN")) |v| if (std.fmt.parseInt(u64, std.mem.span(v), 10)) |m| {
+        if (libc.getenv("ZINC_GOV_IDLE_MIN")) |v| if (std.fmt.parseInt(u64, std.mem.span(v), 10)) |m| {
             g.cfg.idle_unlock_ms = m * 60_000;
         } else |_| {};
         g.idle_since.store(nowMs(), .monotonic);
@@ -128,7 +129,7 @@ pub const Governor = struct {
 
     pub fn deinit(g: *Governor) void {
         g.halt();
-        if (g.psi_fd) |fd| _ = std.c.close(fd);
+        if (g.psi_fd) |fd| _ = libc.close(fd);
         if (g.xl) |*x| x.deinit();
     }
 
@@ -221,19 +222,20 @@ pub const Governor = struct {
 
     /// Sleep a period, or less if the PSI trigger fires; whether it fired.
     fn wait(g: *Governor) bool {
+        if (@import("builtin").os.tag == .windows) return @import("../sys/win_mem.zig").waitLow(if (g.o.vram_adapt != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms);
         // -1 fds are skipped; a Ctrl+C wakes it through the self-pipe. Slice the
         // sleep (20 ms) so halt()/stop is seen promptly even before install() wrote
         // the pipe... (the pipe byte also wakes us, but only if fd() >= 0).
-        var pfd = [_]std.posix.pollfd{
-            .{ .fd = g.psi_fd orelse -1, .events = std.posix.POLL.PRI, .revents = 0 },
-            .{ .fd = shutdown.fd(), .events = std.posix.POLL.IN, .revents = 0 },
+        var pfd = [_]libc.pollfd{
+            .{ .fd = g.psi_fd orelse -1, .events = libc.POLL.PRI, .revents = 0 },
+            .{ .fd = shutdown.fd(), .events = libc.POLL.IN, .revents = 0 },
         };
         const ms = if (g.o.vram_adapt != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms;
         var left: i32 = @intCast(ms);
         while (left > 0) {
             const slice = @min(left, 20);
-            const n = std.posix.poll(&pfd, slice) catch 0;
-            if (n > 0) return pfd[0].revents & std.posix.POLL.PRI != 0;
+            const n = libc.poll(&pfd, 2, slice);
+            if (n > 0) return pfd[0].revents & libc.POLL.PRI != 0;
             if (g.stop.load(.acquire) or shutdown.requested()) return false;
             left -= slice;
         }
@@ -327,20 +329,21 @@ pub const Governor = struct {
 };
 
 /// A PSI trigger: 500 ms stalled in a 2 s window (a 1 s window needs privilege). Null if refused.
-fn armTrigger() ?std.posix.fd_t {
-    const fd = std.c.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }); // CLOEXEC: not into tool sandboxes
+fn armTrigger() ?libc.fd_t {
+    if (@import("builtin").os.tag == .windows) return null; // wait() uses a memory resource notification
+    const fd = libc.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }); // CLOEXEC: not into tool sandboxes
     if (fd < 0) return null;
     const t = "some 500000 2000000";
-    if (std.c.write(fd, t, t.len + 1) < 0) {
-        _ = std.c.close(fd);
+    if (libc.write(fd, t, t.len + 1) < 0) {
+        _ = libc.close(fd);
         return null;
     }
     return fd;
 }
 
 pub fn nowMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 

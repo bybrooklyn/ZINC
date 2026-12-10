@@ -1,12 +1,12 @@
 //! `zn serve` on the tiny model in a forked child: SIGINT mid-stream ends the stream cleanly
 //! and the process exits 0 within a second or two.
 const std = @import("std");
-const c = std.c;
+const c = @import("../sys/pc.zig").c;
 const serve = @import("serve.zig");
 const testdata = @import("../engine/testdata.zig");
 const waitExit = @import("../sys/shutdown_test.zig").waitExit;
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+const setenv = @import("../sys/pc.zig").setenv;
 
 /// Busy loops for the brief load window around SIGINT (see below; own threads, always joined).
 fn spin(stop: *std.atomic.Value(bool)) void {
@@ -88,6 +88,7 @@ pub fn child(home: [:0]const u8, model: []const u8, port: u16, log: [:0]const u8
 }
 
 test "serve: SIGINT mid-stream ends the stream cleanly and exits 0 quickly" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

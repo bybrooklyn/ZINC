@@ -1,6 +1,7 @@
 //! The workspace side of the sandbox: per-conversation dirs and the files a run made or changed.
 //! Only regular files are reported, opened without following symlinks.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const File = struct {
     name: []u8, // relative to the workspace
@@ -27,7 +28,8 @@ pub fn workspaceDir(a: std.mem.Allocator, io: std.Io, base: []const u8, conversa
 
 /// A regular file opened without following symlinks (or blocking on FIFOs), or null.
 fn openRegular(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) ?std.Io.File {
-    const fd = std.c.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
+    if (@import("builtin").os.tag == .windows) return null; // no openat; the sandbox is off there
+    const fd = libc.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
     if (fd < 0) return null;
     const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     const st = f.stat(io) catch {
@@ -69,7 +71,7 @@ pub fn snapshotCut(ar: std.mem.Allocator, io: std.Io, root: []const u8, cut: *bo
         const f = openRegular(io, e.dir, e.basename) orelse continue;
         defer f.close(io);
         const st = f.stat(io) catch continue;
-        try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = st.inode });
+        try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = @bitCast(st.inode) });
     }
     return s;
 }

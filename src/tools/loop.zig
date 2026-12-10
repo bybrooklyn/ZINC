@@ -4,6 +4,7 @@
 //! is a prefix and nothing is prefilled twice. Calls to the client's own tools end the
 //! turn and go back to it.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const bpe = @import("../tok/bpe.zig");
 const tool_call = @import("../server/tool_call.zig");
 const tool = @import("tool.zig");
@@ -383,8 +384,8 @@ fn offered(tools: ?Value, name: []const u8) bool {
 }
 
 fn nowMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 

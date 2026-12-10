@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const pool = @import("../gpu/pool.zig");
 const preflight = @import("../preflight.zig");
@@ -282,7 +283,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     const yn = ask.line(&yn_buf);
     cfg.ascii_only = yn.len > 0 and (yn[0] == 'y' or yn[0] == 'Y');
 
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     // model files, memory, context and agents
     const data_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     defer alloc.free(data_dir);

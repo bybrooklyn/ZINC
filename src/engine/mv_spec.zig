@@ -2,6 +2,7 @@
 //! from `zn tune`'s file for this GPU, driver and PTX if there is one, else the T that
 //! matches the generic kernels bit for bit. ZINC_SPEC=0: the generic kernels only.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 
 /// q6q8: q6g weights (gpu.quantRowQ6G) x int8 activations; its T and shapes are q8q8's.
@@ -125,9 +126,9 @@ pub fn path(buf: []u8, home: []const u8, dir: []const u8, gpu: []const u8, ptx: 
 var drv_buf: [256]u8 = undefined;
 /// /proc/driver/nvidia/version's first line ("" without it).
 fn driver() []const u8 {
-    const f = std.c.fopen("/proc/driver/nvidia/version", "r") orelse return "";
-    defer _ = std.c.fclose(f);
-    const n = std.c.fread(&drv_buf, 1, drv_buf.len, f);
+    const f = libc.fopen("/proc/driver/nvidia/version", "r") orelse return "";
+    defer _ = libc.fclose(f);
+    const n = libc.fread(&drv_buf, 1, drv_buf.len, f);
     const s = drv_buf[0..n];
     return s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len];
 }

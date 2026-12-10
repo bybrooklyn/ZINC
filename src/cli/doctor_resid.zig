@@ -1,6 +1,7 @@
 //! `zn doctor`: how serve and chat will keep the experts in RAM (sys/resid.zig), and the
 //! optional root-only changes that would do better than a copy.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const resid = @import("../sys/resid.zig");
 const cgroup = @import("../sys/cgroup.zig");
 const psi = @import("../gov/psi.zig");
@@ -14,7 +15,7 @@ pub fn check(r: anytype, meminfo: []const u8, user: []const u8) !void {
     const g = cgroup.Cg.self("");
     if (g) |*c| {
         resid.here(c, &f);
-        f.scope_floor = resid.scopeFloor(c, std.c.getuid());
+        f.scope_floor = resid.scopeFloor(c, libc.getuid());
     }
     if (psi.meminfo(meminfo)) |m| f.copy = file + placement.copy_margin <= m.avail + @min(m.swap_free, m.total / 8);
     const gb = @as(f64, @floatFromInt(need)) / (1 << 30);
@@ -28,22 +29,23 @@ pub fn check(r: anytype, meminfo: []const u8, user: []const u8) !void {
             try r.fix("close heavy apps (the copy needs the experts + 2 GiB free, counting some swap)", .{});
         },
     }
+    if (@import("builtin").os.tag == .windows) return r.fix("ZINC_MLOCK=1 locks them instead (VirtualLock; needs the RAM free)", .{});
     try r.line(.info, "optional", "with root, either of these keeps the experts without a copy:", .{});
     try r.fix("{s} - memlock 16777216   in /etc/security/limits.conf, then log in again (mlock)", .{user});
     if (g) |*c| {
         var b: [256]u8 = undefined;
-        const short = resid.shortLevels(c, std.c.getuid(), need, &b);
+        const short = resid.shortLevels(c, libc.getuid(), need, &b);
         if (short.len > 0) try r.fix("systemctl set-property <unit> MemoryMin={d:.0}G for: {s} (app.slice with systemctl --user); zn then uses a cgroup floor", .{ gb, short });
     }
 }
 
 fn onPath(name: []const u8) bool {
-    const path = std.mem.span(std.c.getenv("PATH") orelse return false);
+    const path = std.mem.span(libc.getenv("PATH") orelse return false);
     var it = std.mem.tokenizeScalar(u8, path, ':');
     var b: [std.fs.max_path_bytes]u8 = undefined;
     while (it.next()) |d| {
         const p = std.fmt.bufPrintSentinel(&b, "{s}/{s}", .{ d, name }, 0) catch continue;
-        if (std.c.access(p, 1) == 0) return true; // X_OK
+        if (libc.access(p, 1) == 0) return true; // X_OK
     }
     return false;
 }

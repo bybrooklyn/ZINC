@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Vocab = @import("../tok/grammar_vocab.zig").Vocab;
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -76,7 +77,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
     var ui_path: ?[]const u8 = null;
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     var port: u16 = @import("running.zig").servePort(io, arena, home); // ZINC_PORT, config.json
     var threads: usize = @import("../sys/os.zig").defaultThreads();
     var ctx: usize = 1 << 20;
@@ -99,7 +100,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var conv_gb: ?u64 = null; // unset: a tenth of the disk's free space (conv_store.autoBudget)
     var conv_idle_min: u64 = conv_setup.default_idle_min;
     var compact_at: ?usize = null; // --compact-at: tokens; 0 off
-    var api_key: ?[]const u8 = if (std.c.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
+    var api_key: ?[]const u8 = if (libc.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -169,7 +170,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     engine.placement.ram_free = slots.knownRam(io);
     if (saved.ram_mib > 0) engine.placement.ram_free = @min(engine.placement.ram_free orelse std.math.maxInt(u64), saved.ram_mib << 20);
     vram_cap = saved.vram_mib << 20;
-    if (std.c.getenv("ZINC_PLAN_DRY") != null) {
+    if (libc.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, stdout);
         return 0;
     }
@@ -239,7 +240,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var settings: slots.Settings = .{ .pool = pool, .max_context = ctx };
     // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
     // (ZINC_SPEC_TREE=1 with --mtp: lookup as a second branch beside MTP's, when greedy)
-    if (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null) settings.lookup_depth = lookup_depth;
+    if (mtp_path == null or libc.getenv("ZINC_SPEC_TREE") != null) settings.lookup_depth = lookup_depth;
     // --mtp FILE: the MTP head drafts instead, --spec N tokens a round (default 2)
     var mtp: @import("gen.zig").Mtp = .{};
     defer mtp.deinit(gpa);
@@ -259,7 +260,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (settings.conv) |cv| try out.print("zn serve: saved conversations and spilled prefixes: {d} GB budget ({s}, {s})\n", .{ cv.budget >> 30, cv.dir, if (cv.auto) "10% of the disk's free space, 2-20 GB" else "--conv-budget" });
     settings.gpu = gpu;
     // adaptive VRAM (docs/26 §11): a cache with no slots yet still made, to grow later
-    const adapt_on = gpu != null and !(if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
+    const adapt_on = gpu != null and !(if (libc.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
     engine.xcache.keep_empty = adapt_on;
     @import("../engine/xfreq.zig").variant = variant; // the last session's counts seed the cache
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
@@ -305,7 +306,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, free_ram);
     // shared prompt prefixes: a quarter of that, at least an agent's system prompt and tools
     const prefix_budget = @max(budget / 4, slots.perConversation(&model, @min(ctx, 32768)));
-    const serial = std.c.getenv("ZINC_SERIAL") != null;
+    const serial = libc.getenv("ZINC_SERIAL") != null;
     var prefixes = PrefixCache.init(gpa, prefix_budget); // ZINC_SERIAL's (the scheduler has one)
     defer prefixes.deinit();
     settings.turn = tok.special_to_id.get("<|im_start|>");
@@ -371,7 +372,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
     try shutdown.install();
     // the governor after the self-pipe exists: its poll only wakes on a Ctrl+C through it
-    const gov_off = if (std.c.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    const gov_off = if (libc.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     if (!gov_off) g.start();
     if (g.thread != null) sessions.hook = g.hook();
     // the scheduler after the hook: its thread may take a slot the moment it runs
@@ -459,7 +460,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // the warmed system prompt to disk, after the conversations (saving one that extends it
     // would supersede the file): a restart reads it back instead of prefilling
     if (sched) |s| s.cache.spillPinned() else prefixes.spillPinned();
-    _ = std.c.unlink(pid_file); // ours: only reached after a successful bind
+    _ = libc.unlink(pid_file); // ours: only reached after a successful bind
     if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
         try out.writeAll("zn serve: restarting\n");
         try out.flush();
@@ -494,7 +495,8 @@ fn reexec() void {
     var fba = std.heap.FixedBufferAllocator.init(&mem);
     const argv = restartArgv(fba.allocator(), cmd) catch return;
     var eb: [std.fs.max_path_bytes]u8 = undefined;
-    _ = std.c.execve(if (os.darwin) (os.selfExe(&eb) orelse return).ptr else "/proc/self/exe", argv.ptr, @ptrCast(std.c.environ));
+    if (os.windows) return; // serve --restart re-execs itself (not on Windows: no exec)
+    _ = libc.execve(if (os.darwin) (os.selfExe(&eb) orelse return).ptr else "/proc/self/exe", argv.ptr, @ptrCast(libc.environ));
 }
 
 /// NUL-separated argv without --host, --ctx, --experts and --mtp (and their values).

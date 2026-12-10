@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const tc = @import("trunk_cache.zig");
 const model_zig = @import("model.zig");
@@ -166,7 +167,7 @@ test "trunk cache: matrices outside the checkpoint's files are converted, not ca
 
 // ZINC_BENCH_STARTUP=1: convert vs cached-read speed on a 256 MiB bf16 matrix.
 test "trunk cache: conversion and cached-read speed (ZINC_BENCH_STARTUP=1)" {
-    if (std.c.getenv("ZINC_BENCH_STARTUP") == null) return error.SkipZigTest;
+    if (libc.getenv("ZINC_BENCH_STARTUP") == null) return error.SkipZigTest;
     const a = testing.allocator;
     const rows = 32768;
     const cols = 4096;

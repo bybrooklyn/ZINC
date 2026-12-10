@@ -5,7 +5,9 @@
 //! arms it. Bytes are written only while a watchdog runs (or from a real signal): an
 //! in-process test's request()/wake() leaves nothing behind in `fd()`'s pipe.
 const std = @import("std");
-const c = std.c;
+const c = @import("pc.zig").c;
+const win = @import("builtin").os.tag == .windows;
+const con = @import("win_con.zig");
 
 var count: std.atomic.Value(u32) = .init(0);
 var pipe_fds: [2]c.fd_t = .{ -1, -1 };
@@ -72,7 +74,7 @@ pub fn reset() void {
     drain(wd_fds[0]);
 }
 
-fn onSignal(_: c.SIG) callconv(.c) void {
+fn onSignal(_: if (win) c.SIGNAL else c.SIG) callconv(.c) void {
     no_watchdog.store(false, .seq_cst); // a real signal re-arms the watchdog
     if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
     if (pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
@@ -146,6 +148,10 @@ fn openPipe() !void {
 }
 
 fn openOne(fds: *[2]c.fd_t) !void {
+    if (win) { // a loopback socket pair: WSAPoll takes sockets only
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pipe_fds) != 0) return error.PipeFailed;
+        return;
+    }
     if (@import("builtin").os.tag == .linux) {
         if (c.pipe2(fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
         return;
@@ -170,6 +176,11 @@ pub fn active() bool {
 var handled = false;
 
 fn setHandler(h: ?c.Sigaction.handler_fn) void {
+    if (win) {
+        con.onCtrl(if (h != null) onCtrl else null, watchdog_ms + 1000);
+        handled = h != null;
+        return;
+    }
     const act: c.Sigaction = .{
         .handler = .{ .handler = h orelse c.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -184,6 +195,10 @@ fn drain(rfd: c.fd_t) void {
     if (rfd < 0) return;
     var buf: [256]u8 = undefined;
     while (c.read(rfd, &buf, buf.len) > 0) {}
+}
+
+fn onCtrl() void {
+    onSignal(.INT);
 }
 
 fn watch() void {
@@ -238,9 +253,11 @@ pub fn temp(path: ?[]const u8) void {
 
 // the terminal's settings before raw mode, put back on every exit
 var term_fd: std.atomic.Value(c.fd_t) = .init(-1);
-var term_saved: std.posix.termios = undefined;
+var term_saved: TermState = undefined;
+/// The terminal settings raw mode replaces: termios, or the console input mode.
+pub const TermState = if (win) u32 else std.posix.termios;
 
-pub fn trackTerm(tfd: c.fd_t, saved: std.posix.termios) void {
+pub fn trackTerm(tfd: c.fd_t, saved: TermState) void {
     term_saved = saved;
     term_fd.store(tfd, .release);
 }
@@ -252,7 +269,7 @@ pub fn restoreTerm() void {
     if (tfd < 0) return;
     const off = "\x1b[?2004l\x1b[?25h";
     _ = c.write(tfd, off, off.len);
-    tcset(tfd, term_saved) catch {};
+    if (win) _ = con.setMode(tfd, term_saved) else tcset(tfd, term_saved) catch {};
 }
 
 const linux = @import("builtin").os.tag == .linux;
@@ -272,6 +289,7 @@ pub fn tcset(h: c.fd_t, t: std.posix.termios) !void {
 }
 
 test "restoreTerm shows the cursor again" {
+    if (win) return error.SkipZigTest; // pipes are sockets on Windows; no termios
     var p: [2]c.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), c.pipe(&p));
     defer _ = c.close(p[0]);

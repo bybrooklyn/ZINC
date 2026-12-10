@@ -3,9 +3,11 @@
 //! systemd user scope (when there is a user manager), a seccomp filter (seccomp.zig), a
 //! workspace quota, and a wall clock that kills the whole pid namespace.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const ws = @import("sandbox_files.zig");
 const seccomp = @import("seccomp.zig");
 const linux = std.os.linux;
+const win = @import("builtin").os.tag == .windows;
 
 pub const File = ws.File;
 pub const workspaceDir = ws.workspaceDir;
@@ -61,11 +63,18 @@ pub const Result = struct {
     }
 };
 
-pub const missing_hint = "run_code needs bubblewrap (bwrap) and prlimit: install the bubblewrap package; `zn doctor` checks it";
+pub const missing_hint = if (win) win_hint else "run_code needs bubblewrap (bwrap) and prlimit: install the bubblewrap package; `zn doctor` checks it";
+
+/// Windows has no bwrap/seccomp here, and a Job Object alone confines no files or network:
+/// run_code stays off rather than run unsandboxed (docs/34-windows.md).
+fn noSandbox() anyerror {
+    return error.BwrapMissing;
+}
+const win_hint = "run_code is off on Windows: there is no sandbox for it yet (see docs/34-windows.md)";
 
 /// The absolute path of `name` on PATH, or null.
 pub fn which(a: std.mem.Allocator, io: std.Io, name: []const u8) ?[]u8 {
-    const path = std.mem.span(std.c.getenv("PATH") orelse "/usr/bin:/bin");
+    const path = std.mem.span(libc.getenv("PATH") orelse "/usr/bin:/bin");
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |d| {
         const p = std.fs.path.join(a, &.{ d, name }) catch return null;
@@ -76,11 +85,12 @@ pub fn which(a: std.mem.Allocator, io: std.Io, name: []const u8) ?[]u8 {
 
 /// Null when sandboxing works here, else why not (for `zn doctor` and test skips).
 pub fn check(a: std.mem.Allocator, io: std.Io) ?[]const u8 {
+    if (win) return "no sandbox on Windows";
     var tmp_buf: [64]u8 = undefined;
     var rnd: [8]u8 = undefined;
     io.random(&rnd);
     const dir = std.fmt.bufPrint(&tmp_buf, "/tmp/zinc-sbx-{x}", .{rnd}) catch unreachable;
-    std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700)) catch return "cannot create a temp workspace";
+    std.Io.Dir.cwd().createDir(io, dir, if (win) .default_dir else .fromMode(0o700)) catch return "cannot create a temp workspace";
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
     var r = run(a, io, .{ .workspace = dir, .language = .bash, .code = "true", .limits = .{ .wall_ms = 10_000 } }) catch |e| return switch (e) {
         error.BwrapMissing => "bwrap or prlimit not found",
@@ -95,6 +105,7 @@ fn now(io: std.Io) i64 {
 }
 
 pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
+    if (win) return noSandbox(); // missing_hint says why
     const t0 = now(io);
     const bwrap = which(a, io, "bwrap") orelse return error.BwrapMissing;
     defer a.free(bwrap);
@@ -115,10 +126,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     // The script: a private host temp file, bound read-only outside /work.
     var rnd: [8]u8 = undefined;
     io.random(&rnd);
-    const tmpdir = std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp");
+    const tmpdir = std.mem.span(libc.getenv("TMPDIR") orelse "/tmp");
     const code_path = try std.fmt.allocPrint(ar, "{s}/zinc-code-{x}", .{ tmpdir, rnd });
     {
-        const f = try std.Io.Dir.cwd().createFile(io, code_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        const f = try std.Io.Dir.cwd().createFile(io, code_path, .{ .exclusive = true, .permissions = if (win) .default_file else .fromMode(0o600) });
         defer f.close(io);
         try f.writeStreamingAll(io, o.code);
     }
@@ -126,7 +137,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
 
     const filter = try seccomp.memfd(ar);
     defer if (filter >= 0) {
-        _ = std.c.close(filter);
+        _ = libc.close(filter);
     };
     const scope = scoped(a, io);
     var argv: std.ArrayList([]const u8) = .empty;
@@ -137,7 +148,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     var env = std.process.Environ.Map.init(ar);
     try env.put("PATH", "/usr/bin:/bin");
     if (scope) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
-        if (std.c.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
+        if (libc.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
     // the filter memfd is CLOEXEC; only bwrap gets it
     const pass: []const std.Io.File = if (filter >= 0) &.{.{ .handle = filter, .flags = .{ .nonblocking = false } }} else &.{};
     var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .inherit_files = pass });
@@ -197,7 +208,7 @@ pub fn scoped(a: std.mem.Allocator, io: std.Io) bool {
 }
 
 fn probeScope(a: std.mem.Allocator, io: std.Io) bool {
-    if (std.c.getenv("XDG_RUNTIME_DIR") == null) return false;
+    if (libc.getenv("XDG_RUNTIME_DIR") == null) return false;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ar = arena.allocator();
@@ -228,7 +239,7 @@ fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work
     // /bin, /lib... are symlinks into /usr on merged systems, real dirs elsewhere.
     for ([_][]const u8{ "/bin", "/sbin", "/lib", "/lib64", "/lib32" }) |p| {
         var buf: [256]u8 = undefined;
-        const n = std.c.readlink(try ar.dupeSentinel(u8, p, 0), &buf, buf.len);
+        const n = libc.readlink(try ar.dupeSentinel(u8, p, 0), &buf, buf.len);
         if (n > 0) {
             try v.appendSlice(ar, &.{ "--symlink", try ar.dupe(u8, buf[0..@intCast(n)]), p });
         } else try v.appendSlice(ar, &.{ "--ro-bind-try", p, p });
@@ -252,13 +263,14 @@ fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work
 /// (quota_hit). A run that starts over quota already has RLIMIT_FSIZE 0 (no writes), so it may still
 /// delete: killing it at the first check made deleting racy (2026-12-09 flake).
 fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.ArrayList(u8), err: *std.ArrayList(u8), truncated: *bool, deadline: i64, cap: usize, work: []const u8, quota: u64, start_used: u64, quota_hit: *bool) !bool {
-    const pid = child.id.?;
+    if (win) return true; // no pidfd, no poll on pipes; the sandbox never runs here
+    const pid = @as(libc.pid_t, @intCast(child.id.?));
     const rc = linux.pidfd_open(pid, 0);
     const pidfd: i32 = if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
     defer if (pidfd >= 0) {
-        _ = std.c.close(pidfd);
+        _ = libc.close(pidfd);
     };
-    var fds = [3]std.c.pollfd{
+    var fds = [3]libc.pollfd{
         .{ .fd = child.stdout.?.handle, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = child.stderr.?.handle, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 },
@@ -269,7 +281,7 @@ fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.A
     while (fds[0].fd >= 0 or fds[1].fd >= 0 or !exited) {
         const left = deadline - now(io);
         if (left <= 0) return true;
-        if (std.c.poll(&fds, fds.len, @intCast(@min(left, 50))) < 0) continue;
+        if (libc.poll(&fds, fds.len, @intCast(@min(left, 50))) < 0) continue;
         // quota enforcement mid-run: walk the workspace without failing the pump on errors
         if (now(io) >= next_check) {
             next_check = now(io) + 50;
@@ -288,7 +300,7 @@ fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.A
         }
         for (fds[0..2], [2]*std.ArrayList(u8){ out, err }) |*p, list| {
             if (p.fd < 0 or p.revents == 0) continue;
-            const n = std.c.read(p.fd, &buf, buf.len);
+            const n = libc.read(p.fd, &buf, buf.len);
             if (n <= 0) {
                 p.fd = -1;
                 continue;

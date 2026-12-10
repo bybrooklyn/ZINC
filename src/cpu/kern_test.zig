@@ -1,5 +1,6 @@
 //! Every kernel table this CPU runs against the scalar oracles, bit for bit.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const t = std.testing;
 const kern = @import("kern.zig");
 const xmat = @import("../engine/xmat.zig");
@@ -162,10 +163,18 @@ test "the active table is one this CPU has" {
     var buf: [5]*const kern.Table = undefined;
     const all = kern.available(&buf);
     try t.expect(all[all.len - 1].isa == .scalar);
-    if (std.c.getenv("ZINC_KERN_LIST") != null) for (all) |x| std.debug.print("kern: {s}\n", .{@tagName(x.isa)});
+    if (libc.getenv("ZINC_KERN_LIST") != null) for (all) |x| std.debug.print("kern: {s}\n", .{@tagName(x.isa)});
     const k = kern.active();
     for (all) |x| {
         if (x == k) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "the zen5 table is not offered when targeting Windows (its .S files are dropped there)" {
+    const win = @import("builtin").os.tag == .windows;
+    try t.expect(kern.x86.zen5Offered() == (!win and kern.x86.zen5));
+    if (win) try t.expect(!kern.x86.zen5);
+    var buf: [5]*const kern.Table = undefined;
+    for (kern.available(&buf)) |x| if (x.isa == .zen5) try t.expect(kern.x86.zen5Offered());
 }

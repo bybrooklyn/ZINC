@@ -7,6 +7,7 @@
 //! `streams`: step_modes.zig instead. ZINC_BENCH_XCOPIES: distinct expert copies (default 1,
 //! cache-resident; 64 or more make the CPU experts read memory as the real model's do).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const Mat = @import("../engine/mat.zig").Mat;
 const prof = @import("../engine/gpu_prof.zig");
@@ -181,7 +182,7 @@ pub fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize, ncopy: ?usiz
 }
 
 pub fn env(name: [*:0]const u8, def: usize) usize {
-    const v = std.c.getenv(name) orelse return def;
+    const v = libc.getenv(name) orelse return def;
     return std.fmt.parseInt(usize, std.mem.span(v), 10) catch def;
 }
 
@@ -189,7 +190,7 @@ fn ms(ns: u64, n: usize) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(n));
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+const setenv = @import("../sys/pc.zig").setenv;
 
 const Run = struct { wall: u64, moe: u64, wait: u64, fill: u64, launches: u64, waits: u64 };
 
@@ -206,7 +207,7 @@ fn steps(model: *const engine.Model, st: *engine.State, n: usize, salt: usize) !
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     defer out.flush() catch {};
-    if (std.c.getenv("ZINC_XCACHE_MB") == null) _ = setenv("ZINC_XCACHE_MB", "128", 0);
+    if (libc.getenv("ZINC_XCACHE_MB") == null) _ = setenv("ZINC_XCACHE_MB", "128", 0);
     _ = setenv("ZINC_XCACHE_SEED", "0", 0); // random experts: keep the real model's saved counts
     const gpu = Gpu.init(gpa, 0) catch {
         try out.writeAll("zn bench step: no GPU (CUDA or Vulkan)\n");
@@ -221,7 +222,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const vocab = env("ZINC_BENCH_VOCAB", full_vocab / 4);
     var model = try build(gpa, n_layers, vocab, null);
     defer model.deinit();
-    const bf = std.c.getenv("ZINC_BENCH_BF16") != null; // trunk in bf16, not int8
+    const bf = libc.getenv("ZINC_BENCH_BF16") != null; // trunk in bf16, not int8
     const s = try engine.offload.upload(gpu, &model, .{ .reserve = 0, .q8 = !bf, .classes = false });
     if (s.skipped_bytes > 0) {
         try out.print("zn bench step: {d} MB did not fit in VRAM\n", .{s.skipped_bytes >> 20});

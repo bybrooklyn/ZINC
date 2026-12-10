@@ -2,6 +2,7 @@
 //! standard server-tool entry (srv_tools.zig): only web search and web fetch, each bound
 //! by its entry; the client's own tools still go back to it. Results in each API's shape.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const agent = @import("agent.zig");
 const chat = @import("../tok/chat.zig");
@@ -73,7 +74,7 @@ fn guard(a: std.mem.Allocator, api: chat.Api, root: *Obj) !void {
 }
 
 /// Answer on `fd`: SSE when the body asks for a stream, else one JSON reply.
-pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, api: chat.Api) void {
+pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: libc.fd_t, api: chat.Api) void {
     const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const stream = http.wantsStream(alloc, req);
     const opt = agent.optIn(alloc, req);

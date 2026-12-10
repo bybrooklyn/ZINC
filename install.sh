@@ -25,7 +25,7 @@ step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "$OS" != "linux" ]; then
-  echo "zn: this installer is Linux only (zn does not build on Windows yet)." >&2
+  echo "zn: this installer is Linux only; on Windows run install.ps1 in PowerShell." >&2
   exit 1
 fi
 

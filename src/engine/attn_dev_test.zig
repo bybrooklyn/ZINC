@@ -1,5 +1,6 @@
 //! The GPU attention mirror over NVFP4 KV and FP8 index keys, and what it does without room.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const Gpu = @import("gpu.zig").Gpu;
 const hal = @import("../gpu/hal.zig");
@@ -658,7 +659,7 @@ test "int8 attend at the real shapes is the CPU's within rounding (CUDA)" {
 }
 
 test "ZINC_ATTN_BENCH=1: GPU attention a layer at 100K tokens, BF16 vs NVFP4 KV, f32 vs FP8 keys" {
-    if (std.c.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
+    if (libc.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();

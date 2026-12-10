@@ -1,6 +1,7 @@
 //! `zn eval`: task-level quality (coding, tool calls, long-context recall, math) through
 //! a running `zn serve`'s OpenAI API, or one it starts (--local). See src/eval.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const config = @import("../config.zig");
 const env = @import("perf_env.zig");
@@ -105,7 +106,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         try out.flush();
         return 1;
     };
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
     const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/{s}.jsonl", .{ dir, if (o.mode == .dry) "dry" else "history" });
     var ro = o.run;
@@ -260,7 +261,7 @@ pub const Local = struct {
                 s.stop(io);
                 return error.ServerDidNotStart;
             }
-            if (!running.alive(s.child.id.?)) {
+            if (!running.alive(@import("../sys/win_proc.zig").pidOf(s.child.id.?))) {
                 _ = s.child.wait(io) catch {};
                 try tail(io, a, dir, out);
                 return error.ServerExited;
@@ -271,18 +272,18 @@ pub const Local = struct {
     }
 
     pub fn stop(s: *Local, io: std.Io) void {
-        _ = std.c.kill(s.child.id.?, .TERM);
+        _ = libc.kill(s.child.id.?, .TERM);
         _ = s.child.wait(io) catch {};
     }
 };
 
 fn freePort() !u16 {
-    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    defer _ = std.c.close(fd);
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.BindFailed;
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-    _ = std.c.getsockname(fd, @ptrCast(&addr), &len);
+    const fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    defer _ = libc.close(fd);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (libc.bind(fd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return error.BindFailed;
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+    _ = libc.getsockname(fd, @ptrCast(&addr), &len);
     return std.mem.bigToNative(u16, addr.port);
 }
 

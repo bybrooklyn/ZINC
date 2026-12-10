@@ -3,6 +3,7 @@
 //! + SMMLA, and the scalar oracles. Every table gives the oracles' y bit for bit.
 //! ZINC_ISA=scalar|x86|avx2|zen5|neon|dot|i8mm forces one.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const bp2 = @import("../quant/bp2.zig");
 const bp3 = @import("../quant/bp3.zig");
@@ -67,7 +68,7 @@ pub const x86 = struct {
     }
     // the batched BP3/Q4 kernels need what the build assumed before (xmat.gemm_ok)
     const gemm_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.gfni) and has(.f16c);
-    pub const zen5 = gemm_ok and has(.avx512vl) and has(.avx512vbmi) and has(.bmi2);
+    pub const zen5 = gemm_ok and has(.avx512vl) and has(.avx512vbmi) and has(.bmi2) and builtin.os.tag != .windows; // the .S files are SysV asm, dropped on Windows (build.zig)
     pub const avx2_ok = has(.avx2) and has(.f16c) and has(.ssse3);
     // the default table for a feature set: x86 where its AVX-512 kernels are real,
     // otherwise avx2_table (the x86 table's gemvs fall back to oracles without them).
@@ -81,6 +82,10 @@ pub const x86 = struct {
         if (g) return &table;
         if (h(f, .avx2) and h(f, .f16c) and h(f, .ssse3)) return &avx2_table;
         return &table;
+    }
+    /// The zen5 table is never offered on Windows (its .S files are not assembled there).
+    pub fn zen5Offered() bool {
+        return builtin.os.tag != .windows and zen5;
     }
     pub fn pickForTest(f: std.Target.Cpu.Feature.Set) ?*const Table {
         return pickTable(f);
@@ -162,7 +167,7 @@ pub fn available(buf: *[5]*const Table) []*const Table {
         }
         buf[n] = &x86.table;
         n += 1;
-        if (x86.zen5) { // not the default until measured on the real model
+        if (x86.zen5Offered()) { // not the default until measured on the real model
             buf[n] = &x86.asm_table;
             n += 1;
         }
@@ -195,7 +200,7 @@ pub fn active() *const Table {
     var buf: [5]*const Table = undefined;
     const all = available(&buf);
     var t = all[0];
-    if (std.c.getenv("ZINC_ISA")) |want| {
+    if (libc.getenv("ZINC_ISA")) |want| {
         for (all) |a| if (std.mem.eql(u8, @tagName(a.isa), std.mem.span(want))) {
             t = a;
         };

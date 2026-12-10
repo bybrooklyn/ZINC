@@ -1,61 +1,132 @@
 #Requires -Version 5.1
+# ZInC installer for Windows (x86_64): the release zn.exe for this CPU (checksum verified, chat
+# UI built in), or a source build with a local Zig; then `zn doctor` and `zn setup`.
+#   $env:ZINC_FROM_SOURCE=1   always build from source
+#   $env:ZINC_RELEASE_URL     where the binaries and SHA256SUMS are (default: latest release)
+#   $env:ZINC_BIN_DIR         where zn.exe goes (default: %LOCALAPPDATA%\zinc\bin, put on PATH)
+# The data directory is %LOCALAPPDATA%\zinc (models, config, conversations).
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue" # Invoke-WebRequest is slow with a progress bar
 
-# zn Windows installer. zn does NOT build on Windows yet: the code is Linux only (a cross
-# build for x86_64-windows fails, e.g. no libdl). This script will fail at the build step;
-# use install.sh on Linux.
-
-Write-Warning "zn does not build on Windows yet: expect the build step to fail. Use install.sh on Linux."
-
-$ZincHome = if (!(Test-Path (Join-Path $HOME ".zinc")) -and (Test-Path (Join-Path $HOME ".q4z"))) {
-    Join-Path $HOME ".q4z"
-} else { Join-Path $HOME ".zinc" }
-$BinDir  = Join-Path $ZincHome "bin"
-$ToolDir = Join-Path $ZincHome "toolchain"
-$ZigVer  = "0.17.1"
+$DataDir = Join-Path $env:LOCALAPPDATA "zinc"
+$BinDir = if ($env:ZINC_BIN_DIR) { $env:ZINC_BIN_DIR } else { Join-Path $DataDir "bin" }
+$ReleaseUrl = if ($env:ZINC_RELEASE_URL) { $env:ZINC_RELEASE_URL } else { "https://github.com/bybrooklyn/ZInC/releases/latest/download" }
+$ZigVer = "0.17.1"
 $ModelRepo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
+$Zn = Join-Path $BinDir "zn.exe"
 
-New-Item -ItemType Directory -Force -Path $BinDir, $ToolDir, (Join-Path $ZincHome "models") | Out-Null
+function Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
 
-Write-Host "`n==> 1/3 Checking Zig $ZigVer toolchain" -ForegroundColor Cyan
-$ZigCmd = Get-Command zig -ErrorAction SilentlyContinue
-if ($ZigCmd) {
-    $ZigBin = $ZigCmd.Source
-} else {
-    $ZigDir = Join-Path $ToolDir "zig-x86_64-windows-$ZigVer"
-    $ZigBin = Join-Path $ZigDir "zig.exe"
-    if (-not (Test-Path $ZigBin)) {
-        $ZipPath = Join-Path $ToolDir "zig.zip"
-        $ZigUrl  = "https://ziglang.org/download/$ZigVer/zig-x86_64-windows-$ZigVer.zip"
-        Write-Host "Downloading Zig $ZigVer ..."
-        Invoke-WebRequest -Uri $ZigUrl -OutFile $ZipPath
-        Expand-Archive -Path $ZipPath -DestinationPath $ToolDir -Force
-        Remove-Item $ZipPath -Force
+if ([Environment]::Is64BitOperatingSystem -eq $false -or $env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
+    throw "zn: Windows builds are x86_64 only"
+}
+New-Item -ItemType Directory -Force -Path $BinDir, (Join-Path $DataDir "toolchain"), (Join-Path $DataDir "models") | Out-Null
+
+# Download zn-x86_64-windows-$variant.exe, check it against SHA256SUMS, install it as zn.exe.
+# $false: no release to use (fall back to source); a wrong or missing checksum stops the install.
+function Install-Release($variant) {
+    $name = "zn-x86_64-windows-$variant.exe"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zinc-" + [Guid]::NewGuid())
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/$name" -OutFile (Join-Path $tmp $name)
+            Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS" -OutFile (Join-Path $tmp "SHA256SUMS")
+        } catch {
+            Write-Host "no release binary at ${ReleaseUrl}: building from source"
+            return $false
+        }
+        $line = Get-Content (Join-Path $tmp "SHA256SUMS") | Where-Object { $_ -match "^([0-9a-f]{64})  $([regex]::Escape($name))$" } | Select-Object -First 1
+        if (-not $line) { throw "zn: no checksum for $name in SHA256SUMS: not installing it" }
+        $want = $line.Substring(0, 64)
+        $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $name)).Hash.ToLower()
+        if ($got -ne $want) { throw "zn: checksum of $name is wrong: not installing it" }
+        Copy-Item (Join-Path $tmp $name) $Zn -Force
+        Write-Host "Installed: $Zn (release, $variant)"
+        return $true
+    } finally {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
 }
-Write-Host "Using: $(& $ZigBin version) ($ZigBin)"
 
-Write-Host "`n==> 2/3 Building zn.exe with -Dcpu=native --release=fast" -ForegroundColor Cyan
-$SrcDir = Get-Location
-if (-not (Test-Path (Join-Path $SrcDir "build.zig"))) {
-    $SrcDir = Join-Path $ZincHome "src"
-    if (Test-Path (Join-Path $SrcDir ".git")) {
-        git -C $SrcDir pull --ff-only
+# The v3 build (AVX2) runs on any recent x86_64; its preflight says if the AVX-512 one would.
+function Wants-Avx512 {
+    $ErrorActionPreference = "Continue" # PowerShell 5.1 turns redirected stderr into errors
+    $out = & $Zn preflight --no-bench 2>&1 | Out-String
+    if ($LASTEXITCODE -eq -1073741795) { throw "zn: this CPU lacks AVX2 (illegal instruction): build from source with ZINC_FROM_SOURCE=1" }
+    return $out -match "F:1 BW:1 VNNI:1 GFNI:1"
+}
+
+function Build-Source {
+    Step "Checking Zig $ZigVer (bundles Zig, Clang and the linker)"
+    $zig = Get-Command zig -ErrorAction SilentlyContinue
+    if ($zig -and (& $zig.Source version) -eq $ZigVer) {
+        $ZigBin = $zig.Source
     } else {
-        git clone --depth 1 https://github.com/bybrooklyn/Zinc.git $SrcDir
+        $ZigDir = Join-Path $DataDir "toolchain\zig-x86_64-windows-$ZigVer"
+        $ZigBin = Join-Path $ZigDir "zig.exe"
+        if (-not (Test-Path $ZigBin)) {
+            $zip = Join-Path $DataDir "toolchain\zig.zip"
+            $file = "zig-x86_64-windows-$ZigVer.zip"
+            Write-Host "Downloading Zig $ZigVer ..."
+            Invoke-WebRequest -UseBasicParsing -Uri "https://ziglang.org/download/$ZigVer/$file" -OutFile $zip
+            $index = Invoke-RestMethod -UseBasicParsing -Uri "https://ziglang.org/download/index.json"
+            $sum = $index.$ZigVer.'x86_64-windows'.shasum
+            if ($sum -and (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $sum) { throw "zn: the Zig download's checksum is wrong" }
+            Expand-Archive -Path $zip -DestinationPath (Join-Path $DataDir "toolchain") -Force
+            Remove-Item $zip -Force
+        }
     }
-}
-Push-Location $SrcDir
-& $ZigBin build -Dcpu=native --release=fast
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw "zn: the build failed (zn does not build on Windows yet)" }
-Copy-Item "zig-out\bin\zn.exe" (Join-Path $BinDir "zn.exe") -Force
-Pop-Location
-Write-Host "Installed: $(Join-Path $BinDir 'zn.exe')"
+    Write-Host "Using: $(& $ZigBin version) ($ZigBin)"
 
-Write-Host "`n==> 3/3 Model & Coding Agent Setup" -ForegroundColor Cyan
-Write-Host "Target model: $ModelRepo"
-Write-Host "  1) Download the model:  zn pull --run   (~104 GiB)"
-Write-Host "  2) Build the experts:   zn quant --bitplane --model $ZincHome\models\raw --out $ZincHome\models\experts.q4x"
-Write-Host "  3) Start local server:  zn serve --model $ZincHome\models\raw"
-Write-Host "  4) Launch your agent:   zn claude | zn codex | zn pi --persist | zn hermes"
-Write-Host "`nzinc install complete." -ForegroundColor Green
+    Step "Building zn.exe with -Dcpu=native --release=fast"
+    $src = Get-Location
+    if (-not (Test-Path (Join-Path $src "build.zig"))) {
+        $src = Join-Path $DataDir "src"
+        if (Test-Path (Join-Path $src ".git")) { git -C $src pull --ff-only }
+        else { git clone --depth 1 https://github.com/bybrooklyn/ZInC.git $src }
+    }
+    # the chat UI needs bun and bash (scripts/get-ui.sh); without them zn serves a small page
+    if ((Get-Command bun -ErrorAction SilentlyContinue) -and (Get-Command bash -ErrorAction SilentlyContinue)) {
+        Push-Location $src; bash scripts/get-ui.sh build/ui; Pop-Location
+    } else { Write-Host "no bun or bash: zn will serve its small built-in page instead of the chat UI" }
+    Push-Location $src
+    & $ZigBin build -Dcpu=native --release=fast
+    $rc = $LASTEXITCODE
+    Pop-Location
+    if ($rc -ne 0) { throw "zn: the build failed" }
+    Copy-Item (Join-Path $src "zig-out\bin\zn.exe") $Zn -Force
+    Write-Host "Installed: $Zn (built for this CPU)"
+}
+
+Step "1/3 Installing zn"
+if (-not $env:ZINC_FROM_SOURCE -and -not (Test-Path (Join-Path (Get-Location) "build.zig")) -and (Install-Release "v3")) {
+    if (Wants-Avx512) { $null = Install-Release "avx512" }
+} else {
+    Build-Source
+}
+
+# zn on the user's PATH
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if (($userPath -split ";") -notcontains $BinDir) {
+    [Environment]::SetEnvironmentVariable("Path", ($(if ($userPath) { "$userPath;" } else { "" }) + $BinDir), "User")
+    $env:Path = "$env:Path;$BinDir"
+    Write-Host "Added $BinDir to your PATH (new terminals see it)"
+}
+
+Step "2/3 Checking this machine (zn doctor)"
+& $Zn doctor
+
+Step "3/3 Setup: model, experts, MTP head, devices, context (zn setup)"
+if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    & $Zn setup
+} else {
+    Write-Host @"
+
+No console to ask questions on; run the setup later with:  zn setup   (or zn setup --yes)
+It downloads $ModelRepo (~104 GiB), builds the experts file with GPTQ
+(~15 min), fetches the MTP head, picks devices and context and runs a smoke test.
+Then:  zn chat   or   zn serve
+"@
+}
+Write-Host "`nZInC install complete." -ForegroundColor Green

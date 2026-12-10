@@ -1,6 +1,7 @@
 //! GPU utilization, temperature and power from NVML (libnvidia-ml.so), opened on first use.
 //! No library or no GPU: null, and the stats leave those fields out.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Reading = struct {
     utilization: ?f32 = null, // 0..1, kernels running
@@ -24,8 +25,8 @@ var tried = false;
 var fns: ?Fns = null;
 
 fn open() ?Fns {
-    const lib = std.c.dlopen("libnvidia-ml.so.1", .{ .LAZY = true }) orelse
-        std.c.dlopen("libnvidia-ml.so", .{ .LAZY = true }) orelse return null;
+    const lib = libc.dlopen("libnvidia-ml.so.1", .{ .LAZY = true }) orelse
+        libc.dlopen("libnvidia-ml.so", .{ .LAZY = true }) orelse return null;
     const init = sym(*const fn () callconv(.c) c_int, lib, "nvmlInit_v2") orelse return null;
     const handle = sym(*const fn (c_uint, *Dev) callconv(.c) c_int, lib, "nvmlDeviceGetHandleByIndex_v2") orelse return null;
     if (init() != 0) return null;
@@ -41,7 +42,7 @@ fn open() ?Fns {
 }
 
 fn sym(comptime T: type, lib: *anyopaque, name: [*:0]const u8) ?T {
-    return @ptrCast(@alignCast(std.c.dlsym(lib, name) orelse return null));
+    return @ptrCast(@alignCast(libc.dlsym(lib, name) orelse return null));
 }
 
 /// The first GPU's figures; null without NVML.

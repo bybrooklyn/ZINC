@@ -5,6 +5,7 @@
 //! session state is kept: a normal end); a client that leaves does not: the turn goes on
 //! and GET .../stream reattaches (conv_live.zig). The tool loop plugs in at `runTurn`.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const cs = @import("conv_store.zig");
 const settings_api = @import("settings_api.zig");
@@ -47,7 +48,7 @@ pub fn answerNow(id: []const u8) bool {
 
 /// SSE out to the client and to the turn's replay buffer; a client that left gets no more.
 pub const Sink = struct {
-    fd: std.c.fd_t,
+    fd: libc.fd_t,
     gone: bool = false,
     live: ?*live.Live = null,
 
@@ -488,7 +489,7 @@ pub fn withPrompt(a: std.mem.Allocator, cfg: http.ServerConfig, s: *TurnSettings
     s.runtime = parts.runtime;
 }
 
-fn plain(fd: std.c.fd_t, status: []const u8, msg: []const u8) void {
+fn plain(fd: libc.fd_t, status: []const u8, msg: []const u8) void {
     var buf: [512]u8 = undefined;
     const body = std.fmt.bufPrint(&buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{msg}) catch return;
     var head: [256]u8 = undefined;
@@ -498,21 +499,21 @@ fn plain(fd: std.c.fd_t, status: []const u8, msg: []const u8) void {
 }
 
 /// Answer a messages or regenerate request on `fd` (the caller holds the model).
-pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8) void {
+pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: libc.fd_t, kind: Kind, id: []const u8) void {
     var sent = false;
     serveOr(gpa, cfg, req, fd, kind, id, &sent) catch |e| fail(fd, sent, e);
 }
 
 /// An error out of serveOr: a plain 500 before the SSE headers went out, an SSE error
 /// and the end of the stream after (a second status line would corrupt it).
-pub fn fail(fd: std.c.fd_t, headers_sent: bool, e: anyerror) void {
+pub fn fail(fd: libc.fd_t, headers_sent: bool, e: anyerror) void {
     if (!headers_sent) return plain(fd, "500 Internal Server Error", @errorName(e));
     var buf: [256]u8 = undefined;
     const ev = std.fmt.bufPrint(&buf, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{@errorName(e)}) catch return;
     http.writeAll(fd, ev) catch {};
 }
 
-fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8, sent: *bool) !void {
+fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: libc.fd_t, kind: Kind, id: []const u8, sent: *bool) !void {
     const store = cfg.conv_store orelse return plain(fd, "503 Service Unavailable", "no conversation store");
     if (cfg.tokenizer == null or (cfg.slots == null and cfg.loaded_model == null)) return plain(fd, "503 Service Unavailable", "no model loaded");
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -629,7 +630,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     sink.write("data: [DONE]\n\n");
     // the client has its reply: the rest is idle work (a summary ahead of the trigger, the swap and
     // the prefix cache warmed), which gives way to the next request
-    _ = std.c.shutdown(fd, std.c.SHUT.WR);
+    _ = libc.shutdown(fd, libc.SHUT.WR);
     if (failed == null and !t.stats.stopped) {
         // the conversation is free for its next message while the idle work runs (it still holds the model)
         sink.live = null;
@@ -644,7 +645,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
 }
 
 /// POST .../compact: compact now (whatever the count), answer with JSON.
-fn serveCompact(a: std.mem.Allocator, cfg: http.ServerConfig, store: *cs.Store, conv: *cs.Conv, s: TurnSettings, body: Value, fd: std.c.fd_t) !void {
+fn serveCompact(a: std.mem.Allocator, cfg: http.ServerConfig, store: *cs.Store, conv: *cs.Conv, s: TurnSettings, body: Value, fd: libc.fd_t) !void {
     var env: cr.Env = .{ .cfg = cfg, .store = store, .s = s, .client_fd = fd, .conv_id = conv.id };
     // {"tail": tokens kept word for word, "keep": newest turns always kept}
     var o = cfg.compact;
@@ -722,9 +723,9 @@ fn attachments(a: std.mem.Allocator, v: Value) !Value {
 
 /// GET /zinc/conversations/:id/stream: the running reply's events so far, then the rest;
 /// 404 when none is running.
-pub fn follow(fd: std.c.fd_t, id: []const u8) void {
+pub fn follow(fd: libc.fd_t, id: []const u8) void {
     const W = struct {
-        fn w(f: std.c.fd_t, d: []const u8) bool {
+        fn w(f: libc.fd_t, d: []const u8) bool {
             http.writeAll(f, d) catch return false;
             return true;
         }

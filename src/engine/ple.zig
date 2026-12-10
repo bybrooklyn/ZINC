@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Config = @import("config.zig").Config;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
@@ -176,7 +177,7 @@ pub var drop: ?bool = null;
 /// larger than RAM does not fill the page cache and push a mapped experts file out (a cold
 /// expert layer costs a short prompt ~40+ ms, zn bench prefill ZINC_BENCH_COLD).
 pub fn dropRow(p: *const Ple, r: usize) void {
-    if (drop == null) drop = if (std.c.getenv("ZINC_PLE_DROP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    if (drop == null) drop = if (libc.getenv("ZINC_PLE_DROP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     if (drop.?) @import("filemap.zig").drop(rowBytes(p, r));
 }
 

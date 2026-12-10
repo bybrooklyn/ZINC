@@ -2,6 +2,7 @@
 //! one layer at a time over all tokens (teacher-forced: the original weights). Tokens are
 //! cut in windows, each a sequence with its own state, processed in chunks in token order.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const prefill = @import("prefill.zig");
@@ -52,11 +53,11 @@ pub const Walk = struct {
             var pb: [std.fs.max_path_bytes]u8 = undefined;
             if (spill_dir) |dir| {
                 try std.Io.Dir.cwd().createDirPath(st.io(), dir);
-                const path = try std.fmt.bufPrintSentinel(&pb, "{s}/walk-spill-{d}", .{ dir, std.c.getpid() }, 0);
+                const path = try std.fmt.bufPrintSentinel(&pb, "{s}/walk-spill-{d}", .{ dir, libc.getpid() }, 0);
                 spill_path = try a.dupe(u8, path);
                 spill = try std.Io.Dir.cwd().createFile(st.io(), path, .{ .truncate = true, .read = true });
             } else {
-                const path = try std.fmt.bufPrintSentinel(&pb, "{s}/zn-walk-{d}", .{ std.c.getenv("TMPDIR") orelse "/tmp", std.c.getpid() }, 0);
+                const path = try std.fmt.bufPrintSentinel(&pb, "{s}/zn-walk-{d}", .{ libc.getenv("TMPDIR") orelse "/tmp", libc.getpid() }, 0);
                 spill = try std.Io.Dir.cwd().createFile(st.io(), path, .{ .truncate = true, .read = true });
                 try std.Io.Dir.cwd().deleteFile(st.io(), path);
             }

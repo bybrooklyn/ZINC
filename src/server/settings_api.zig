@@ -1,6 +1,7 @@
 //! /zinc/settings (UI settings, `<data>/settings.json`), /zinc/admin (serve's settings in
 //! config.json, applied by POST /zinc/admin/restart) and /zinc/mcp (`<data>/mcp.json`).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const wizard = @import("../cli/wizard.zig");
 const access = @import("access.zig");
 const config = @import("../config.zig");
@@ -241,9 +242,9 @@ fn unusable(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.SavedC
     // the address must be this machine's: bind it on any free port
     const sock = @import("../sys/os.zig").tcpSocket();
     if (sock < 0) return null;
-    defer _ = std.c.close(sock);
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast(c.host) };
-    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return "host: not an address of this machine";
+    defer _ = libc.close(sock);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast(c.host) };
+    if (libc.bind(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return "host: not an address of this machine";
     return null;
 }
 

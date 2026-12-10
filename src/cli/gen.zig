@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -49,7 +50,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var max_tokens: usize = 32;
     var user: ?[]const u8 = null;
     var threads: usize = @import("../sys/os.zig").defaultThreads();
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     var ascii_only = wizard.loadDeviceConfig(io, home).ascii_only;
     var gpu_spec: gpu_opt.Spec = .{};
     var experts: ?[]const u8 = null;
@@ -104,7 +105,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
     engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
-    if (std.c.getenv("ZINC_PLAN_DRY") != null) {
+    if (libc.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
     }
@@ -175,7 +176,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         session.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = if (spec_n) |n| @min(n, engine.spec.Depth.max) else engine.spec.Depth.max, .adapt = true };
     }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
-    if (lookup_depth > 0 and dflash_dir == null and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
+    if (lookup_depth > 0 and dflash_dir == null and (mtp_path == null or libc.getenv("ZINC_SPEC_TREE") != null)) {
         session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
         session.lookup.?.adapt = lookup_adapt;
     }
@@ -377,7 +378,7 @@ pub const Mtp = struct {
         // 4-bit routed experts in RAM, and as bitplane rows for VRAM while drafting
         // (mtp_x.zig; ZINC_MTP_BF16=1: the mapped BF16 ones)
         // (made once: later starts read them from ~/.zinc/cache/gpu)
-        if (std.c.getenv("ZINC_MTP_BF16") == null) {
+        if (libc.getenv("ZINC_MTP_BF16") == null) {
             const ck = &self.ckpt.?;
             const cache = engine.trunk_cache.openDefault(gpa, ck, std.hash.Wyhash.hash(ck.ident, "mtp 4-bit experts"));
             defer if (cache) |c| {
@@ -391,7 +392,7 @@ pub const Mtp = struct {
         if (self.head.?.dev == null) try lowRank(&self.head.?);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
-        const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        const min: f32 = if (libc.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         // the depth adapts (spec.Depth) up to --spec N, else 4 (ZINC_SPEC_FIXED=1: N, else 2)
         const adapt = engine.spec.adaptDefault();
         const prior = engine.spec.priorDefault();

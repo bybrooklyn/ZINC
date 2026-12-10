@@ -1,5 +1,6 @@
 //! The precision each per-token matrix gets in VRAM when the trunk goes up as int8.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const Mat = @import("mat.zig").Mat;
 const Hyper = @import("hyper.zig").Hyper;
@@ -34,12 +35,12 @@ pub fn of(model: *const Model, m: Mat) Prec {
 
 /// log2 of the fine group: ZINC_GPU_FINE_GROUP=16|32|64, default 32.
 pub fn fineGl() u8 {
-    const v = std.mem.span(std.c.getenv("ZINC_GPU_FINE_GROUP") orelse return 5);
+    const v = std.mem.span(libc.getenv("ZINC_GPU_FINE_GROUP") orelse return 5);
     return if (std.mem.eql(u8, v, "16")) 4 else if (std.mem.eql(u8, v, "64")) 6 else 5;
 }
 
 fn env(name: [*:0]const u8, default: []const u8) []const u8 {
-    return if (std.c.getenv(name)) |v| std.mem.span(v) else default;
+    return if (libc.getenv(name)) |v| std.mem.span(v) else default;
 }
 
 /// `list` names classes, or the groups hyper, gdn and gdn_rest (qkv, z, out).

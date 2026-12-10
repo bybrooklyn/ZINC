@@ -2,6 +2,7 @@
 //! without "zinc_conversation"): older than `max_age_s` go, then the oldest until the rest
 //! fit `cap_bytes`. A workspace named by a stored conversation is never touched.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const sf = @import("sandbox_files.zig");
 const shutdown = @import("../sys/shutdown.zig");
 
@@ -91,12 +92,17 @@ pub const Job = struct {
         while (!j.done.load(.acquire)) {
             // poll the shutdown self-pipe in 20 ms slices: a stop (or done) must not
             // wait out a whole second, and a second Ctrl+C writes to the same pipe
-            var pfd = [_]std.posix.pollfd{.{ .fd = shutdown.fd(), .events = std.posix.POLL.IN, .revents = 0 }};
-            if (pfd[0].fd >= 0) {
-                _ = std.posix.poll(&pfd, 20) catch {};
+            if (@import("builtin").os.tag == .windows) {
+                var ts: libc.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+                _ = libc.nanosleep(&ts, null);
             } else {
-                var ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
-                _ = std.c.nanosleep(&ts, null);
+                var pfd = [_]libc.pollfd{.{ .fd = shutdown.fd(), .events = libc.POLL.IN, .revents = 0 }};
+                if (pfd[0].fd >= 0) {
+                    _ = libc.poll(&pfd, 1, 20);
+                } else {
+                    var ts: libc.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+                    _ = libc.nanosleep(&ts, null);
+                }
             }
             if (j.done.load(.acquire) or shutdown.requested()) break;
             waited += 20;

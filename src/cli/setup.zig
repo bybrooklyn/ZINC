@@ -2,6 +2,7 @@
 //! the command for each missing piece, run on request. Answers come from /dev/tty, so it
 //! works under `curl ... | bash` too.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const pull = @import("pull.zig");
 const steps = @import("setup_steps.zig");
 
@@ -21,7 +22,7 @@ pub const Ask = struct {
     auto: bool = false,
 
     pub fn open() Ask {
-        const fd = std.c.open("/dev/tty", .{ .ACCMODE = .RDONLY });
+        const fd = libc.open("/dev/tty", .{ .ACCMODE = .RDONLY });
         return .{ .fd = if (fd >= 0) fd else 0, .tty = fd >= 0 };
     }
 
@@ -31,7 +32,7 @@ pub const Ask = struct {
         var n: usize = 0;
         while (n < buf.len) {
             var ch: u8 = 0;
-            if (std.c.read(self.fd, @ptrCast(&ch), 1) != 1 or ch == '\n') break;
+            if (libc.read(self.fd, @ptrCast(&ch), 1) != 1 or ch == '\n') break;
             buf[n] = ch;
             n += 1;
         }
@@ -90,24 +91,25 @@ fn freeDiskGib(path: []const u8) f64 {
 }
 
 fn onPath(a: std.mem.Allocator, name: []const u8) bool {
-    const path = std.mem.span(std.c.getenv("PATH") orelse return false);
+    const path = std.mem.span(libc.getenv("PATH") orelse return false);
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |d| {
         const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ d, name }, 0) catch return false;
-        if (std.c.access(p, std.c.X_OK) == 0) return true;
+        if (libc.access(p, libc.X_OK) == 0) return true;
     }
     return false;
 }
 
 fn memlockBytes() u64 {
-    var r: std.c.rlimit = undefined;
-    if (std.c.getrlimit(.MEMLOCK, &r) != 0) return 0;
+    var r: libc.rlimit = undefined;
+    if (libc.getrlimit(.MEMLOCK, &r) != 0) return 0;
     return r.cur;
 }
 
 /// Run `argv` (no shell) and wait; Ctrl-C stops the child, not the wizard (as system() did).
 fn runArgv(io: std.Io, argv: []const []const u8) !std.process.Child.Term {
     var child = try std.process.spawn(io, .{ .argv = argv });
+    if (@import("builtin").os.tag == .windows) return child.wait(io); // Ctrl+C reaches the child's console group
     const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
     var old: std.posix.Sigaction = undefined;
     std.posix.sigaction(.INT, &ign, &old);
@@ -191,7 +193,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const lock = memlockBytes();
     const lock_ok = lock >= 16 << 30;
     try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "under 16 GiB: experts are copied into RAM at start (6 s) instead of locked" });
-    if (!lock_ok) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216` to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
+    if (!lock_ok) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216` to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(libc.getenv("USER") orelse "you"), reset });
 
     // context: the model handles 1M tokens natively; the limit is a cap, KV grows as used
     try out.print("\n{s}Context limit{s} {s}(native 1M; a cap, nothing reserved: KV takes 20 KiB of RAM a token, ~6 KiB as NVFP4 past 128K when RAM runs short){s}\n", .{ cyan, reset, dim, reset });
@@ -267,10 +269,15 @@ pub fn execWeb(out: *std.Io.Writer) !void {
     try out.writeAll("  starting the browser setup...\n");
     try out.flush();
     const argv = [_:null]?[*:0]const u8{ "zn", "setup", "--web", null };
-    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(libc.environ);
     const os = @import("../sys/os.zig");
     var eb: [std.fs.max_path_bytes]u8 = undefined;
-    if (os.selfExe(&eb)) |exe| _ = std.c.execve(if (os.darwin) exe.ptr else "/proc/self/exe", &argv, envp);
+    if (@import("builtin").os.tag == .windows) {
+        try out.writeAll("  could not start it; continuing here\n\n");
+        try out.flush();
+        return;
+    }
+    if (os.selfExe(&eb)) |exe| _ = libc.execve(if (os.darwin) exe.ptr else "/proc/self/exe", &argv, envp);
     try out.writeAll("  could not start it; continuing here\n\n");
     try out.flush();
 }
@@ -292,13 +299,14 @@ pub fn nextSteps(out: *std.Io.Writer) !void {
 }
 
 test "browser or terminal, then Claude Code: answers from a pipe" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pipe()
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
-    defer _ = std.c.close(fds[0]);
-    _ = std.c.write(fds[1], "b\ny\n", 4);
-    _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), libc.pipe(&fds));
+    defer _ = libc.close(fds[0]);
+    _ = libc.write(fds[1], "b\ny\n", 4);
+    _ = libc.close(fds[1]);
     var log: std.Io.Writer.Allocating = .init(arena.allocator());
     const ask: Ask = .{ .fd = fds[0], .tty = true };
     try std.testing.expect(try whereAsk(ask, &log.writer));
@@ -316,8 +324,8 @@ test "setup with no terminal and no model: no downloads, not ready" {
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    const fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
-    defer _ = std.c.close(fd);
+    const fd = libc.open("/dev/null", .{ .ACCMODE = .RDONLY });
+    defer _ = libc.close(fd);
     var log: std.Io.Writer.Allocating = .init(a);
     const ctx = try run(io, a, .{ .fd = fd }, dir, dir, 32, &log.writer);
     try std.testing.expectEqual(@as(usize, 1 << 20), ctx); // the default: 1M

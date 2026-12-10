@@ -1,4 +1,5 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const qpk = @import("qpk.zig");
 const safetensors = @import("safetensors.zig");
 const bp2 = @import("../quant/bp2.zig");
@@ -194,8 +195,8 @@ pub fn packSingleShard(
     if (st.size < 8) return error.InvalidSafetensors;
     const file_len: usize = @intCast(st.size);
 
-    const raw = try std.posix.mmap(null, file_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
-    defer std.posix.munmap(raw);
+    const raw = try vmem.mmap(null, file_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    defer vmem.munmap(raw);
 
     const hdr_len = std.mem.readInt(u64, raw[0..8], .little);
     if (hdr_len > safetensors.max_header or 8 + hdr_len > raw.len) return error.InvalidSafetensors; // no wrap

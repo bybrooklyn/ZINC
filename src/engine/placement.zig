@@ -6,6 +6,7 @@
 //! to cache_first slots a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
 //! --ctx is a cap, not a reservation: everything is sized for min(ctx, working).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Tier = enum { int8, tiered, bf16 };
 const MiB = 1 << 20;
@@ -122,7 +123,7 @@ pub const Want = struct {
 };
 
 fn env(name: [*:0]const u8) ?[]const u8 {
-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+    return if (libc.getenv(name)) |v| std.mem.span(v) else null;
 }
 
 pub const Plan = struct {

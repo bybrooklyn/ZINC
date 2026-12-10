@@ -3,6 +3,7 @@
 //! web_fetch_tool_result, client tool_use), streamed as SSE or returned as one message.
 const std = @import("std");
 const conv_store = @import("conv_store.zig");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const tools = @import("../tools/tools.zig");
 const srv = @import("../tok/chat_srv.zig");
@@ -11,7 +12,7 @@ const Value = std.json.Value;
 
 pub const Out = struct {
     arena: std.heap.ArenaAllocator,
-    fd: std.c.fd_t,
+    fd: libc.fd_t,
     stream: bool,
     headers: bool = false,
     id: u64,
@@ -23,7 +24,7 @@ pub const Out = struct {
     searches: usize = 0,
     fetches: usize = 0,
 
-    pub fn init(gpa: std.mem.Allocator, fd: std.c.fd_t, stream: bool) Out {
+    pub fn init(gpa: std.mem.Allocator, fd: libc.fd_t, stream: bool) Out {
         return .{ .arena = .init(gpa), .fd = fd, .stream = stream, .id = http.freshSeed(null) };
     }
     pub fn deinit(o: *Out) void {
@@ -254,8 +255,8 @@ fn str(o: std.json.ObjectMap, key: []const u8) []const u8 {
 
 /// Now as ISO 8601 (UTC, seconds).
 fn now(a: std.mem.Allocator) ![]const u8 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.REALTIME, &ts);
     const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(ts.sec) };
     const d = es.getEpochDay().calculateYearDay();
     const md = d.calculateMonthDay();

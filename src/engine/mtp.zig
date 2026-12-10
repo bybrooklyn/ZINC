@@ -1,5 +1,6 @@
 //! Qwen4 multi-token prediction with a separate one-layer decoder and KV cache.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("model.zig");
 const Mat = @import("mat.zig").Mat;
 const math = @import("math.zig");
@@ -121,7 +122,7 @@ pub const Mtp = struct {
             return;
         }
         self.host_why = "ZINC_MTP_HOST";
-        if (std.c.getenv("ZINC_MTP_HOST") != null) return;
+        if (libc.getenv("ZINC_MTP_HOST") != null) return;
         self.host_why = "not all its matrices fit in VRAM";
         if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null or !engine.devstep.allResident(gpu, &self.decoder)) return;
         // (moe.bp is null here: not the main model's expert cache plan)

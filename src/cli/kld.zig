@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
@@ -445,8 +446,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     if (skip > 0 or prefill_n > 0) st.trunk = dev; // the skipped context and the prompt prefill on the GPU, as a session's
-    if (std.c.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
-    if (std.c.getenv("ZINC_ROUTE_HIST") != null) {
+    if (libc.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+    if (libc.getenv("ZINC_ROUTE_HIST") != null) {
         const h = try arena.alloc(u32, model.cfg.numLayers() * model.cfg.num_experts);
         @memset(h, 0);
         st.route_hist = h;

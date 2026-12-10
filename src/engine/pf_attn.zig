@@ -9,6 +9,7 @@
 //! slot holds another's sends its rows up again (~2 KB a context token), still far cheaper
 //! than the CPU's attention.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
@@ -86,7 +87,7 @@ pub const PfAttn = struct {
     /// init that leaves `leave` bytes free beside its reserve (the expert ring's least), with
     /// as many K/V slots as fit (one at least).
     pub fn initLeaving(gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, cap: usize, n: usize, leave: u64) !?*PfAttn {
-        if (std.c.getenv("ZINC_PF_ATTN")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return null;
+        if (libc.getenv("ZINC_PF_ATTN")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return null;
         const rep = c.num_heads / @max(1, c.num_kv_heads);
         if (c.head_dim % 32 != 0 or c.head_dim > 256 or rep * 32 > 256 or c.num_heads % c.num_kv_heads != 0) return null;
         var n_attn: usize = 0;
@@ -439,7 +440,7 @@ pub const PfAttn = struct {
     /// Whether attend may take the tensor cores (ZINC_PF_TC=0 or ZINC_NO_TC=1: F32 dots).
     fn tcOn() bool {
         if (@import("gpu.zig").tc_off) return false;
-        return if (std.c.getenv("ZINC_PF_TC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        return if (libc.getenv("ZINC_PF_TC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     }
 };
 

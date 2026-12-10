@@ -7,6 +7,7 @@
 //! verify) defer each row as Dev.step would (defer_rows.zig), so a stream's tokens do not
 //! hang on whether it ran alone, among others or with drafts.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const devstep = @import("devstep.zig");
 const Dev = devstep.Dev;
@@ -49,7 +50,7 @@ pub const Defer = struct {
     /// workers, though the next Pool.run then waits for them); null when off.
     pub fn fromEnv(gpa: std.mem.Allocator) !?*Defer {
         const k = envInt("ZINC_DEFER") orelse 0;
-        const mw: f32 = if (std.c.getenv("ZINC_DEFER_MINW")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        const mw: f32 = if (libc.getenv("ZINC_DEFER_MINW")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         if (k == 0 and mw <= 0) return null;
         return try create(gpa, k, mw, envInt("ZINC_DEFER_THREADS") orelse 2);
     }
@@ -61,7 +62,7 @@ pub const Defer = struct {
     }
 
     fn envInt(name: [*:0]const u8) ?usize {
-        const v = std.c.getenv(name) orelse return null;
+        const v = libc.getenv(name) orelse return null;
         return std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
     }
 

@@ -2,6 +2,7 @@
 //! model thinks (collapsed to one line after, or thinking shown dim), then the answer
 //! through the Markdown renderer. Implements turn.Sink.
 const std = @import("std");
+const libc = @import("../../sys/pc.zig").c;
 const Renderer = @import("render.zig").Renderer;
 const Sink = @import("turn.zig").Sink;
 const live = @import("live.zig");
@@ -80,8 +81,8 @@ pub const Display = struct {
     fn run(d: *Display) void {
         var n: usize = 0;
         while (true) : (n += 1) {
-            const ts: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&ts, null);
+            const ts: libc.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = libc.nanosleep(&ts, null);
             d.lock.lockUncancelable(d.io);
             defer d.lock.unlock(d.io);
             if (!d.on) return;

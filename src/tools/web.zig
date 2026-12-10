@@ -1,6 +1,7 @@
 //! HTTP GET for the web tools: http(s) only, no private or Tailscale addresses (zn's own
 //! API is key-less there), every redirect hop checked, a size cap and a deadline.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const net = std.Io.net;
 
 pub const Options = struct {
@@ -78,7 +79,7 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Pag
         });
         defer req.deinit();
         // the address connected to: the name was resolved again (DNS rebinding)
-        if (!o.allow_private) try checkPeer(req.connection.?.stream_reader.stream.socket.handle);
+        if (!o.allow_private) try checkPeer(@import("../sys/pc.zig").fdOf(req.connection.?.stream_reader.stream.socket.handle));
         if (o.post) |b| try req.sendBodyComplete(try arena.dupe(u8, b)) else try req.sendBodiless();
         var resp = try req.receiveHead(&.{});
         const status: u16 = @backingInt(resp.head.status);
@@ -142,13 +143,13 @@ pub fn checkHost(io: std.Io, host: []const u8) !void {
 }
 
 /// The connected socket's peer, by the same rules (fails closed).
-fn checkPeer(fd: std.c.fd_t) !void {
-    var ss: std.c.sockaddr.storage = undefined;
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
-    if (std.c.getpeername(fd, @ptrCast(&ss), &len) != 0) return error.PrivateAddress;
-    const fam = @as(*const std.c.sockaddr, @ptrCast(&ss)).family;
-    if (fam == std.c.AF.INET) return check4(@bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr));
-    if (fam == std.c.AF.INET6) return checkIp(.{ .ip6 = .{ .port = 0, .bytes = @as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr } });
+fn checkPeer(fd: libc.fd_t) !void {
+    var ss: libc.sockaddr.storage = undefined;
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.storage);
+    if (libc.getpeername(fd, @ptrCast(&ss), &len) != 0) return error.PrivateAddress;
+    const fam = @as(*const libc.sockaddr, @ptrCast(&ss)).family;
+    if (fam == libc.AF.INET) return check4(@bitCast(@as(*const libc.sockaddr.in, @ptrCast(&ss)).addr));
+    if (fam == libc.AF.INET6) return checkIp(.{ .ip6 = .{ .port = 0, .bytes = @as(*const libc.sockaddr.in6, @ptrCast(&ss)).addr } });
     return error.PrivateAddress;
 }
 

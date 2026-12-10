@@ -3,6 +3,7 @@
 //! the prefix cache, and rewind. The model holds the lock while this runs (the caller took it);
 //! background work gives way as soon as a request waits (`http.model_waiters`).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const cs = @import("conv_store.zig");
 const ct = @import("conv_turn.zig");
@@ -37,7 +38,7 @@ pub const Env = struct {
     /// /stop for this conversation (serve sets it).
     stop: ?*const std.atomic.Value(bool) = null,
     /// Client socket for /compact (a gone client gives up).
-    client_fd: ?std.c.fd_t = null,
+    client_fd: ?libc.fd_t = null,
     /// Sent a keep-alive and the events of a compaction in a turn's stream.
     sink: ?*ct.Sink = null,
     /// A request's own tail and keep_turns (POST .../compact).
@@ -75,10 +76,11 @@ fn draftRace(e: *const Env) bool {
     return @import("draft.zig").running(e.conv_id) or sched.preempt.load(.acquire);
 }
 
-fn clientGone(fd: std.c.fd_t) bool {
-    var p = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
-    if (std.c.poll(&p, 1, 0) <= 0) return false;
-    return p[0].revents & (std.c.POLL.HUP | std.c.POLL.ERR) != 0;
+fn clientGone(fd: libc.fd_t) bool {
+    if (@import("builtin").os.tag == .windows) return false; // WSAPoll here would need the socket; not needed to decide
+    var p = [_]libc.pollfd{.{ .fd = fd, .events = libc.POLL.OUT, .revents = 0 }};
+    if (libc.poll(&p, 1, 0) <= 0) return false;
+    return p[0].revents & (libc.POLL.HUP | libc.POLL.ERR) != 0;
 }
 
 /// The arrivals count when this thread's idle work began.

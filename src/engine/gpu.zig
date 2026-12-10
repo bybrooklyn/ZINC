@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Mat = @import("mat.zig").Mat;
@@ -173,15 +174,15 @@ pub const Gpu = struct {
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
         handoff.Handoff.init();
-        group_off = std.c.getenv("ZINC_NO_GROUP") != null;
-        gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
-        skinny_off = std.c.getenv("ZINC_NO_SKINNY") != null;
+        group_off = libc.getenv("ZINC_NO_GROUP") != null;
+        gemm_off = libc.getenv("ZINC_NO_GEMM") != null;
+        skinny_off = libc.getenv("ZINC_NO_SKINNY") != null;
         if (hal.metal and !hal.metalWanted()) {
             diag.set("the Metal backend is experimental: ZINC_GPU=metal (or ZINC_METAL=1) turns it on (docs/32)", .{});
             return error.NoGpu;
         }
-        tc_off = std.c.getenv("ZINC_NO_TC") != null;
-        bf_tc_off = if (std.c.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        tc_off = libc.getenv("ZINC_NO_TC") != null;
+        bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         if (!B.init(ordinal)) {
             if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
             return error.NoGpu;
@@ -208,7 +209,7 @@ pub const Gpu = struct {
         }
         self.q8 = .{ try self.func("mv_warp_q8"), try self.func("mv_block_q8"), try self.func("mm_q8") };
         self.q8g = .{ try self.func("mv_warp_q8g"), try self.func("mv_block_q8g"), try self.func("mm_q8g") };
-        self.spec.off = if (std.c.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else hal.vulkan(); // (none on Vulkan yet)
+        self.spec.off = if (libc.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else hal.vulkan(); // (none on Vulkan yet)
         self.loadTune();
         return self;
     }
@@ -224,7 +225,7 @@ pub const Gpu = struct {
             }
         }
         const cc = if (B.info()) |d| d.cc_major * 10 + d.cc_minor else 0;
-        const force = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
+        const force = if (libc.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
         if (!force and cc >= 75) {
             if (B.loadPtx(ptx)) |m| return m else |_| {}
             std.debug.print("zn: the driver rejected the sm_75 kernels; using the sm_61 ones\n", .{});
@@ -239,7 +240,7 @@ pub const Gpu = struct {
         if (!self.hasMma()) return null;
         const d = B.info() orelse return null;
         if (d.cc_major < 8) return null;
-        if (std.c.getenv("ZINC_PTX")) |v| if (std.mem.eql(u8, std.mem.span(v), "75")) return null;
+        if (libc.getenv("ZINC_PTX")) |v| if (std.mem.eql(u8, std.mem.span(v), "75")) return null;
         return B.loadPtx(ptx80) catch null;
     }
 
@@ -279,7 +280,7 @@ pub const Gpu = struct {
 
     /// Where zn tune keeps this machine's picks.
     pub fn tunePath(self: *const Gpu, buf: []u8) ![]u8 {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+        const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
         const io = std.Io.Threaded.global_single_threaded.io();
         const d = B.info() orelse return error.NoGpu;
         return spec.path(buf, home, @import("../config.zig").dataDirName(io, home), d.nameSlice(), self.src);
@@ -1789,7 +1790,7 @@ test "the sm_61 PTX has every kernel but the tensor-core ones, with the same par
 test "ZINC_PTX=61 loads the sm_61 kernels" {
     const g = Gpu.init(std.testing.allocator, 0) catch return error.SkipZigTest;
     defer g.deinit();
-    const forced = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
+    const forced = if (libc.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
     if (!forced) return @import("../testkit.zig").skip("set ZINC_PTX=61 to run it", .{});
     try std.testing.expect(!g.hasMma());
     try std.testing.expectError(error.PtxFuncNotFound, B.getFunc(g.mod, "vg_mma_bf16"));

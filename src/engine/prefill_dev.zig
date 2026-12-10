@@ -5,6 +5,7 @@
 //! layer and attention's norms, cache rows and group keys run on the CPU around their own
 //! copies; the indexer's selection and attention on the GPU when its K/V fit (pf_attn.zig).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
@@ -188,8 +189,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const E = c.num_experts;
     const gpu = d.gpu;
     const t_setup = ttft.now();
-    split_off = if (std.c.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-    route_off = if (std.c.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    split_off = if (libc.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    route_off = if (libc.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
     try gpu.segEnd();

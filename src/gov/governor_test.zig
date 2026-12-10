@@ -1,4 +1,5 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const t = std.testing;
 const gov = @import("governor.zig");
 const sample = @import("sample.zig");
@@ -130,8 +131,8 @@ test "governor: idle experts unlock under pressure and lock again on a request" 
     try f.init();
     defer f.tmp.cleanup();
     const len = 1 << 20;
-    const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    defer std.posix.munmap(m);
+    const m = try vmem.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer vmem.munmap(m);
     if (!xlock.lockOnFault(m)) return error.SkipZigTest;
     defer _ = xlock.munlock(m);
     var g = gov.Governor.init(t.io, .{ .experts = m, .root = f.root });

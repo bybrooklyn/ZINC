@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const model_zig = @import("model.zig");
 const spec = @import("spec.zig");
 const sampler = @import("../tok/sampler.zig");
@@ -596,7 +597,7 @@ pub const Session = struct {
         // Traced generations therefore record host (not device-trunk) routing:
         // the device step never calls the host MoE hooks the trace listens to.
         // The file's flag_host marks this; do not read a trace as device data.
-        const host_verify = self.st.trace != null or self.st.calib != null or ptrace or std.c.getenv("ZINC_HOST_VERIFY") != null;
+        const host_verify = self.st.trace != null or self.st.calib != null or ptrace or libc.getenv("ZINC_HOST_VERIFY") != null;
         const dev = if (options == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
         const push_start = ttft.now();
@@ -959,7 +960,7 @@ pub const Session = struct {
     /// Greedy rounds on the device can bring back each row's argmax instead of the rows
     /// (nothing else reads them then); ZINC_ROUND_ROWS=1 keeps the rows (A/B).
     fn greedyRounds(self: *const Session, params: sampler.SampleParams) bool {
-        return params.temperature <= 0 and self.constraint == null and self.output == null and std.c.getenv("ZINC_ROUND_ROWS") == null;
+        return params.temperature <= 0 and self.constraint == null and self.output == null and libc.getenv("ZINC_ROUND_ROWS") == null;
     }
 
     /// Plain greedy decode here can likewise bring back only the argmax: at

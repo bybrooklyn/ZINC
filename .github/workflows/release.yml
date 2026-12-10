@@ -1,8 +1,9 @@
-# On a v* tag: build zn for x86_64 Linux and attach the binaries and SHA256SUMS to a release.
+# On a v* tag: build zn for x86_64 Linux and Windows and attach the binaries and SHA256SUMS.
 #   zn-x86_64-linux-avx512  x86_64_v4 + VNNI + GFNI (the expert kernels' fast path):
 #                           Zen 4/5, Ice Lake, Sapphire Rapids and later
 #   zn-x86_64-linux-v3      AVX2 (Haswell, Zen 1+): the experts run on the slower AVX2 path
 # glibc symbols pinned to 2.28 so the binaries run on older distributions too.
+# zn-x86_64-windows-{avx512,v3}.exe: the same two levels, with the chat UI built in.
 name: release
 on:
   push:
@@ -37,6 +38,14 @@ jobs:
             set -- $v
             zig build --release=fast -Dtarget=x86_64-linux-gnu.2.28 -Dcpu="$2" --prefix "out-$1"
             cp "out-$1/bin/zn" "dist/zn-x86_64-linux-$1"
+          done
+      - uses: oven-sh/setup-bun@v2
+      - name: Windows
+        run: |
+          for v in "avx512 x86_64_v4+avx512vnni+gfni" "v3 x86_64_v3"; do
+            set -- $v
+            zig build --release=fast -Dtarget=x86_64-windows -Dcpu="$2" -Dui=on --prefix "out-win-$1"
+            cp "out-win-$1/bin/zn.exe" "dist/zn-x86_64-windows-$1.exe"
           done
           cd dist && sha256sum zn-* > SHA256SUMS && cat SHA256SUMS
       - name: Release

@@ -54,12 +54,12 @@ pub fn priorDefault() bool {
 
 /// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).
 pub fn adaptDefault() bool {
-    return std.c.getenv("ZINC_SPEC_FIXED") == null;
+    return libc.getenv("ZINC_SPEC_FIXED") == null;
 }
 
 /// Two-branch rounds at this temperature (ZINC_TREE_GREEDY=1: only greedy ones, as before).
 pub fn treeAt(temperature: f32) bool {
-    return temperature <= 0 or std.c.getenv("ZINC_TREE_GREEDY") == null;
+    return temperature <= 0 or libc.getenv("ZINC_TREE_GREEDY") == null;
 }
 
 /// Online draft depth (Options.adapt): each draft position's acceptance (given the ones
@@ -663,6 +663,7 @@ pub const MtpDrafter = struct {
 };
 
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Mtp = @import("mtp.zig").Mtp;
 const sampler = @import("../tok/sampler.zig");
 

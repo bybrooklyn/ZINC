@@ -1,6 +1,7 @@
 //! Manual mode: a call waits here until POST /zinc/tools/approve decides it. Tool ids are
 //! random (128 bits, unguessable), so a decision finds its call by id alone.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Decision = enum { pending, allow, deny, always };
 
@@ -18,7 +19,7 @@ fn take() void {
 
 pub const id_len = 33; // "t" + 32 hex digits
 
-extern "c" fn getentropy(buf: [*]u8, len: usize) c_int; // glibc 2.25+, macOS
+const getentropy = @import("../sys/pc.zig").getentropy; // glibc 2.25+, macOS, RtlGenRandom
 
 /// A new tool id: "t" + 128 random bits in hex (the OS's CSPRNG).
 pub fn nextId(buf: *[id_len]u8) []const u8 {
@@ -103,8 +104,8 @@ pub fn decide(id: []const u8, conversation: ?[]const u8, d: Decision) bool {
 }
 
 pub fn sleepMs(ms: u64) void {
-    const ts: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
-    _ = std.c.nanosleep(&ts, null);
+    const ts: libc.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = libc.nanosleep(&ts, null);
 }
 
 test "a waiting call gets its decision; always is remembered" {

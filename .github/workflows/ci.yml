@@ -31,6 +31,8 @@ jobs:
       - run: zig build check -Dcpu=x86_64_v4+avx512vnni+gfni
       - run: zig build test-all -Dcpu=x86_64_v3 --release=fast --summary all --test-timeout 10m
       - run: python3 -c "import numpy" && python3 tools/predict/test_predict.py
+      - run: zig build -Dtarget=x86_64-windows -Dcpu=x86_64_v3 --release=fast # zn.exe links
+      - run: pwsh -NoProfile -Command '$null = [ScriptBlock]::Create((Get-Content -Raw install.ps1))'
   cross:
     runs-on: ubuntu-latest
     strategy:

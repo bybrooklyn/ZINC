@@ -3,6 +3,7 @@
 //! ZN_FUZZ_ITERS scales runs (default: a few hundred, CI time); ZN_FUZZ_SEED changes them.
 //! Each input runs under an allocation cap and a per-input leak check.
 const std = @import("std");
+const libc = @import("sys/pc.zig").c;
 const Value = std.json.Value;
 
 pub const Options = struct {
@@ -15,7 +16,7 @@ pub const Options = struct {
 };
 
 fn env(name: [*:0]const u8) ?u64 {
-    const s = std.c.getenv(name) orelse return null;
+    const s = libc.getenv(name) orelse return null;
     return std.fmt.parseInt(u64, std.mem.span(s), 10) catch null;
 }
 
@@ -84,7 +85,7 @@ pub fn run(
         var rng = std.Random.DefaultPrng.init(base +% i *% 0x9E3779B97F4A7C15);
         const input = try mutate(gpa, rng.random(), seeds, o);
         defer gpa.free(input);
-        if (std.c.getenv("ZN_FUZZ_SAVE")) |dir| save(std.mem.span(dir), name, input);
+        if (libc.getenv("ZN_FUZZ_SAVE")) |dir| save(std.mem.span(dir), name, input);
         var c: Capped = .{ .back = gpa, .cap = o.cap };
         const s = std.Io.Clock.awake.now(std.testing.io);
         f(ctx, c.allocator(), input) catch |err| if (err == error.Invariant) {

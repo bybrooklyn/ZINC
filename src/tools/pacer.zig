@@ -2,6 +2,7 @@
 //! host are at least its gap apart (calls running at once queue for their turn), and a host
 //! that refused rests, 30 s doubling to 10 min, while the chain asks the next engine.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Pacer = struct {
     mu: std.Io.Mutex = .init,
@@ -75,8 +76,8 @@ pub const Pacer = struct {
 pub var global: Pacer = .{};
 
 fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 

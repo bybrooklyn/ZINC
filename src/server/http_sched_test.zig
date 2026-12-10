@@ -1,5 +1,6 @@
 //! serve with the scheduler: concurrent streams over sockets, each the reply it gets alone.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const http = @import("http.zig");
 const engine = @import("../engine/model.zig");
@@ -26,20 +27,20 @@ const Peer = struct {
     body: std.ArrayList(u8) = .empty,
 
     fn run(p: *Peer, cfg: http.ServerConfig) void {
-        var fds: [2]std.c.fd_t = undefined;
-        _ = std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds);
+        var fds: [2]libc.fd_t = undefined;
+        _ = libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds);
         var small: c_int = 1; // the reply cannot run ahead of the peer
-        _ = std.c.setsockopt(fds[0], std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small, @sizeOf(c_int));
-        _ = std.c.write(fds[1], p.req.ptr, p.req.len);
-        _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+        _ = libc.setsockopt(fds[0], libc.SOL.SOCKET, libc.SO.SNDBUF, &small, @sizeOf(c_int));
+        _ = libc.write(fds[1], p.req.ptr, p.req.len);
+        _ = libc.shutdown(fds[1], libc.SHUT.WR);
         const t = std.Thread.spawn(.{}, http.testConnection, .{ testing.allocator, cfg, fds[0] }) catch return;
         var buf: [512]u8 = undefined;
         while (p.body.items.len < p.limit) {
-            const n = std.c.read(fds[1], &buf, buf.len);
+            const n = libc.read(fds[1], &buf, buf.len);
             if (n <= 0) break;
             p.body.appendSlice(testing.allocator, buf[0..@intCast(n)]) catch break;
         }
-        _ = std.c.close(fds[1]);
+        _ = libc.close(fds[1]);
         t.join();
     }
 
@@ -66,9 +67,9 @@ fn chat(comptime content: []const u8, comptime max: []const u8) []const u8 {
 }
 
 test "serve batches concurrent streams: each gets its own reply; one leaving stops alone" {
-    var previous: std.c.Sigaction = undefined;
-    _ = std.c.sigaction(.PIPE, &.{ .handler = .{ .handler = std.c.SIG.IGN }, .mask = std.mem.zeroes(std.c.sigset_t), .flags = 0 }, &previous);
-    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    var previous: libc.Sigaction = undefined;
+    _ = libc.sigaction(.PIPE, &.{ .handler = .{ .handler = libc.SIG.IGN }, .mask = std.mem.zeroes(libc.sigset_t), .flags = 0 }, &previous);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
     const alloc = testing.allocator;
     var tok = try tokenizer(alloc);
     defer tok.deinit();

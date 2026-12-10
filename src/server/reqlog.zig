@@ -91,9 +91,9 @@ pub fn end(truncated: bool) void {
     cur = .{};
 }
 
-const Tm = extern struct { sec: c_int, min: c_int, hour: c_int, mday: c_int, mon: c_int, year: c_int, wday: c_int, yday: c_int, isdst: c_int, gmtoff: c_long, zone: ?[*:0]const u8 };
+const Tm = @import("../sys/pc.zig").Tm;
 extern "c" fn time(t: ?*i64) i64;
-extern "c" fn localtime_r(t: *const i64, tm: *Tm) ?*Tm;
+const localtime_r = @import("../sys/pc.zig").localtime_r;
 
 fn wallClock() [3]u8 {
     const t = time(null);

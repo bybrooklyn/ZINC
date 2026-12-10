@@ -4,6 +4,7 @@
 //! kernels, both pipelined; pinned in place and through the pinned ring), then whole chunks
 //! with a host sleep standing in for the trunk at N/4, N/2 and N, against the CPU's kernels.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const bpx = @import("../engine/bpx.zig");
 const moe = @import("../engine/moe.zig");
 const xpf = @import("../engine/xpf.zig");
@@ -37,7 +38,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         return 1;
     };
     defer gpu.deinit();
-    if (std.c.getenv("ZINC_XPF_BENCH_N")) |v| N = std.fmt.parseInt(usize, std.mem.span(v), 10) catch N;
+    if (libc.getenv("ZINC_XPF_BENCH_N")) |v| N = std.fmt.parseInt(usize, std.mem.span(v), 10) catch N;
     const lay: bpx.Layout = .{ .layers = LH, .experts = E, .hidden = H, .inter = I };
     const bytes = try gpa.alignedAlloc(u8, .fromByteUnits(4096), lay.fileBytes());
     defer gpa.free(bytes);
@@ -176,7 +177,7 @@ fn skewed(gpa: std.mem.Allocator, rnd: std.Random, n: usize, p: *const [E]f32) !
 /// Whole chunks, tok/s: a host sleep for the trunk (ZINC_XPF_BENCH_TRUNK ms a layer at 512
 /// tokens, default 3: a GDN layer's ~12 at 2048, in proportion below), then the experts.
 fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
-    const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3 else 3;
+    const t512: f64 = if (libc.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3 else 3;
     try out.print("  chunks, tok/s, with a {d:.0} ms trunk a layer at 512 tokens (a host sleep, in proportion):\n", .{t512});
     try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 1/8  GPU+CPU 1/4  GPU+CPU 3/8  GPU+CPU 1/2  GPU+CPU 5/8\n");
     const shares = [_]f32{ 0, 0.125, 0.25, 0.375, 0.5, 0.625 };

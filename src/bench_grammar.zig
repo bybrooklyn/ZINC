@@ -2,6 +2,7 @@
 //! tokenizer, then a tool call's tokens/s on the tiny model with forced runs batched and
 //! stepped. Args: [tokenizer.json] (default ~/.q4z/models/tokenizer.json).
 const std = @import("std");
+const libc = @import("zinc").libc;
 const zinc = @import("zinc");
 const bpe = zinc.bpe;
 const grammar = zinc.grammar;
@@ -29,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var args = init.minimal.args.iterate();
     _ = args.next();
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
     const path = args.next() orelse try std.fmt.allocPrint(a, "{s}/.q4z/models/tokenizer.json", .{home});
     const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20));
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(a, json);

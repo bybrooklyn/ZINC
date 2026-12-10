@@ -1,5 +1,6 @@
 //! The built-in tools (docs/29) and the wrappers for run_code and MCP servers.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const tool = @import("tool.zig");
 const extract = @import("extract.zig");
 const bm25 = @import("bm25.zig");
@@ -105,8 +106,8 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
 fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
     var rnd: [8]u8 = undefined;
     io.random(&rnd);
-    const p = try std.fmt.allocPrint(a, "{s}/zinc-ws-{x}", .{ std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp"), rnd });
-    try std.Io.Dir.cwd().createDir(io, p, .fromMode(0o700));
+    const p = try std.fmt.allocPrint(a, "{s}/zinc-ws-{x}", .{ std.mem.span(libc.getenv("TMPDIR") orelse "/tmp"), rnd });
+    try std.Io.Dir.cwd().createDir(io, p, if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(0o700));
     return p;
 }
 

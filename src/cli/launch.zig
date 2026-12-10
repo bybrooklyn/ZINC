@@ -1,9 +1,10 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("../server/http.zig");
 const running = @import("running.zig");
 const os_mod = @import("../sys/os.zig");
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+const setenv = @import("../sys/pc.zig").setenv;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn setsid() c_int;
@@ -95,7 +96,7 @@ pub fn serveSpawnArgv(a: std.mem.Allocator, exe: []const u8, port: u16, serve_ar
 }
 
 fn onPath(io: std.Io, a: std.mem.Allocator, name: []const u8) bool {
-    const path = std.mem.span(std.c.getenv("PATH") orelse "/usr/bin:/bin");
+    const path = std.mem.span(libc.getenv("PATH") orelse "/usr/bin:/bin");
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |d| {
         const p = std.fs.path.join(a, &.{ d, name }) catch return false;
@@ -108,11 +109,11 @@ fn onPath(io: std.Io, a: std.mem.Allocator, name: []const u8) bool {
 
 pub fn systemdWanted(io: std.Io, a: std.mem.Allocator) bool {
     if (@import("builtin").os.tag != .linux) return false;
-    if (std.c.getenv("ZINC_NO_SCOPE") != null) return false;
+    if (libc.getenv("ZINC_NO_SCOPE") != null) return false;
     // systemd-run --user needs the user bus; without XDG_RUNTIME_DIR /
     // DBUS_SESSION_BUS_ADDRESS it dies instantly ("Failed to connect to user
     // scope bus ..."). Say so by going plain instead of failing.
-    if (std.c.getenv("XDG_RUNTIME_DIR") == null and std.c.getenv("DBUS_SESSION_BUS_ADDRESS") == null) return false;
+    if (libc.getenv("XDG_RUNTIME_DIR") == null and libc.getenv("DBUS_SESSION_BUS_ADDRESS") == null) return false;
     return onPath(io, a, "systemd-run");
 }
 
@@ -154,9 +155,19 @@ fn logTail(io: std.Io, a: std.mem.Allocator, path: []const u8, max: usize) []con
     return raw[nl + 1 ..];
 }
 
-fn spawnDetached(a: std.mem.Allocator, argv: []const []const u8, log_path: []const u8) !std.c.pid_t {
+const win = @import("builtin").os.tag == .windows;
+const wp = @import("../sys/win_proc.zig");
+
+fn spawnDetached(io: std.Io, a: std.mem.Allocator, argv: []const []const u8, log_path: []const u8) !Detached {
+    if (win) {
+        var f = std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = true }) catch return error.SpawnFailed;
+        defer f.close(io);
+        _ = wp.writeLogHeader(io, &f, argv);
+        var child = std.process.spawn(io, .{ .argv = argv, .stdout = .{ .file = f }, .stderr = .{ .file = f } }) catch return error.SpawnFailed;
+        return .{ .child = &child };
+    }
     const forked = std.c.fork();
-    if (forked != 0) return if (forked > 0) forked else error.SpawnFailed;
+    if (forked != 0) return if (forked > 0) .{ .pid = forked } else error.SpawnFailed;
     // child: new session, log as stdout+stderr from the first byte, detached
     // from the terminal. No chdir: the owner's cwd may hold relative paths in
     // --serve-args (e.g. --model ./m) and selfExe is absolute anyway.
@@ -198,15 +209,29 @@ fn spawnDetached(a: std.mem.Allocator, argv: []const []const u8, log_path: []con
 
 const ChildEnd = union(enum) { running, exited: u8, signaled: u8 };
 
-/// Reaps once and reports how the child ended (null while running).
-fn pollChild(pid: std.c.pid_t) ?ChildEnd {
-    if (pid <= 0) return ChildEnd{ .exited = 127 };
-    var status: c_int = 0;
-    if (std.c.waitpid(pid, &status, std.c.W.NOHANG) != pid) return null;
-    const s: u32 = @bitCast(status);
-    if (std.c.W.IFEXITED(s)) return .{ .exited = @intCast(std.c.W.EXITSTATUS(s)) };
-    if (std.c.W.IFSIGNALED(s)) return .{ .signaled = @intCast(s & 0x7f) }; // TERMSIG is a SIG enum here
-    return .{ .exited = 127 };
+const Detached = union(enum) { pid: libc.pid_t, child: *std.process.Child };
+
+fn pollChild(d: Detached) ?ChildEnd {
+    switch (d) {
+        .pid => |pid| {
+            if (win) return null; // unreachable: Windows children only
+            if (pid <= 0) return ChildEnd{ .exited = 127 };
+            var status: c_int = 0;
+            if (std.c.waitpid(pid, &status, std.c.W.NOHANG) != pid) return null;
+            const s: u32 = @bitCast(status);
+            if (std.c.W.IFEXITED(s)) return .{ .exited = @intCast(std.c.W.EXITSTATUS(s)) };
+            if (std.c.W.IFSIGNALED(s)) return .{ .signaled = @intCast(s & 0x7f) };
+            return .{ .exited = 127 };
+        },
+        .child => |ch| {
+            if (!win) return null; // unreachable: Windows children only
+            const h: *anyopaque = @ptrCast(ch.id.?);
+            if (!wp.waitExit(h, 0)) return null;
+            var code: u32 = 0;
+            _ = wp.exitCode(h, &code);
+            return .{ .exited = @intCast(@min(code, 255)) };
+        },
+    }
 }
 
 fn childEndText(end: ChildEnd) []const u8 {
@@ -244,7 +269,7 @@ fn startLock(io: std.Io, a: std.mem.Allocator, home: []const u8) c_int {
 }
 
 fn startUnlock(fd: c_int) void {
-    if (fd < 0) return;
+    if (fd < 0 or win) return;
     _ = flock(fd, 8); // LOCK_UN
     _ = std.c.close(fd);
 }
@@ -277,7 +302,7 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u1
         if (attempt > 0) try out.print("\nzn: systemd scope unusable; retrying plain (no 22G cap)\n", .{});
         try out.print("zn: starting Zinc", .{});
         try out.flush();
-        const pid = spawnDetached(a, argv, log_path) catch {
+        const detached = spawnDetached(io, a, argv, log_path) catch {
             try out.print("\nzn: could not start `zn serve` (see {s})\n", .{log_path});
             try out.flush();
             return false;
@@ -292,7 +317,7 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u1
                 return true;
             }
             const elapsed_s: u64 = @intCast(@divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
-            if (pollChild(pid)) |end| {
+            if (pollChild(detached)) |end| {
                 const tail = logTail(io, a, log_path, 2048);
                 if (scoped and scopeBusFailure(tail)) break; // -> plain retry
                 try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} ({s}). Last lines of {s}:\n{s}\n", .{ port, childEndText(end), log_path, tail });
@@ -300,10 +325,13 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u1
                 return false;
             }
             if (elapsed_s >= start_timeout_s) {
-                _ = pollChild(pid); // reap state is final now either way
+                _ = pollChild(detached); // reap state is final now either way
                 try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (still running; killing it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, start_timeout_s, log_path, logTail(io, a, log_path, 2048), port });
                 try out.flush();
-                _ = kill(pid, 15);
+                switch (detached) {
+                    .pid => |p| _ = kill(p, 15),
+                    .child => |c| c.kill(io),
+                }
                 return false;
             }
             if (elapsed_s >= next_report) {
@@ -395,7 +423,7 @@ fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
     for ([_][]const u8{ "apps", "memories", "goals", "plugins", "image_generation", "browser_use", "computer_use", "in_app_browser" }) |f| {
         try list.appendSlice(a, &.{ "--disable", f });
     }
-    const home = if (std.c.getenv("CODEX_HOME")) |h| try a.dupe(u8, std.mem.span(h)) else try std.fmt.allocPrint(a, "{s}/.codex", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
+    const home = if (libc.getenv("CODEX_HOME")) |h| try a.dupe(u8, std.mem.span(h)) else try std.fmt.allocPrint(a, "{s}/.codex", .{std.mem.span(libc.getenv("HOME") orelse "/tmp")});
     const cfg_path = try std.fmt.allocPrint(a, "{s}/config.toml", .{home});
     const cfg = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(4 << 20)) catch return list.items;
     for (try mcpServers(a, cfg)) |name| {
@@ -409,7 +437,7 @@ fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
 fn opencodeConfig(io: std.Io, a: std.mem.Allocator, port: u16) ![:0]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(a, "{{\"model\":\"zinc/{s}\",\"provider\":{{\"zinc\":{{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"zinc (local)\",\"options\":{{\"baseURL\":\"http://127.0.0.1:{d}/v1\",\"apiKey\":\"zinc\"}},\"models\":{{\"{s}\":{{\"name\":\"Qwen4-35B-A3B (zinc)\",\"limit\":{{\"context\":1048576,\"output\":32768}}}}}}}}}}", .{ http.model_id, port, http.model_id });
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const path = try std.fmt.allocPrint(a, "{s}/.config/opencode/opencode.json", .{home});
     if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20))) |raw| {
         if (std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) |v| {
@@ -459,7 +487,7 @@ pub fn runAgent(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, p
 fn runAgentAlive(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, persist: bool, extra_args: []const []const u8, out: *std.Io.Writer, alive: bool) !u8 {
     _ = persist;
     const split = splitServeArgs(extra_args);
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const dry = blk: {
         for (split.rest) |x| if (std.mem.eql(u8, x, "--dry-run")) break :blk true;
         break :blk false;
@@ -526,6 +554,23 @@ fn runAgentAlive(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, 
         argv[i + 1] = z.ptr;
     }
     argv[passthru.items.len + 1] = null;
+    if (win) { // no fork/exec: spawn the agent and wait for it
+        var child = std.process.spawn(io, .{ .argv = blk: {
+            var av = try alloc.alloc([]const u8, passthru.items.len + 1);
+            av[0] = sp.binary;
+            @memcpy(av[1..], passthru.items);
+            break :blk av;
+        } }) catch {
+            try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, hint, sp.binary });
+            try out.flush();
+            return 127;
+        };
+        const term = child.wait(io) catch return 127;
+        return switch (term) {
+            .exited => |c| c,
+            else => 127,
+        };
+    }
     _ = execvp(sp.binary.ptr, @ptrCast(argv.ptr));
     try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, hint, sp.binary });
     try out.flush();
@@ -615,7 +660,7 @@ test "spawnDetached: child stderr lands in a readable log from byte one; bad exe
     const root = buf[0..try tmp.dir.realPath(io, &buf)];
     // a good child: its marker must be in the log, file mode readable
     const log1 = try std.fmt.allocPrint(a, "{s}/ok.log", .{root});
-    const pid1 = try spawnDetached(a, &.{ "/bin/sh", "-c", "echo marker-out; echo marker-err >&2; exit 3" }, log1);
+    const pid1 = try spawnDetached(io, a, &.{ "/bin/sh", "-c", "echo marker-out; echo marker-err >&2; exit 3" }, log1);
     var end1: ?ChildEnd = null;
     for (0..200) |_| {
         if (pollChild(pid1)) |e| {
@@ -635,7 +680,7 @@ test "spawnDetached: child stderr lands in a readable log from byte one; bad exe
     try std.testing.expect(got1.len > 0);
     // a missing exe: 127, and the log names the exec failure (was: silent)
     const log2 = try std.fmt.allocPrint(a, "{s}/bad.log", .{root});
-    const pid2 = try spawnDetached(a, &.{"/nonexistent/zn-serve"}, log2);
+    const pid2 = try spawnDetached(io, a, &.{"/nonexistent/zn-serve"}, log2);
     var end2: ?ChildEnd = null;
     for (0..200) |_| {
         if (pollChild(pid2)) |e| {

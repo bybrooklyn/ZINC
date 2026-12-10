@@ -3,6 +3,7 @@
 //! commands, on a background thread) and /zinc/setup/finish restarts as `zn serve`.
 //! Progress is the step's last output line and its last percentage, polled as JSON.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const steps = @import("../cli/setup_steps.zig");
 const stats = @import("stats.zig");
 
@@ -86,7 +87,7 @@ pub fn runNoted(io: std.Io, argv: []const []const u8) bool {
     var child = std.process.spawn(io, .{ .argv = all[0 .. pre.len + argv.len], .stdin = .ignore, .stdout = .pipe }) catch return false;
     var buf: [4096]u8 = undefined;
     while (true) {
-        const n = std.c.read(child.stdout.?.handle, &buf, buf.len);
+        const n = libc.read(child.stdout.?.handle, &buf, buf.len);
         if (n <= 0) break;
         note(buf[0..@intCast(n)]);
     }
@@ -257,8 +258,8 @@ fn zstr(buf: []u8, n: anytype) ?[:0]const u8 {
 
 fn restart(o: Options) void {
     const c = config.?;
-    var ts: std.c.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }; // the reply goes out first
-    _ = std.c.nanosleep(&ts, null);
+    var ts: libc.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }; // the reply goes out first
+    _ = libc.nanosleep(&ts, null);
     var exe_buf: [std.fs.max_path_bytes:0]u8 = undefined;
     const exe = selfExe(&exe_buf);
     exe_buf[exe.len] = 0;
@@ -269,8 +270,8 @@ fn restart(o: Options) void {
     const argv = [_:null]?[*:0]const u8{ "zn", "serve", "--ctx", ctx, "--port", port, "--gpu", if (o.gpu) "auto" else "off" };
     // the listening socket and connections must not outlive the exec: the new server binds the port
     var fd: c_int = 3;
-    while (fd < 1024) : (fd += 1) _ = std.c.close(fd);
-    _ = std.c.execve(exe_buf[0..exe.len :0], &argv, std.c.environ);
+    while (fd < 1024) : (fd += 1) _ = libc.close(fd);
+    _ = libc.execve(exe_buf[0..exe.len :0], &argv, libc.environ);
     std.process.exit(1);
 }
 
@@ -320,8 +321,8 @@ test "status without setup mode, start refused" {
         const done = finished;
         lock.unlock();
         if (done) break;
-        var ts: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-        _ = std.c.nanosleep(&ts, null);
+        var ts: libc.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = libc.nanosleep(&ts, null);
     }
     const s2 = try status(a, false);
     defer a.free(s2);

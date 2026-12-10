@@ -3,6 +3,7 @@
 //! anonymous, committed a 4 KB page at a time as slots fill, up to the budget. Slots are
 //! laid out way by way, so `setWays` can give the top ways' pages back (the governor).
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 
 pub const ways = 8;
 const ref_bit: u64 = 1 << 63;
@@ -45,9 +46,9 @@ pub const RowCache = struct {
         const n_sets = std.math.floorPowerOfTwo(usize, want);
         // zeroed anonymous maps (an empty Set is all zero), committed as touched
         const sm = try anon(n_sets * @sizeOf(Set));
-        errdefer std.posix.munmap(sm);
+        errdefer vmem.munmap(sm);
         const dm = try anon(n_sets * ways * row_bytes);
-        errdefer std.posix.munmap(dm);
+        errdefer vmem.munmap(dm);
         const c = try std.heap.page_allocator.create(RowCache);
         const sets: [*]Set = @ptrCast(sm.ptr);
         c.* = .{ .sets = sets[0..n_sets], .data = dm, .row_bytes = row_bytes, .src = src };
@@ -55,8 +56,8 @@ pub const RowCache = struct {
     }
 
     pub fn destroy(c: *RowCache) void {
-        std.posix.munmap(c.data);
-        std.posix.munmap(@alignCast(std.mem.sliceAsBytes(c.sets)));
+        vmem.munmap(c.data);
+        vmem.munmap(@alignCast(std.mem.sliceAsBytes(c.sets)));
         std.heap.page_allocator.destroy(c);
     }
 
@@ -65,7 +66,7 @@ pub const RowCache = struct {
     }
 
     fn anon(len: usize) ![]align(std.heap.page_size_min) u8 {
-        const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        const m = try vmem.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         // 4 KB pages: random sets would commit 2 MB pages at once (THP "always")
         @import("../sys/os.zig").adviseLinux(m.ptr, m.len, "NOHUGEPAGE");
         return m;
@@ -91,7 +92,7 @@ pub const RowCache = struct {
             s.release();
         }
         const from = std.mem.alignForward(usize, k * c.sets.len * c.row_bytes, std.heap.page_size_min);
-        if (from < c.data.len) std.posix.madvise(@alignCast(c.data.ptr + from), c.data.len - from, std.posix.MADV.DONTNEED) catch {};
+        if (from < c.data.len) vmem.madvise(@alignCast(c.data.ptr + from), c.data.len - from, vmem.MADV.DONTNEED) catch {};
     }
 
     /// Row r into out (row_bytes); false if not cached.

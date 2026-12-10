@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
@@ -32,7 +33,7 @@ pub const KvCodec = enum { bf16, nvfp4, int8 };
 fn kvCodecEnv() KvCodec {
     // tests choose their codec themselves; the environment must not change their bounds
     if (@import("builtin").is_test) return .bf16;
-    const v = std.c.getenv("ZINC_KV") orelse return .bf16;
+    const v = libc.getenv("ZINC_KV") orelse return .bf16;
     const s = std.mem.span(v);
     if (std.mem.eql(u8, s, "nvfp4")) return .nvfp4;
     if (std.mem.eql(u8, s, "int8")) return .int8;

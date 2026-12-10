@@ -1,6 +1,7 @@
 //! A verified ZIR package as a `Checkpoint` (docs/23 stage 2): tensors by name over mapped
 //! shards, file entries by name, and the Q4ZB experts mapped back to back.
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const mf = @import("manifest.zig");
 const zv = @import("verify.zig");
 const stamp = @import("stamp.zig");
@@ -154,8 +155,8 @@ const Shards = struct {
             defer f.close(s.io);
             const len: usize = @intCast(s.m.shards[p.shard].bytes);
             if ((try f.stat(s.io)).size != len) return error.ShardSize; // the stamp saw it; changed since
-            const mp = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
-            errdefer std.posix.munmap(mp);
+            const mp = try vmem.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+            errdefer vmem.munmap(mp);
             try s.ck.mappings.append(s.ck.arena.allocator(), mp);
             @import("../engine/filemap.zig").add(mp, f.handle, 0);
             s.maps[p.shard] = mp;
@@ -173,17 +174,19 @@ const Shards = struct {
     /// the reservation holds no pages until they are touched. (The old code
     /// copied the whole 13 GiB file into anonymous memory whenever the page
     /// size was not 4 KiB — the load-time memory flood on Apple silicon.)
+    /// Windows has no FIXED file views: the whole range is copied instead.
     fn experts(s: *Shards, e: *const mf.Entry) ![]const u8 {
         if (e.parts.len == 1) return s.bytes(e.parts[0]);
         var total: usize = 0;
         for (e.parts) |p| total += @intCast(p.bytes);
         const pg = std.heap.pageSize();
-        const res = try std.posix.mmap(null, std.mem.alignForward(usize, total, pg), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        errdefer std.posix.munmap(res);
+        const win = @import("builtin").os.tag == .windows;
+        const res = try vmem.mmap(null, std.mem.alignForward(usize, total, pg), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        errdefer vmem.munmap(res);
         try s.ck.mappings.append(s.ck.arena.allocator(), res);
         // Interior pages become file-backed; edge bytes stay in the anonymous
         // reservation and are filled below. Demand faults: mmap itself reads nothing.
-        _ = std.posix.madvise(@ptrCast(@alignCast(@constCast(res.ptr))), res.len, std.posix.MADV.RANDOM) catch {};
+        if (!win) _ = vmem.madvise(@ptrCast(@alignCast(@constCast(res.ptr))), res.len, vmem.MADV.RANDOM) catch {};
         var at: usize = 0;
         var file_ranges: std.ArrayList([2]usize) = .empty;
         errdefer file_ranges.deinit(s.ck.arena.allocator());
@@ -193,6 +196,11 @@ const Shards = struct {
             const n: usize = @intCast(p.bytes);
             if ((try f.stat(s.io)).size < p.offset + n) return error.ShardSize;
             const dst = res[at..][0..n];
+            if (win) { // no FIXED file views: copy the part into the reservation
+                if (try f.readPositionalAll(s.io, dst, p.offset) != n) return error.ShardSize;
+                at += n;
+                continue;
+            }
             const addr = @intFromPtr(dst.ptr);
             // Interior pages must be aligned in both the reservation and the shard;
             // that needs addr == p.offset (mod pg). Builder parts start at 0 in
@@ -204,11 +212,11 @@ const Shards = struct {
             // underflows). Whole part copied then; edge copies stay in bounds.
             const e0, const e1 = partEdges(addr, n, pg, congruent);
             if (e1 > e0) {
-                _ = try std.posix.mmap(@alignCast(dst.ptr + e0), e1 - e0, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.handle, @intCast(p.offset + e0));
+                _ = try vmem.mmap(@alignCast(dst.ptr + e0), e1 - e0, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.handle, @intCast(p.offset + e0));
                 // Register the file-backed interior only: edge pages are copied,
                 // so lookup must not hand them a file offset (xtier/idle would
                 // remap them from the file and lose the copied bytes).
-                @import("../engine/filemap.zig").add(dst[e0..e1], @intCast(f.handle), @intCast(p.offset + e0));
+                @import("../engine/filemap.zig").add(dst[e0..e1], f.handle, @intCast(p.offset + e0));
                 try file_ranges.append(s.ck.arena.allocator(), .{ at + e0, at + e1 });
             }
             // Edge bytes (at most two partial pages a part, or the whole part when

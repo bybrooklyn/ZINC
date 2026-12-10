@@ -1,6 +1,7 @@
 //! A chat request's constraint: response_format (OpenAI), text.format (Responses),
 //! output_format (Anthropic), tools and tool_choice in each API's shape.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const bpe = @import("bpe.zig");
 const schema = @import("grammar_schema.zig");
 const gc = @import("grammar_constraint.zig");
@@ -133,7 +134,7 @@ pub fn start(gpa: std.mem.Allocator, tok: *const bpe.Tokenizer, shared: ?*const 
         gpa.destroy(o);
     };
     a.c = try gc.Constraint.init(gpa, v, tok, g, sp.mode, thinking, stops);
-    a.c.batch = std.c.getenv("ZINC_NO_FORCED_BATCH") == null; // A/B: forced tokens one step each
+    a.c.batch = libc.getenv("ZINC_NO_FORCED_BATCH") == null; // A/B: forced tokens one step each
     return a;
 }
 

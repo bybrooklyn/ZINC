@@ -5,6 +5,7 @@
 //! its graphs; verify_dev rounds). Together, streams go through batch_round.zig: each adds
 //! its pending token and drafts, and a stream with drafts is cut back by `keep`.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
@@ -84,7 +85,7 @@ pub const BatchDev = struct {
         const c = &m.cfg;
         const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
         if (d.ad) |a| a.dropMirror(); // the streams' own mirrors take its place
-        return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd, .pingpong = if (std.c.getenv("ZINC_PINGPONG")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true };
+        return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd, .pingpong = if (libc.getenv("ZINC_PINGPONG")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true };
     }
 
     pub fn deinit(b: *BatchDev) void {

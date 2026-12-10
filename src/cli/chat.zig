@@ -1,6 +1,7 @@
 //! `zn chat`: an interactive chat REPL on one engine session (each turn prefills only what
 //! is new), or one reply with --prompt or piped stdin.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -118,7 +119,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const o = parseArgs(io, home, args) orelse {
         try stderr.writeAll(usage_text);
         try stderr.flush();
@@ -243,7 +244,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         .params = serve.sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
         .ascii_only = o.ascii_only,
     };
-    if (std.c.getenv("ZINC_CHAT_MARKS")) |v| eng.keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3;
+    if (libc.getenv("ZINC_CHAT_MARKS")) |v| eng.keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3;
     defer eng.deinit();
     var c = ctx.chat(.{ .local = &eng });
     defer c.deinit();

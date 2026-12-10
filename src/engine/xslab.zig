@@ -4,6 +4,7 @@
 //! top slabs (their VRAM goes back at once), growing maps new ones. Without virtual memory
 //! support the region is one fixed allocation (`fixed`).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 
@@ -19,7 +20,7 @@ pub const Region = struct {
     /// Room for `max` bytes in slabs of about `slab` bytes; `start` bytes mapped now.
     pub fn init(gpa: std.mem.Allocator, max: usize, slab: usize, start: usize) !Region {
         const g = B.vmmGranularity();
-        if (g == 0 or std.c.getenv("ZINC_NO_VMM") != null) {
+        if (g == 0 or libc.getenv("ZINC_NO_VMM") != null) {
             var r: Region = .{ .gpa = gpa, .slab = @max(1, start), .fixed = true };
             if (start > 0) {
                 r.base = try B.alloc(start);

@@ -6,6 +6,7 @@
 //! trips. GDN state moves to the GPU after prefill (push) and back after decode (pull), so
 //! prefill, snapshots and the disk cache are unchanged.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const Model = @import("model.zig").Model;
@@ -273,19 +274,19 @@ pub const Dev = struct {
         // CPU it would only take a handoff slot from batch_pp's rings (handoff.zig has 6).
         for (d.pinned[0..2]) |r| gpu.hand.map(r);
         // one graph per run of launches between copies (ZINC_NO_GRAPHS=1: plain launches)
-        old_head = std.c.getenv("ZINC_OLD_GDN_HEAD") != null;
-        serial_shared = std.c.getenv("ZINC_SERIAL_SHARED") != null;
-        gdn_seq = std.c.getenv("ZINC_GDN_SEQ") != null;
+        old_head = libc.getenv("ZINC_OLD_GDN_HEAD") != null;
+        serial_shared = libc.getenv("ZINC_SERIAL_SHARED") != null;
+        gdn_seq = libc.getenv("ZINC_GDN_SEQ") != null;
         // on by default (ZINC_GPU_ATTN=0: the CPU core); tests set gpu_attn themselves
-        if (std.c.getenv("ZINC_GPU_ATTN")) |v| {
+        if (libc.getenv("ZINC_GPU_ATTN")) |v| {
             gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         } else if (!@import("builtin").is_test) gpu_attn = true;
         // the PLE core on the GPU (ZINC_PLE_GPU=1; k_ple_core is CUDA-only, checked per step)
-        if (std.c.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0");
-        gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("ZINC_NO_GRAPHS") == null;
+        if (libc.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0");
+        gpu.graphs_on = hal.Backend.graphsAvailable() and libc.getenv("ZINC_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
-        gpu.act8 = if (std.c.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        no_fuse = std.c.getenv("ZINC_NO_FUSE") != null;
+        gpu.act8 = if (libc.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        no_fuse = libc.getenv("ZINC_NO_FUSE") != null;
         // its shape-specialized kernels; a q6 trunk keeps the descriptor gpu_opt.setup picked
         // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
         if (@import("descr.zig").match(c)) |m| {
@@ -296,8 +297,8 @@ pub const Dev = struct {
             gpu.spec.model = null;
         }
         if (!@import("builtin").is_test) std.debug.print("kernels: {s}\n", .{if (gpu.spec.model) |m| m.name else "generic"});
-        if (std.c.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
-        if (std.c.getenv("ZINC_XROUTE")) |v| {
+        if (libc.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
+        if (libc.getenv("ZINC_XROUTE")) |v| {
             xroute.on = v[0] != '0';
             xroute.pipe = v[0] != '1';
         }
@@ -1270,7 +1271,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     const c = &model.cfg;
     const nres = residentLayers(gpu, model);
     const per = xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, bpx.widest(model)) * c.num_experts;
-    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres, per) else blk: {
+    const mb: u64 = if (libc.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres, per) else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
@@ -1321,7 +1322,7 @@ fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, nres: usize, per: 
 /// Layers whose experts all go to VRAM (ZINC_XRES_LAYERS, else the plan's), as many as
 /// fit now beside the room still to come; they come before the cache's slots.
 fn residentLayers(gpu: *Gpu, model: *const Model) usize {
-    const want: usize = if (std.c.getenv("ZINC_XRES_LAYERS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (placement.current) |p| p.xres_layers else 0;
+    const want: usize = if (libc.getenv("ZINC_XRES_LAYERS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (placement.current) |p| p.xres_layers else 0;
     if (want == 0) return 0;
     const c = &model.cfg;
     const per = xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, bpx.widest(model)) * c.num_experts;

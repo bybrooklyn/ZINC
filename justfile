@@ -89,6 +89,7 @@ ci: fmt-check
     if [[ $gpu == 1 ]]; then ZINC_PTX=61 nice -n 19 zig build test-gpu --release=fast --summary all --test-timeout 10m; fi
     nice -n 19 zig build --release=fast
     for t in aarch64-macos aarch64-linux; do nice -n 19 zig build -Dtarget=$t --release=fast --prefix .zig-cache/cross/$t; done
+    nice -n 19 zig build -Dtarget=x86_64-windows --release=fast
 
 # copy zn to ~/.local/bin (or ZINC_BIN_DIR)
 install: build

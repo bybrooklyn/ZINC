@@ -9,6 +9,7 @@
 //! ZINC_XPF_SKIP=1: a layer's first je pieces copy ahead as before, the rest wait for its
 //! routing and copy only the experts a token routes to (xpf_cost.earlyPieces).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
@@ -69,7 +70,7 @@ pub const Opts = struct {
         return o;
     }
     fn env(name: [*:0]const u8) ?[]const u8 {
-        return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+        return if (libc.getenv(name)) |v| std.mem.span(v) else null;
     }
 };
 

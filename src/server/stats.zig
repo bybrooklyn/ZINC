@@ -1,6 +1,7 @@
 //! GET /zinc/stats: the machine (CPU, RAM, swap, GPU) and the engine (throughput, context,
 //! experts) as JSON for the chat UI's stats panel. Cheap: a few /proc reads, cuMemGetInfo, NVML.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const nvml = @import("nvml.zig");
 const os = @import("../sys/os.zig");
@@ -95,12 +96,12 @@ pub fn field(text: []const u8, name: []const u8) ?u64 {
 }
 
 pub fn readFile(path: [*:0]const u8, buf: []u8) []const u8 {
-    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const fd = libc.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return "";
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     var n: usize = 0;
     while (n < buf.len) {
-        const got = std.c.read(fd, buf[n..].ptr, buf.len - n);
+        const got = libc.read(fd, buf[n..].ptr, buf.len - n);
         if (got <= 0) break;
         n += @intCast(got);
     }

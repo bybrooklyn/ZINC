@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Config = @import("config.zig").Config;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
@@ -229,7 +230,7 @@ pub var idx_seq = false;
 
 /// Whether a chunk of n tokens selects all at once (chunkSelect), not token by token.
 pub fn batched(n: usize) bool {
-    return !(idx_seq or n < 4 or std.c.getenv("ZINC_IDX_SEQ") != null);
+    return !(idx_seq or n < 4 or libc.getenv("ZINC_IDX_SEQ") != null);
 }
 
 /// A prefill chunk's attention: n tokens from position p0, one row each in qg, kk, vv, iq
@@ -507,7 +508,7 @@ pub fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []co
 /// ZINC_ATTN_HEADS=1 (or this, true): BF16 attention head by head, not a KV head's group.
 pub var no_group: ?bool = null;
 fn noGroup() bool {
-    if (no_group == null) no_group = std.c.getenv("ZINC_ATTN_HEADS") != null;
+    if (no_group == null) no_group = libc.getenv("ZINC_ATTN_HEADS") != null;
     return no_group.?;
 }
 

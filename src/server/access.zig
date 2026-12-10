@@ -2,6 +2,7 @@
 //! included; any other peer needs the API key. Host/Origin are checked for keyless peers
 //! (a DNS-rebinding guard for browsers). MCP edits and restarts need the key from every peer.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Peer = enum { loopback, tailscale, other };
 /// no_key: a route that needs the key while none is set.
@@ -22,13 +23,13 @@ pub fn classify6(a: [16]u8) Peer {
 }
 
 /// The peer of a connected socket; AF_UNIX (tests, local tools) counts as loopback.
-pub fn ofFd(fd: std.c.fd_t) Peer {
-    var ss: std.c.sockaddr.storage = undefined;
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
-    if (std.c.getpeername(fd, @ptrCast(&ss), &len) != 0) return .other;
-    const fam = @as(*const std.c.sockaddr, @ptrCast(&ss)).family;
-    if (fam == std.c.AF.UNIX) return .loopback;
-    const p: Peer = if (fam == std.c.AF.INET) classify4(@bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr)) else if (fam == std.c.AF.INET6) classify6(@as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr) else .other;
+pub fn ofFd(fd: libc.fd_t) Peer {
+    var ss: libc.sockaddr.storage = undefined;
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.storage);
+    if (libc.getpeername(fd, @ptrCast(&ss), &len) != 0) return .other;
+    const fam = @as(*const libc.sockaddr, @ptrCast(&ss)).family;
+    if (fam == libc.AF.UNIX) return .loopback;
+    const p: Peer = if (fam == libc.AF.INET) classify4(@bitCast(@as(*const libc.sockaddr.in, @ptrCast(&ss)).addr)) else if (fam == libc.AF.INET6) classify6(@as(*const libc.sockaddr.in6, @ptrCast(&ss)).addr) else .other;
     return if (p == .tailscale) viaTailscale(p, localIsTailscale(fd)) else p;
 }
 
@@ -38,18 +39,18 @@ pub fn viaTailscale(p: Peer, local_ts: bool) Peer {
     return if (p == .tailscale and !local_ts) .other else p;
 }
 
-fn localIsTailscale(fd: std.c.fd_t) bool {
-    var ss: std.c.sockaddr.storage = undefined;
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
-    if (std.c.getsockname(fd, @ptrCast(&ss), &len) != 0) return false;
-    const fam = @as(*const std.c.sockaddr, @ptrCast(&ss)).family;
-    if (fam == std.c.AF.INET6) {
-        const a = @as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr;
+fn localIsTailscale(fd: libc.fd_t) bool {
+    var ss: libc.sockaddr.storage = undefined;
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.storage);
+    if (libc.getsockname(fd, @ptrCast(&ss), &len) != 0) return false;
+    const fam = @as(*const libc.sockaddr, @ptrCast(&ss)).family;
+    if (fam == libc.AF.INET6) {
+        const a = @as(*const libc.sockaddr.in6, @ptrCast(&ss)).addr;
         if (!std.mem.eql(u8, a[0..12], &[12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) return classify6(a) == .tailscale;
         return std.meta.eql(tailscaleAddr(), a[12..16].*);
     }
-    if (fam != std.c.AF.INET) return false;
-    const a: [4]u8 = @bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr);
+    if (fam != libc.AF.INET) return false;
+    const a: [4]u8 = @bitCast(@as(*const libc.sockaddr.in, @ptrCast(&ss)).addr);
     return std.meta.eql(tailscaleAddr(), a);
 }
 
@@ -179,15 +180,16 @@ const IfAddrs = extern struct {
     next: ?*IfAddrs,
     name: [*:0]const u8,
     flags: c_uint,
-    addr: ?*std.c.sockaddr,
-    netmask: ?*std.c.sockaddr,
-    ifu: ?*std.c.sockaddr,
+    addr: ?*libc.sockaddr,
+    netmask: ?*libc.sockaddr,
+    ifu: ?*libc.sockaddr,
     data: ?*anyopaque,
 };
 
 /// This machine's Tailscale IPv4 address (tailscale0, else a 100.64/10 one on another
 /// tailscale* or a macOS utun interface); null if none.
 pub fn tailscaleAddr() ?[4]u8 {
+    if (@import("builtin").os.tag == .windows) return null; // no getifaddrs: pass --host
     var list: ?*IfAddrs = null;
     if (getifaddrs(&list) != 0) return null;
     defer if (list) |l| freeifaddrs(l);
@@ -195,8 +197,8 @@ pub fn tailscaleAddr() ?[4]u8 {
     var p = list;
     while (p) |e| : (p = e.next) {
         const sa = e.addr orelse continue;
-        if (sa.family != std.c.AF.INET) continue;
-        const a: [4]u8 = @bitCast(@as(*const std.c.sockaddr.in, @ptrCast(@alignCast(sa))).addr);
+        if (sa.family != libc.AF.INET) continue;
+        const a: [4]u8 = @bitCast(@as(*const libc.sockaddr.in, @ptrCast(@alignCast(sa))).addr);
         switch (tunnel(std.mem.span(e.name), a)) {
             .exact => return a,
             .maybe => best = best orelse a,

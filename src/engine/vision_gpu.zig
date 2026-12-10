@@ -3,6 +3,7 @@
 //! as one batch (attention per image). Weights stream up a layer at a time on a second
 //! stream while the layer before runs, unless a Resident copy holds them all.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const vision = @import("vision.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const Mat = @import("mat.zig").Mat;
@@ -29,7 +30,7 @@ fn pick(v: *const vision.Vision, g: *const Gpu) ?Kern {
     if (hd % 4 != 0) return null;
     for (v.blocks) |b| for ([_]Mat{ b.qkv, b.proj, b.fc1, b.fc2 }) |m| if (m.enc == .q8r64) return null;
     if (v.mfc1.enc == .q8r64 or v.mfc2.enc == .q8r64) return null;
-    const ref = !g.hasMma() or (force_ref orelse (std.c.getenv("ZINC_VISION_REF") != null));
+    const ref = !g.hasMma() or (force_ref orelse (libc.getenv("ZINC_VISION_REF") != null));
     const flash: ?[*:0]const u8 = switch (hd) {
         64 => "vg_flash_8",
         72 => "vg_flash_9",

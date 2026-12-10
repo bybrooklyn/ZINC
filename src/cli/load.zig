@@ -1,4 +1,6 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
 const Format = engine.qmat.Format;
@@ -103,7 +105,7 @@ pub fn pleSetup(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, 
 /// ZINC_PLE_CODEC=q8|q8g128|q4 (q8 is q8g32): BF16 PLE rows go through that codec as read,
 /// the values a package with those tables gives (so zn kld can compare without one).
 fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
-    const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return);
+    const v = std.mem.span(libc.getenv("ZINC_PLE_CODEC") orelse return);
     if (v.len == 0 or std.mem.eql(u8, v, "bf16")) return;
     const codec = rowq.Codec.parse(v) orelse {
         try out.print("zn: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
@@ -142,7 +144,7 @@ test extractCodecs {
 
 /// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
 pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
     return std.fmt.allocPrint(a, "{s}/{s}/cache/ple", .{ home, config.dataDirName(io, home) });
 }
 
@@ -150,7 +152,7 @@ pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
 /// for these rows (extractCodecs).
 fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
     var buf: [2]?rowq.Codec = undefined;
-    const codecs = extractCodecs(&buf, std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse ""));
+    const codecs = extractCodecs(&buf, std.mem.span(libc.getenv("ZINC_PLE_CODEC") orelse ""));
     const dir = pleDir(io, arena) catch return;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
     for (m.layers) |*l| if (l.ple) |*p| for (codecs) |codec| {
@@ -176,7 +178,7 @@ fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m:
 /// kept in RAM, and decode's read-ahead threads.
 fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
     var mb: usize = 512;
-    if (std.c.getenv("ZINC_PLE_CACHE_MB")) |v| {
+    if (libc.getenv("ZINC_PLE_CACHE_MB")) |v| {
         mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch {
             try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
             return error.InvalidArgument;
@@ -201,7 +203,7 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
 /// else ~/.zinc/models/experts.q4x when it exists.
 pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
     if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
-    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const home = std.mem.span(libc.getenv("HOME") orelse return null);
     const p = std.fmt.allocPrint(arena, "{s}/{s}/models/experts.q4x", .{ home, config.dataDirName(io, home) }) catch return null;
     std.Io.Dir.cwd().access(io, p, .{}) catch return null;
     return p;
@@ -357,12 +359,12 @@ pub fn name(f: Format) []const u8 {
 fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
-    const raw = try std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    errdefer std.posix.munmap(raw);
+    const raw = try vmem.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    errdefer vmem.munmap(raw);
     const base = std.mem.alignForward(usize, @intFromPtr(raw.ptr), huge);
     const dst: [*]align(huge) u8 = @ptrFromInt(base);
     @import("../sys/os.zig").adviseLinux(dst, len, "HUGEPAGE");
-    std.posix.madvise(@ptrCast(@alignCast(@constCast(file.ptr))), file.len, std.posix.MADV.SEQUENTIAL) catch {};
+    vmem.madvise(@ptrCast(@alignCast(@constCast(file.ptr))), file.len, vmem.MADV.SEQUENTIAL) catch {};
     const t0 = monoSecs();
     // 8 threads take 64 MB chunks in turn: parallel faults keep the disk busy
     const Copy = struct {
@@ -373,7 +375,7 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
                 const n = @min(chunk, src.len - off);
                 @memcpy(d[off..][0..n], src[off..][0..n]);
                 // the copied part of the file's page cache is no longer needed
-                std.posix.madvise(@ptrCast(@alignCast(@constCast(src.ptr + off))), n, 21) catch {}; // MADV_PAGEOUT
+                vmem.madvise(@ptrCast(@alignCast(@constCast(src.ptr + off))), n, 21) catch {}; // MADV_PAGEOUT
             }
         }
     };
@@ -437,7 +439,7 @@ fn wantRam(io: std.Io, len: usize, out: *std.Io.Writer) bool {
     const avail = availableRam(io);
     engine.placement.ram_slack = ramSlack(io, avail);
     if (engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) return true;
-    if (std.c.getenv("ZINC_EXPERTS_RAM") == null) out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)}) catch {};
+    if (libc.getenv("ZINC_EXPERTS_RAM") == null) out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)}) catch {};
     return false;
 }
 
@@ -468,7 +470,7 @@ pub var floor_bytes: u64 = 0;
 /// Set our cgroup's floor if the route says so: writable, zn alone in it, the ancestors
 /// grant it (a `zn service` unit with MemoryMin=, or the scope main.zig re-ran us in).
 fn floorHere(len: usize, out: *std.Io.Writer) !bool {
-    if (!builtinLinux() or std.c.getenv("ZINC_NO_FLOOR") != null) return false;
+    if (!builtinLinux() or libc.getenv("ZINC_NO_FLOOR") != null) return false;
     const g = cgroup.Cg.self("") orelse return false;
     var f: resid.Facts = .{ .need = resid.need(len) };
     resid.here(&g, &f);
@@ -484,7 +486,7 @@ fn builtinLinux() bool {
 }
 
 fn envIs(key: [*:0]const u8, v: []const u8) bool {
-    return std.mem.eql(u8, std.mem.span(std.c.getenv(key) orelse return false), v);
+    return std.mem.eql(u8, std.mem.span(libc.getenv(key) orelse return false), v);
 }
 
 fn nonZero(x: u64) ?u64 {
@@ -555,7 +557,15 @@ fn monoSecs() f64 {
 /// pressure the kernel swaps other programs instead of evicting experts mid-token.
 /// ZINC_NO_MLOCK=1 skips it.
 fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !bool {
-    if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_NO_MLOCK") != null) return false;
+    // Windows has no memlock limit to opt in with: ZINC_MLOCK=1 asks for VirtualLock
+    if (@import("builtin").os.tag == .windows) {
+        if (libc.getenv("ZINC_MLOCK") == null) return false;
+        const ok = @import("../sys/win_mem.zig").lock(@constCast(bytes.ptr), bytes.len);
+        try out.writeAll(if (ok) "zn: experts locked in RAM (VirtualLock)\n" else "zn: experts not locked (VirtualLock refused)\n");
+        try out.flush();
+        return ok;
+    }
+    if (@import("builtin").os.tag != .linux or libc.getenv("ZINC_NO_MLOCK") != null) return false;
     const MLOCK_ONFAULT = 1;
     const rc = std.os.linux.syscall3(.mlock2, @intFromPtr(bytes.ptr), bytes.len, MLOCK_ONFAULT);
     if (std.os.linux.errno(rc) == .SUCCESS) {

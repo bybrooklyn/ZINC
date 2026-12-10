@@ -4,6 +4,7 @@
 //! for the current file, a JSON report beside it, and experts.q4x pointed at it only if
 //! its KL is lower (the old file is kept).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const steps = @import("compile_steps.zig");
 const setup = @import("setup.zig");
 const setup_steps = @import("setup_steps.zig");
@@ -177,7 +178,7 @@ fn runZn(ctx: *anyopaque, argv: []const []const u8) bool {
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     _ = gpa;
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     var o: Options = .{ .model = try std.fmt.allocPrint(arena, "{s}/models/raw", .{data}), .experts = try std.fmt.allocPrint(arena, "{s}/models/experts.q4x", .{data}), .work = try std.fmt.allocPrint(arena, "{s}/compile", .{data}) };
     var status_path: ?[]const u8 = null;

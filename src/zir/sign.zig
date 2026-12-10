@@ -104,7 +104,7 @@ pub fn keygen(io: std.Io, a: std.mem.Allocator, path: []const u8) ![32]u8 {
         std.crypto.secureZero(u8, text);
         a.free(text);
     }
-    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer f.close(io);
     try f.writeStreamingAll(io, text);
     return kp.public_key.toBytes();

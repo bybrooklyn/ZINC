@@ -2,6 +2,7 @@
 //! detection, `zn chat` as a client (two turns, the second reusing the first's tokens),
 //! `zn status` and `zn stop`.
 const std = @import("std");
+const libc = @import("zinc").libc;
 const zinc = @import("zinc");
 const zn_exe = @import("zn_exe").zn_exe;
 const t = std.testing;
@@ -25,12 +26,12 @@ fn tokenizerJson(w: *std.Io.Writer) !void {
 }
 
 fn freePort() !u16 {
-    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    defer _ = std.c.close(fd);
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.BindFailed;
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-    _ = std.c.getsockname(fd, @ptrCast(&addr), &len);
+    const fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    defer _ = libc.close(fd);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (libc.bind(fd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return error.BindFailed;
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+    _ = libc.getsockname(fd, @ptrCast(&addr), &len);
     return std.mem.bigToNative(u16, addr.port);
 }
 
@@ -104,7 +105,7 @@ test "zn chat uses a running server; zn status and zn stop" {
 
     // detection: ZInC answers /health; a closed port is nothing
     const h = zinc.running.probe(a, s.port).?;
-    try t.expectEqual(s.child.id.?, @as(std.c.pid_t, @intCast(h.get("pid").?.integer)));
+    try t.expectEqual(s.child.id.?, @as(libc.pid_t, @intCast(h.get("pid").?.integer)));
     try t.expect(zinc.running.probe(a, try freePort()) == null);
 
     // the chat as a client: two turns, the second reuses the first's prompt and reply
@@ -264,12 +265,12 @@ test "zn eval --local: a killed eval takes its server with it" {
 
 /// One raw request; the reply's status line.
 fn request(port: u16, req: []const u8, buf: []u8) ![]const u8 {
-    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    defer _ = std.c.close(fd);
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.ConnectFailed;
-    _ = std.c.write(fd, req.ptr, req.len);
-    const n = std.c.read(fd, buf.ptr, buf.len);
+    const fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    defer _ = libc.close(fd);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (libc.connect(fd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return error.ConnectFailed;
+    _ = libc.write(fd, req.ptr, req.len);
+    const n = libc.read(fd, buf.ptr, buf.len);
     if (n <= 0) return error.NoReply;
     const r = buf[0..@intCast(n)];
     return r[0 .. std.mem.indexOf(u8, r, "\r\n") orelse r.len];
@@ -313,7 +314,7 @@ test "POST /zinc/admin/restart stops gracefully and comes back in the same proce
         try std.Io.sleep(io, .fromMilliseconds(100), .awake);
     }
     const h = zinc.running.probe(a, s.port).?;
-    try t.expectEqual(s.child.id.?, @as(std.c.pid_t, @intCast(h.get("pid").?.integer)));
+    try t.expectEqual(s.child.id.?, @as(libc.pid_t, @intCast(h.get("pid").?.integer)));
 }
 
 test "zn chat on a small-context server: the tool prompt does not fit, it chats without tools and says so" {

@@ -1,6 +1,7 @@
 //! `zn setup --web [--port N]`: the chat UI's setup wizard, on a server with no model yet.
 //! It runs the same steps as `zn setup` and, when done, restarts itself as `zn serve`.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const http = @import("../server/http.zig");
 const ui_embed = @import("../server/ui_embed.zig");
@@ -11,7 +12,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     for (args, 0..) |a, i| {
         if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) port = std.fmt.parseInt(u16, args[i + 1], 10) catch port;
     }
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data_dir = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     try setup_web.configure(arena, io, data_dir, port);
 

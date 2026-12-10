@@ -30,9 +30,13 @@ pub fn build(b: *std.Build) void {
     opts.addOption([]const u8, "commit", commit);
     lib.addOptions("build_info", opts);
     lib.addIncludePath(b.path("src"));
-    lib.linkSystemLibrary("dl", .{});
-    lib.linkSystemLibrary("m", .{});
-    lib.linkSystemLibrary("pthread", .{});
+    if (target.result.os.tag == .windows) {
+        for ([_][]const u8{ "ws2_32", "kernel32", "advapi32", "userenv" }) |l| lib.linkSystemLibrary(l, .{});
+    } else {
+        lib.linkSystemLibrary("dl", .{});
+        lib.linkSystemLibrary("m", .{});
+        lib.linkSystemLibrary("pthread", .{});
+    }
 
     lib.addCSourceFile(.{ .file = b.path("src/oracle/gemv_bp2_oracle.c"), .flags = oracle_flags });
     lib.addCSourceFile(.{ .file = b.path("src/oracle/gemv_bp3_oracle.c"), .flags = oracle_flags });
@@ -62,7 +66,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/gpu/vulkan_hal.c"), .flags = native_flags }); // empty on Apple
     // Wuffs PNG/JPEG decoder (vendored): its own flags, not -Werror
     lib.addCSourceFile(.{ .file = b.path("src/third_party/wuffs_image.c"), .flags = &.{ "-std=c99", "-O2" } });
-    if (target.result.cpu.arch == .x86_64) {
+    if (target.result.cpu.arch == .x86_64 and target.result.os.tag != .windows) { // SysV asm
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp2_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_q4_zen5.S"));

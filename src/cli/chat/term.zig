@@ -1,27 +1,35 @@
 //! The terminal: raw mode, size, and reading keys without blocking generation.
 const std = @import("std");
+const libc = @import("../../sys/pc.zig").c;
 const posix = std.posix;
 const shutdown = @import("../../sys/shutdown.zig");
+const win = @import("builtin").os.tag == .windows;
+const con = @import("../../sys/win_con.zig");
 
 extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
 
-pub fn isTty(fd: posix.fd_t) bool {
-    return std.c.isatty(fd) == 1;
+pub fn isTty(fd: libc.fd_t) bool {
+    return libc.isatty(fd) == 1;
 }
 
 /// Colors and cursor movement: a terminal that is not TERM=dumb, and NO_COLOR unset.
-pub fn fancy(fd: posix.fd_t) bool {
-    return editable(fd) and std.c.getenv("NO_COLOR") == null;
+pub fn fancy(fd: libc.fd_t) bool {
+    if (!isTty(fd)) return false;
+    if (libc.getenv("NO_COLOR") != null) return false;
+    if (win) return con.enableVt(fd); // no TERM on Windows
+    return editable(fd);
 }
 
 /// Cursor movement (the line editor): a terminal that is not TERM=dumb.
-pub fn editable(fd: posix.fd_t) bool {
+pub fn editable(fd: libc.fd_t) bool {
     if (!isTty(fd)) return false;
-    const term = std.mem.span(std.c.getenv("TERM") orelse return false);
+    if (win) return true; // no TERM on Windows
+    const term = std.mem.span(libc.getenv("TERM") orelse return false);
     return term.len > 0 and !std.mem.eql(u8, term, "dumb");
 }
 
-pub fn width(fd: posix.fd_t) usize {
+pub fn width(fd: libc.fd_t) usize {
+    if (win) return con.width(fd);
     var ws: posix.winsize = undefined;
     if (ioctl(fd, posix.T.IOCGWINSZ, &ws) != 0 or ws.col == 0) return 80;
     return ws.col;
@@ -29,14 +37,15 @@ pub fn width(fd: posix.fd_t) usize {
 
 var winch: std.atomic.Value(bool) = .init(false);
 
-fn onWinch(_: std.c.SIG) callconv(.c) void {
+fn onWinch(_: if (win) libc.SIGNAL else std.c.SIG) callconv(.c) void {
     winch.store(true, .release);
 }
 
 /// SIGWINCH sets a flag. Other calls restart; poll never does, so readSome returns.
 pub fn watchResize() void {
-    const act: std.c.Sigaction = .{ .handler = .{ .handler = onWinch }, .mask = posix.sigemptyset(), .flags = std.c.SA.RESTART };
-    _ = std.c.sigaction(.WINCH, &act, null);
+    if (win) return; // no SIGWINCH on Windows
+    const act: libc.Sigaction = .{ .handler = .{ .handler = onWinch }, .mask = posix.sigemptyset(), .flags = libc.SA.RESTART };
+    _ = libc.sigaction(@fromBackingInt(@intCast(28)), &act, null);
 }
 
 /// The terminal changed size since the last call.
@@ -46,11 +55,18 @@ pub fn resized() bool {
 
 /// Raw input (no echo, no line buffering, Ctrl+C as a byte); output still maps \n to \r\n.
 pub const Raw = struct {
-    fd: posix.fd_t,
-    saved: posix.termios,
+    fd: libc.fd_t,
+    saved: shutdown.TermState,
     out: *std.Io.Writer,
 
-    pub fn enter(fd: posix.fd_t, out: *std.Io.Writer) !Raw {
+    pub fn enter(fd: libc.fd_t, out: *std.Io.Writer) !Raw {
+        if (win) {
+            const saved = con.rawIn() orelse return error.NotATerminal;
+            shutdown.trackTerm(fd, saved);
+            try out.writeAll("\x1b[?2004h");
+            try out.flush();
+            return .{ .fd = fd, .saved = saved, .out = out };
+        }
         const saved = try shutdown.tcget(fd);
         var t = saved;
         t.iflag.ICRNL = false;
@@ -80,10 +96,11 @@ pub const Raw = struct {
 
 /// Wait up to `ms` (-1: forever) for input; read what is there. 0 bytes: timeout or EOF
 /// (`eof` tells which; SIGTERM / SIGINT count as EOF).
-pub fn readSome(fd: posix.fd_t, buf: []u8, ms: i32, eof: *bool) usize {
+pub fn readSome(fd: libc.fd_t, buf: []u8, ms: i32, eof: *bool) usize {
+    if (win) return readSomeWin(fd, buf, ms, eof);
     var fds = [_]posix.pollfd{ .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = posix.POLL.IN, .revents = 0 } };
-    // std.c.poll: a SIGWINCH (watchResize) ends the wait, so the prompt redraws at once
-    const n: usize = if (shutdown.requested()) 0 else @intCast(@max(0, std.c.poll(&fds, fds.len, ms)));
+    // libc.poll: a SIGWINCH (watchResize) ends the wait, so the prompt redraws at once
+    const n: usize = if (shutdown.requested()) 0 else @intCast(@max(0, libc.poll(&fds, fds.len, ms)));
     if (shutdown.requested()) {
         eof.* = true;
         return 0;
@@ -94,10 +111,29 @@ pub fn readSome(fd: posix.fd_t, buf: []u8, ms: i32, eof: *bool) usize {
     return got;
 }
 
+// the console has no poll: wait for a key in slices so a stop is seen
+fn readSomeWin(fd: libc.fd_t, buf: []u8, ms: i32, eof: *bool) usize {
+    var left = ms;
+    while (!shutdown.requested()) {
+        const slice: i32 = if (left < 0) 100 else @min(left, 100);
+        if (con.waitKey(slice)) {
+            const got = libc.read(fd, buf.ptr, buf.len);
+            if (got <= 0) eof.* = true;
+            return if (got > 0) @intCast(got) else 0;
+        }
+        if (left >= 0) {
+            left -= slice;
+            if (left <= 0) return 0;
+        }
+    }
+    eof.* = true;
+    return 0;
+}
+
 /// During a reply: Ctrl+C on the input stops it; Ctrl+A (or a typed /now line) asks it to
 /// answer now; anything else typed is kept for the prompt.
 pub const Poller = struct {
-    fd: posix.fd_t = 0,
+    fd: libc.fd_t = 0,
     gpa: std.mem.Allocator,
     typeahead: std.ArrayList(u8) = .empty,
     /// when Ctrl+C last stopped a reply (a second tap right after does not quit)
@@ -150,12 +186,13 @@ pub const Poller = struct {
 };
 
 pub fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
 }
 
 test "raw mode is undone by leave and by the exit path (signal, panic)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pty
     const Pty = @import("../../sys/shutdown_test.zig").Pty;
     const p = Pty.open() orelse return error.SkipZigTest;
     defer p.close();

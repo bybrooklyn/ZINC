@@ -1,6 +1,7 @@
 //! Fuzz targets for the server: raw bytes over a socket, the router, and what the
 //! formatters make of arbitrary model output.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const fuzz = @import("../fuzz.zig");
 const http = @import("http.zig");
 const responses = @import("responses.zig");
@@ -23,14 +24,14 @@ pub const req_seeds = [_][]const u8{
 /// Send `in`, half-close, and collect the reply while connection() runs (a reader thread,
 /// so a long reply cannot block it).
 pub fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![]u8 {
-    var fds: [2]std.c.fd_t = undefined;
-    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    if (libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
+    defer _ = libc.close(fds[1]);
     const Reader = struct {
-        fn run(fd: std.c.fd_t, out: *std.ArrayList(u8)) void {
+        fn run(fd: libc.fd_t, out: *std.ArrayList(u8)) void {
             var buf: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(fd, &buf, buf.len);
+                const n = libc.read(fd, &buf, buf.len);
                 if (n <= 0) return;
                 out.appendSlice(std.testing.allocator, buf[0..@intCast(n)]) catch return;
             }
@@ -49,11 +50,11 @@ pub fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![
     const t = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &reply });
     var off: usize = 0;
     while (off < in.len) { // the socket buffer holds any fuzz input whole
-        const n = std.c.write(fds[1], in[off..].ptr, in.len - off);
+        const n = libc.write(fds[1], in[off..].ptr, in.len - off);
         if (n <= 0) break;
         off += @intCast(n);
     }
-    _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+    _ = libc.shutdown(fds[1], libc.SHUT.WR);
     http.connection(a, cfg, fds[0]); // closes fds[0]
     t.join();
     return reply.toOwnedSlice(std.testing.allocator);

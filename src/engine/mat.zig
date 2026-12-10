@@ -1,4 +1,5 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const safetensors = @import("../pack/safetensors.zig");
 
 pub const Mat = struct {
@@ -33,7 +34,7 @@ pub const Mat = struct {
         const page = std.heap.pageSize();
         const start = @intFromPtr(self.data.ptr) & ~(page - 1);
         const len = @intFromPtr(self.data.ptr) + self.data.len - start;
-        std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.WILLNEED) catch {};
+        vmem.madvise(@ptrFromInt(start), len, vmem.MADV.WILLNEED) catch {};
     }
 
     /// Rows are read one at a time from scattered places (lookup tables): turn readahead
@@ -43,7 +44,7 @@ pub const Mat = struct {
         const page = std.heap.pageSize();
         const start = @intFromPtr(self.data.ptr) & ~(page - 1);
         const len = @intFromPtr(self.data.ptr) + self.data.len - start;
-        std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.RANDOM) catch {};
+        vmem.madvise(@ptrFromInt(start), len, vmem.MADV.RANDOM) catch {};
     }
 
     /// Drop this matrix's pages from the process (it lives in VRAM now). mmap'd files only.
@@ -53,7 +54,7 @@ pub const Mat = struct {
         const start = std.mem.alignForward(usize, @intFromPtr(self.data.ptr), page);
         const end = std.mem.alignBackward(usize, @intFromPtr(self.data.ptr) + self.data.len, page);
         if (end <= start) return;
-        std.posix.madvise(@ptrFromInt(start), end - start, std.posix.MADV.DONTNEED) catch {};
+        vmem.madvise(@ptrFromInt(start), end - start, vmem.MADV.DONTNEED) catch {};
     }
 
     pub fn row(self: Mat, r: usize, out: []f32) void {

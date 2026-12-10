@@ -2,6 +2,7 @@
 //! (reasoning, message with url_citation annotations, web_search_call for each search or
 //! page opened, function_call for the client), streamed or as one response object.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const responses = @import("responses.zig");
 const tools = @import("../tools/tools.zig");
@@ -9,7 +10,7 @@ const loop = tools.loop;
 const Value = std.json.Value;
 
 const Fd = struct {
-    fd: std.c.fd_t,
+    fd: libc.fd_t,
     pub fn write(s: Fd, data: []const u8) !void {
         try http.writeAll(s.fd, data);
     }
@@ -19,14 +20,14 @@ const Em = responses.Emitter(Fd);
 pub const Out = struct {
     arena: std.heap.ArenaAllocator,
     em: Em,
-    fd: std.c.fd_t,
+    fd: libc.fd_t,
     stream: bool,
     headers: bool = false,
     started: bool = false, // a web_search_call is open
     sources: std.ArrayList(responses.Source) = .empty,
 
     /// `out` must stay where it is (the emitter allocates from its arena).
-    pub fn init(out: *Out, gpa: std.mem.Allocator, fd: std.c.fd_t, stream: bool, tools_v: ?Value, namespaces: []const []const u8) void {
+    pub fn init(out: *Out, gpa: std.mem.Allocator, fd: libc.fd_t, stream: bool, tools_v: ?Value, namespaces: []const []const u8) void {
         out.* = .{ .arena = .init(gpa), .em = undefined, .fd = fd, .stream = stream };
         out.em = .{ .alloc = out.arena.allocator(), .sink = if (stream) .{ .fd = fd } else null, .tools = tools_v, .namespaces = namespaces, .id = responses.newId(), .model = http.model_id };
     }

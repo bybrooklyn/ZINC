@@ -6,6 +6,8 @@
 //! chunks 0: the hash-only parts alone (no table reads, no pages dropped), with misses a
 //! decode token and a verify round, and a draft's rows read a step early (docs/36).
 const std = @import("std");
+const vmem = @import("sys/vmem.zig");
+const libc = @import("sys/pc.zig").c;
 const linux = std.os.linux;
 const engine = @import("engine/model.zig");
 const ple = @import("engine/ple.zig");
@@ -23,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     io = init.io;
     var args = init.minimal.args.iterate();
     _ = args.next();
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const dir = args.next() orelse try std.fmt.allocPrint(a, "{s}/models/raw", .{data});
     const chunks = if (args.next()) |s| try std.fmt.parseInt(usize, s, 10) else 16;
@@ -222,7 +224,7 @@ fn extractBench(a: std.mem.Allocator, p: *ple.Ple, path: []const u8, rows: usize
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     try files.append(a, f.handle);
     const len: usize = @intCast((try f.stat(io)).size);
-    const map = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    const map = try vmem.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
     const rb = p.shards[0].rowBytes();
     const n_sh = rows / p.rows_per_shard;
     if (n_sh == 0 or len < pf.header_size + n_sh * p.rows_per_shard * rb) return error.ExtractTooShort;

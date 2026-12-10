@@ -1,5 +1,6 @@
 //! Plain `zn` (the main commands), `zn status` and `zn stop`.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const running = @import("running.zig");
 const hc = @import("hclient.zig");
 const rate = @import("chat/remote_info.zig").rate;
@@ -28,7 +29,7 @@ pub fn commands(io: std.Io, a: std.mem.Allocator, home: []const u8, out: *std.Io
 }
 
 /// Who serves on the port, or would: the server's pid (from /health) or the pid file's.
-fn serverPid(io: std.Io, a: std.mem.Allocator, t: running.Target, h: ?std.json.ObjectMap) ?std.c.pid_t {
+fn serverPid(io: std.Io, a: std.mem.Allocator, t: running.Target, h: ?std.json.ObjectMap) ?libc.pid_t {
     if (h) |o| if (o.get("pid")) |p| if (p == .integer) return @intCast(p.integer);
     return switch (running.pidState(io, a, t)) {
         .live => |p| p,
@@ -58,13 +59,13 @@ pub fn power(a: std.mem.Allocator, t: running.Target, pause: bool, out: *std.Io.
 }
 
 /// VmRSS of the process in MiB.
-fn rssMib(pid: std.c.pid_t) ?u64 {
+fn rssMib(pid: libc.pid_t) ?u64 {
     var pb: [64]u8 = undefined;
-    const fd = std.c.open(std.fmt.bufPrintSentinel(&pb, "/proc/{d}/status", .{pid}, 0) catch return null, .{});
+    const fd = libc.open(std.fmt.bufPrintSentinel(&pb, "/proc/{d}/status", .{pid}, 0) catch return null, .{});
     if (fd < 0) return null;
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     var buf: [8192]u8 = undefined; // /proc files report size 0: read, not stat
-    const n = std.c.read(fd, &buf, buf.len);
+    const n = libc.read(fd, &buf, buf.len);
     if (n <= 0) return null;
     const s = buf[0..@intCast(n)];
     const at = std.mem.indexOf(u8, s, "VmRSS:") orelse return null;
@@ -73,12 +74,12 @@ fn rssMib(pid: std.c.pid_t) ?u64 {
 }
 
 /// The process's GPU memory in MiB (nvidia-smi), or null.
-fn vramMib(a: std.mem.Allocator, io: std.Io, pid: std.c.pid_t) ?u64 {
+fn vramMib(a: std.mem.Allocator, io: std.Io, pid: libc.pid_t) ?u64 {
     const r = std.process.run(a, io, .{ .argv = &.{ "nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits" }, .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } } }) catch return null;
     var lines = std.mem.splitScalar(u8, r.stdout, '\n');
     while (lines.next()) |l| {
         var f = std.mem.tokenizeAny(u8, l, ", ");
-        const p = std.fmt.parseInt(std.c.pid_t, f.next() orelse continue, 10) catch continue;
+        const p = std.fmt.parseInt(libc.pid_t, f.next() orelse continue, 10) catch continue;
         if (p == pid) return std.fmt.parseInt(u64, f.next() orelse return null, 10) catch null;
     }
     return null;
@@ -146,7 +147,7 @@ pub fn stop(io: std.Io, a: std.mem.Allocator, t: running.Target, wait_s: u32, ou
         try out.flush();
         return 1;
     }
-    if (std.c.kill(pid, .TERM) != 0) {
+    if (libc.kill(pid, .TERM) != 0) {
         try out.print("zn: cannot signal pid {d}\n", .{pid});
         try out.flush();
         return 1;

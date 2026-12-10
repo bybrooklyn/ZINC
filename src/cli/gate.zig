@@ -1,5 +1,6 @@
 //! zn gate: KL against saved BF16 references over several sets, judged by docs/04's gates.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
@@ -67,7 +68,7 @@ pub fn expertsFingerprint(bytes: []const u8) u64 {
 }
 
 fn commit(io: std.Io, arena: std.mem.Allocator) []const u8 {
-    if (std.c.getenv("ZINC_COMMIT")) |v| return std.mem.span(v);
+    if (libc.getenv("ZINC_COMMIT")) |v| return std.mem.span(v);
     const r = std.process.run(arena, io, .{ .argv = &.{ "git", "describe", "--always", "--dirty", "--abbrev=40" } }) catch return "unknown";
     const s = std.mem.trim(u8, r.stdout, " \n");
     return if (r.term == .exited and r.term.exited == 0 and s.len > 0) s else "unknown";
