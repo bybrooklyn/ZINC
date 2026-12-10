@@ -43,6 +43,7 @@ pub const LayerHook = state.LayerHook;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
 pub const dflash = @import("dflash.zig");
+pub const drafter = @import("drafter.zig");
 pub const spec_mix = @import("spec_mix.zig");
 pub const taps = @import("taps.zig");
 pub const Session = @import("session.zig").Session;
@@ -556,6 +557,7 @@ test {
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
     _ = @import("dflash.zig");
+    _ = @import("drafter.zig");
     _ = @import("spec_mix.zig");
     _ = @import("dflash_test.zig");
     _ = @import("taps.zig");

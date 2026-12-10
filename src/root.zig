@@ -98,6 +98,7 @@ pub const compile_cmd = @import("cli/compile.zig");
 pub const tokenize_cmd = @import("cli/tokenize.zig");
 pub const ple_extract_cmd = @import("cli/ple_extract.zig");
 pub const mtp_accept_cmd = @import("cli/mtp_accept.zig");
+pub const draft_dump_cmd = @import("cli/draft_dump.zig");
 pub const train_test = @import("train/test.zig");
 pub const mtp_tune_cmd = @import("cli/mtp_tune.zig");
 pub const ktune_cmd = @import("cli/ktune_run.zig");

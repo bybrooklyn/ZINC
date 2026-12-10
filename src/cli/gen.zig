@@ -19,7 +19,7 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--think auto|off|low|medium|high|xhigh|N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--think auto|off|low|medium|high|xhigh|N] [--spec N] [--mtp FILE | --dflash DIR | --drafter FILE] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// ZINC_DFLASH_MIX=1 with --dflash: lookup, the DFlash2 drafter and (with --mtp) the MTP
 /// head as sources mixed each round (spec_mix.zig).
 /// Greedy completion from the original safetensors weights or a ZIR package.
@@ -58,6 +58,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var spec_n: ?usize = null;
     var mtp_path: ?[]const u8 = null;
     var dflash_dir: ?[]const u8 = null;
+    var drafter_path: ?[]const u8 = null;
     var ctx: usize = 1 << 20;
     var think: think_level.Level = .auto;
     var i: usize = 0;
@@ -78,16 +79,18 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             continue;
         }
         if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(args[i + 1]) orelse return 1 else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--drafter")) drafter_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(args[i + 1]) orelse return 1 else return 1;
         i += 2;
     }
     if (spec_n == 0) {
         mtp_path = null;
         dflash_dir = null;
+        drafter_path = null;
     }
     const mix_on = dflash_dir != null and std.c.getenv("ZINC_DFLASH_MIX") != null;
     if (mtp_path != null and dflash_dir != null and !mix_on) return 1;
-    const lookup_depth = spec_n orelse if (mix_on or (mtp_path == null and dflash_dir == null)) engine.spec.default_lookup_depth else 0;
+    if (drafter_path != null and (mtp_path != null or dflash_dir != null)) return 1;
+    const lookup_depth = spec_n orelse if (mix_on or (mtp_path == null and dflash_dir == null and drafter_path == null)) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
@@ -163,6 +166,15 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         };
         st.taps = &dflash.df.?.taps;
     }
+    var drafter: Drafter = .{};
+    defer drafter.deinit();
+    if (drafter_path) |path| {
+        session.speculative = drafter.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0) catch |e| {
+            try out.print("zn gen: cannot load the dense drafter '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
+            try out.flush();
+            return 4;
+        };
+    }
     // the mix: lookup, MTP (if loaded) and DFlash2, a source or a two-branch tree a round
     var mix: engine.spec_mix.Mix = .{};
     var mix_look: ?engine.spec.Lookup = null;
@@ -176,7 +188,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         session.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = if (spec_n) |n| @min(n, engine.spec.Depth.max) else engine.spec.Depth.max, .adapt = true };
     }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
-    if (lookup_depth > 0 and dflash_dir == null and (mtp_path == null or libc.getenv("ZINC_SPEC_TREE") != null)) {
+    if (lookup_depth > 0 and dflash_dir == null and drafter_path == null and (mtp_path == null or libc.getenv("ZINC_SPEC_TREE") != null)) {
         session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
         session.lookup.?.adapt = lookup_adapt;
     }
@@ -426,6 +438,26 @@ pub const Mtp = struct {
         if (self.head) |*h| h.deinit();
         if (self.ckpt) |*c| c.deinit();
         if (self.vocab) |v| gpa.free(v);
+    }
+};
+
+/// `--drafter FILE`: the tiny dense drafter (drafter.zig, ZDR1) drafts `--spec N`
+/// tokens a round (default 4, adaptive) from the target's final streams. CPU only.
+pub const Drafter = struct {
+    df: ?*engine.drafter.Drafter = null,
+
+    pub fn load(self: *Drafter, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize) !engine.spec.Options {
+        _ = gpu;
+        const c = &model.cfg;
+        const df = try engine.drafter.loadFile(io, gpa, path, model.embed, model.lm_head, c.vocab_size, c.hidden_size, c.hidden_size * c.hc_count);
+        self.df = df;
+        df.pool = pool;
+        const adapt = engine.spec.adaptDefault();
+        return .{ .drafter = df.drafter(), .max_draft = if (depth > 0) depth else 4, .adapt = adapt };
+    }
+
+    pub fn deinit(self: *Drafter) void {
+        if (self.df) |df| df.deinit();
     }
 };
 
