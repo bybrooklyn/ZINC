@@ -18,7 +18,7 @@ pub const Capture = struct {
         if (c.fd >= 0) return;
         const fd = libc.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(libc.mode_t, 0o600));
         if (fd < 0) return;
-        const saved = libc.fcntl(2, libc.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        const saved = libc.dup(2);
         if (saved < 0 or libc.dup2(fd, 2) < 0) {
             _ = libc.close(fd);
             if (saved >= 0) _ = libc.close(saved);

@@ -39,7 +39,8 @@ jobs:
             zig build --release=fast -Dtarget=x86_64-linux-gnu.2.28 -Dcpu="$2" --prefix "out-$1"
             cp "out-$1/bin/zn" "dist/zn-x86_64-linux-$1"
           done
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@v2 # only the Windows build (-Dui=on) needs it
+        continue-on-error: true
       - name: Windows
         run: |
           for v in "avx512 x86_64_v4+avx512vnni+gfni" "v3 x86_64_v3"; do
@@ -47,7 +48,9 @@ jobs:
             zig build --release=fast -Dtarget=x86_64-windows -Dcpu="$2" -Dui=on --prefix "out-win-$1"
             cp "out-win-$1/bin/zn.exe" "dist/zn-x86_64-windows-$1.exe"
           done
-          cd dist && sha256sum zn-* > SHA256SUMS && cat SHA256SUMS
+        continue-on-error: true # a Windows failure must not hold back the Linux release
+      - name: Checksums
+        run: cd dist && sha256sum zn-* > SHA256SUMS && cat SHA256SUMS
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

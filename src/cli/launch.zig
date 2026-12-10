@@ -163,8 +163,9 @@ fn spawnDetached(io: std.Io, a: std.mem.Allocator, argv: []const []const u8, log
         var f = std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = true }) catch return error.SpawnFailed;
         defer f.close(io);
         _ = wp.writeLogHeader(io, &f, argv);
-        var child = std.process.spawn(io, .{ .argv = argv, .stdout = .{ .file = f }, .stderr = .{ .file = f } }) catch return error.SpawnFailed;
-        return .{ .child = &child };
+        const child = try a.create(std.process.Child); // outlives this frame: pollChild and kill use it
+        child.* = std.process.spawn(io, .{ .argv = argv, .stdout = .{ .file = f }, .stderr = .{ .file = f } }) catch return error.SpawnFailed;
+        return .{ .child = child };
     }
     const forked = std.c.fork();
     if (forked != 0) return if (forked > 0) .{ .pid = forked } else error.SpawnFailed;
@@ -197,7 +198,6 @@ fn spawnDetached(io: std.Io, a: std.mem.Allocator, argv: []const []const u8, log
     // must be NULL: pointing at "" adds a phantom empty argument that
     // zn serve rejects as an unknown flag (the second launcher bug)
     zargs[argv.len] = null;
-    _ = a; // the child uses the page allocator (see above); a is the parent's
     _ = dprintf(2, "zn-serve: starting %s", zargs[0].?);
     for (zargs[0..argv.len]) |z| _ = dprintf(2, " [%s]", z.?);
     _ = dprintf(2, "\n");

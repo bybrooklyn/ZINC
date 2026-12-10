@@ -149,7 +149,7 @@ fn openPipe() !void {
 
 fn openOne(fds: *[2]c.fd_t) !void {
     if (win) { // a loopback socket pair: WSAPoll takes sockets only
-        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pipe_fds) != 0) return error.PipeFailed;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, fds) != 0) return error.PipeFailed;
         return;
     }
     if (@import("builtin").os.tag == .linux) {
