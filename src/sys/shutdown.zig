@@ -1,12 +1,16 @@
 //! Ctrl+C / SIGTERM: the first asks for a graceful stop, the second (or the watchdog) exits.
-//! The handler only counts and writes a byte to a self-pipe, so every poll() that includes
-//! `fd()` wakes. A watchdog thread drains the pipe, prints the notice and forces the exit;
-//! a quiet `request()` (a restart) never arms it.
+//! The handler only counts and writes a byte to two self-pipes: `fd()`'s, never drained, so
+//! every poll() that includes it wakes; and the watchdog's own, which its thread drains
+//! before it prints the notice and forces the exit. A quiet `request()` (a restart) never
+//! arms it. Bytes are written only while a watchdog runs (or from a real signal): an
+//! in-process test's request()/wake() leaves nothing behind in `fd()`'s pipe.
 const std = @import("std");
 const c = std.c;
 
 var count: std.atomic.Value(u32) = .init(0);
 var pipe_fds: [2]c.fd_t = .{ -1, -1 };
+/// The watchdog's own pipe: drained by its thread, so a poller on `fd()` never loses its byte.
+var wd_fds: [2]c.fd_t = .{ -1, -1 };
 /// Grace before the forced exit.
 pub var watchdog_ms: u32 = 5000;
 pub const forced_code = 130;
@@ -42,26 +46,37 @@ var no_watchdog: std.atomic.Value(bool) = .init(false);
 pub fn request() void {
     no_watchdog.store(true, .seq_cst);
     if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
-    if (handled and pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+    pulse();
 }
 
 /// Wake every poll() on fd() without asking for a stop (thread joins at shutdown).
 /// Same handler guard as request(). The watchdog drains the byte and loops back:
 /// only a real stop (count > 0, watchdog armed) starts its countdown.
 pub fn wake() void {
-    if (handled and pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+    pulse();
+}
+
+/// A byte in both pipes, when something drains the watchdog's (a running watchdog thread).
+fn pulse() void {
+    if (!handled or !watching) return;
+    if (pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+    if (wd_fds[1] >= 0) _ = c.write(wd_fds[1], "x", 1);
 }
 
 /// Tests: forget a request (the watchdog only runs after `install`).
 pub fn reset() void {
     no_watchdog.store(false, .seq_cst);
     count.store(0, .release);
+    since.store(0, .release);
+    drain(pipe_fds[0]); // no stray byte wakes the next test's poll
+    drain(wd_fds[0]);
 }
 
 fn onSignal(_: c.SIG) callconv(.c) void {
     no_watchdog.store(false, .seq_cst); // a real signal re-arms the watchdog
     if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
     if (pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+    if (wd_fds[1] >= 0) _ = c.write(wd_fds[1], "x", 1);
 }
 
 /// Tests: ask for a signal stop (arms the watchdog, unlike the quiet `request()`).
@@ -126,12 +141,17 @@ pub fn spawnWatchdog() !void {
 }
 
 fn openPipe() !void {
+    try openOne(&pipe_fds);
+    try openOne(&wd_fds);
+}
+
+fn openOne(fds: *[2]c.fd_t) !void {
     if (@import("builtin").os.tag == .linux) {
-        if (c.pipe2(&pipe_fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
+        if (c.pipe2(fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
         return;
     }
-    if (c.pipe(&pipe_fds) != 0) return error.PipeFailed; // macOS: no pipe2
-    for (pipe_fds) |p| {
+    if (c.pipe(fds) != 0) return error.PipeFailed; // macOS: no pipe2
+    for (fds) |p| {
         _ = c.fcntl(p, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
         _ = c.fcntl(p, c.F.SETFL, c.fcntl(p, c.F.GETFL) | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
     }
@@ -160,16 +180,17 @@ fn setHandler(h: ?c.Sigaction.handler_fn) void {
     handled = h != null;
 }
 
-fn drainPipe() void {
+fn drain(rfd: c.fd_t) void {
+    if (rfd < 0) return;
     var buf: [256]u8 = undefined;
-    while (c.read(pipe_fds[0], &buf, buf.len) > 0) {}
+    while (c.read(rfd, &buf, buf.len) > 0) {}
 }
 
 fn watch() void {
-    var p = [_]c.pollfd{.{ .fd = pipe_fds[0], .events = c.POLL.IN, .revents = 0 }};
+    var p = [_]c.pollfd{.{ .fd = wd_fds[0], .events = c.POLL.IN, .revents = 0 }};
     while (true) {
         while (c.poll(&p, 1, -1) <= 0) {}
-        drainPipe(); // a bare wake()'s byte must not leave poll() returning at once, spinning here
+        drain(wd_fds[0]); // a bare wake()'s byte must not leave poll() returning at once, spinning here
         // Only a real stop (count > 0, watchdog armed) starts the countdown: a bare
         // wake (count 0) at a normal exit, or a quiet restart request, just loops back.
         if (count.load(.acquire) == 0 or no_watchdog.load(.seq_cst)) continue;
@@ -338,6 +359,44 @@ test "a bare wake does not leave the watchdog spinning" {
     try std.testing.expectEqual(@as(?u8, 0), got);
     // A spinning watchdog burns ~1 s of CPU in that second; a drained pipe, ~none.
     try std.testing.expect(childCpuUs() - before < 300_000);
+}
+
+fn pending(rfd: c.fd_t) bool {
+    var p = [_]c.pollfd{.{ .fd = rfd, .events = c.POLL.IN, .revents = 0 }};
+    return c.poll(&p, 1, 0) == 1;
+}
+
+test "request and wake leave no byte behind in the runner; reset drains what a watchdog run left" {
+    // in-process, no watchdog thread: nothing is written to the pollers' pipe
+    const keep = .{ handled, watching, owner, pipe_fds, wd_fds };
+    defer {
+        handled = keep[0];
+        watching = keep[1];
+        owner = keep[2];
+        pipe_fds = keep[3];
+        wd_fds = keep[4];
+    }
+    pipe_fds = .{ -1, -1 };
+    wd_fds = .{ -1, -1 };
+    try openPipe();
+    defer for ([_]c.fd_t{ pipe_fds[0], pipe_fds[1], wd_fds[0], wd_fds[1] }) |f| {
+        _ = c.close(f);
+    };
+    handled = true;
+    watching = false;
+    request();
+    wake();
+    try std.testing.expect(!pending(pipe_fds[0]));
+    reset();
+    // with a watchdog running the byte is written; reset() takes it back out
+    watching = true;
+    request();
+    wake();
+    try std.testing.expect(pending(pipe_fds[0]));
+    try std.testing.expect(pending(wd_fds[0]));
+    reset();
+    try std.testing.expect(!pending(pipe_fds[0]) and !pending(wd_fds[0]));
+    try std.testing.expect(!requested());
 }
 
 test {
