@@ -141,7 +141,8 @@ fn signCmd(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn keygen(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    if (args.len != 1) return bad(out);
+    // a flag is never a file name (`zn zir keygen --help` once wrote a key named "--help")
+    if (args.len != 1 or std.mem.startsWith(u8, args[0], "-")) return bad(out);
     const pk = zir.sign.keygen(io, gpa, args[0]) catch |e| {
         if (e == error.PathAlreadyExists) diag.set("'{s}' exists; keygen never overwrites a key", .{args[0]});
         return fail(out, "keygen", e);
