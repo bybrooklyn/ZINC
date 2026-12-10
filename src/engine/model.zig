@@ -539,6 +539,7 @@ pub const Model = struct {
 };
 
 test {
+    _ = @import("ktune.zig");
     _ = @import("xtier.zig");
     _ = @import("xtier_plan.zig");
     _ = @import("xtier_model.zig");

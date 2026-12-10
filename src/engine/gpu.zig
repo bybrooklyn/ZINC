@@ -6,6 +6,7 @@ const Mat = @import("mat.zig").Mat;
 const diag = @import("diag.zig");
 const tcache = @import("trunk_cache.zig");
 const spec = @import("mv_spec.zig");
+const ktune = @import("ktune.zig");
 
 /// The kernels: PTX, or MSL on Apple GPUs (the same names and parameters).
 const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else @embedFile("../gpu/matvec.ptx");
@@ -141,6 +142,14 @@ pub const Gpu = struct {
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
     hcum: ?hal.Func = null, // k_hc_up_mix (CUDA's mv_spec only); hcum_off: not in this module
+    kt_file: ktune.File = undefined, // autotune cache (ktune.zig); kt_loaded/kt_off gate it
+    kt_loaded: bool = false,
+    kt_off: bool = false, // ZINC_TUNE=0, or no cache home: today's choices, no timing
+    kt_deadline: u64 = 0, // ktune budget for this process (mono ns)
+    kt_arena: std.heap.ArenaAllocator = undefined, // parse storage for the cache file (ktLoad)
+    kt_done: std.HashMapUnmanaged(ktune.Key, void, ktune.KeyCtx, 80) = .empty, // keys already decided (cached, tuned this run, or skipped)
+    kt_dirty: bool = false,
+    gemm80s: std.HashMapUnmanaged(ktune.Key, u1, ktune.KeyCtx, 80) = .empty, // mm_q8q8_tc80/80s choice per (rows, cols, n); 1 = the 64-row tile
     hcum_off: bool = false,
     siluq: ?hal.Func = null, // k_mv_silu_q8_512, likewise
     siluq_off: bool = false,
@@ -212,6 +221,7 @@ pub const Gpu = struct {
         self.spec.off = if (libc.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else hal.vulkan(); // (none on Vulkan yet)
         // ZINC_MVS_RW: most weight rows a matvec group takes (default 1: the plain kernels)
         self.spec.max_rw = if (libc.getenv("ZINC_MVS_RW")) |v| std.fmt.parseInt(u16, std.mem.span(v), 10) catch 1 else 1;
+        self.ktInit();
         self.loadTune();
         return self;
     }
@@ -280,6 +290,426 @@ pub const Gpu = struct {
         self.spec.parse(self.gpa, text) catch {};
     }
 
+    // ---- per-GPU autotune (ktune.zig): one line per pick, the file is the cache ----
+
+    fn ktHeader(self: *Gpu) !ktune.Header {
+        const d = B.info() orelse return error.NoGpu;
+        const cc = try std.fmt.allocPrint(self.gpa, "{d}.{d}", .{ d.cc_major, d.cc_minor });
+        const gpu = try self.gpa.dupe(u8, d.nameSlice());
+        const drv = try self.gpa.dupe(u8, spec.driver());
+        return .{ .gpu = gpu, .cc = cc, .driver = drv, .zn = @import("build_info").commit };
+    }
+
+    /// Autotune cache path: ~/.zinc/cache/tune/<gpu>-<cc>-<hash>.json (ktune key:
+    /// device name + cc + driver + zn version). Empty string: no cache (ZINC_TUNE=0).
+    pub fn ktunePath(self: *Gpu, buf: []u8) ![]u8 {
+        if (self.kt_off) return buf[0..0];
+        const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const d = B.info() orelse return error.NoGpu;
+        var h = std.hash.Wyhash.init(0);
+        h.update(d.nameSlice());
+        h.update(&.{ @intCast(d.cc_major), @intCast(d.cc_minor) });
+        h.update(spec.driver());
+        h.update(@import("build_info").commit);
+        h.update(self.src);
+        var name: [64]u8 = undefined;
+        var n: usize = 0;
+        for (d.nameSlice()) |ch| {
+            if (n == name.len) break;
+            if (std.ascii.isAlphanumeric(ch)) {
+                name[n] = std.ascii.toLower(ch);
+                n += 1;
+            }
+        }
+        return std.fmt.bufPrint(buf, "{s}/{s}/cache/tune/{s}-{d}.{d}-{x:0>16}.json", .{ home, @import("../config.zig").dataDirName(io, home), name[0..n], d.cc_major, d.cc_minor, h.final() });
+    }
+
+    fn ktInit(self: *Gpu) void {
+        const off = if (libc.getenv("ZINC_TUNE")) |v| ktune.disabled(std.mem.span(v)) else false;
+        self.kt_off = off or hal.metal or B.info() == null or libc.getenv("HOME") == null;
+        if (@import("builtin").is_test) self.kt_off = true; // (the GPU test opts in explicitly)
+        self.kt_deadline = now() + ktune.budget_ms * std.time.ns_per_ms;
+        if (self.kt_off) return;
+        self.ktLoad();
+    }
+
+    /// Load the cache; a stale or foreign file is dropped whole (the key changed).
+    fn ktLoad(self: *Gpu) void {
+        const h = self.ktHeader() catch return;
+        // h.gpu/cc/driver are owned by kt_file from here on (freed in deinit)
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const p = self.ktunePath(&buf) catch return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const text = std.Io.Dir.cwd().readFileAlloc(io, p, self.gpa, .limited(16 << 20)) catch {
+            self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = &.{} };
+            self.kt_loaded = true;
+            return;
+        };
+        defer self.gpa.free(text);
+        // parse into storage that lives as long as the Gpu (kt_arena, freed in deinit)
+        self.kt_arena = std.heap.ArenaAllocator.init(self.gpa);
+        const f = ktune.File.parse(self.kt_arena.allocator(), text) orelse {
+            self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = &.{} };
+            self.kt_loaded = true;
+            return;
+        };
+        // (entries point into kt_arena)
+        if (!ktune.File.valid(f, h)) {
+            self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = &.{} };
+            self.kt_loaded = true;
+            return;
+        }
+        var entries: []ktune.Entry = self.gpa.alloc(ktune.Entry, f.entries.len) catch {
+            self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = &.{} };
+            self.kt_loaded = true;
+            return;
+        };
+        for (f.entries, 0..) |e, i| {
+            entries[i] = .{ .kind = self.kt_arena.allocator().dupe(u8, e.kind) catch e.kind, .fmt = self.kt_arena.allocator().dupe(u8, e.fmt) catch e.fmt, .rows = e.rows, .cols = e.cols, .n = e.n, .choice = e.choice, .ns_per = e.ns_per };
+        }
+        self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = entries };
+        self.kt_loaded = true;
+    }
+
+    /// Write the cache back (only when a pick changed). Never fatal.
+    fn ktSave(self: *Gpu) void {
+        if (self.kt_off or !self.kt_loaded or !self.kt_dirty) return;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const p = self.ktunePath(&buf) catch return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().createDirPath(io, std.Io.Dir.path.dirname(p).?) catch return;
+        if (std.Io.Dir.cwd().createFileAtomic(io, p, .{ .replace = true })) |file0| {
+            var file = file0;
+            defer file.deinit(io);
+            var wb: [8192]u8 = undefined;
+            var w = file.file.writer(io, &wb);
+            std.json.Stringify.value(self.kt_file, .{ .whitespace = .indent_2 }, &w.interface) catch return;
+            w.interface.writeByte('\n') catch return;
+            w.interface.flush() catch return;
+            file.replace(io) catch return;
+        } else |_| {}
+    }
+
+    fn ktNote(self: *Gpu, e: ktune.Entry) void {
+        const entries = self.kt_file.entries;
+        for (entries, 0..) |x, i| if (std.mem.eql(u8, x.kind, e.kind) and std.mem.eql(u8, x.fmt, e.fmt) and x.rows == e.rows and x.cols == e.cols and x.n == e.n) {
+            var arr = @as([]ktune.Entry, @constCast(entries));
+            arr[i] = e;
+            self.kt_dirty = true;
+            return;
+        };
+        const arr = self.gpa.alloc(ktune.Entry, entries.len + 1) catch return;
+        @memcpy(arr[0..entries.len], entries);
+        if (entries.len > 0) self.gpa.free(entries);
+        arr[entries.len] = e;
+        self.kt_file.entries = arr;
+        self.kt_dirty = true;
+    }
+
+    /// `zn tune` (and tests): enable even under the test tier, fresh budget.
+    pub fn ktEnable(self: *Gpu) void {
+        self.kt_off = false;
+        self.kt_deadline = now() + ktune.budget_ms * std.time.ns_per_ms;
+        if (!self.kt_loaded) self.ktLoad();
+    }
+
+    /// The cached or freshly tuned RW for a matvec shape at the default T, or null
+    /// (today's choice). Runs at most once per (fmt, rows, cols) per process.
+    fn ktMvPick(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr) ?u16 {
+        if (self.kt_off or hal.vulkan() or hal.metal or hal.hip) return null;
+        const sf: ?spec.Fmt = if (w.q6) null else if (w.q8) (if (w.gl == 6 and !w.fact) .q8q8 else if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        const fmt = sf orelse return null;
+        const t = spec.default(fmt, rows_n, cols_n);
+        if (t == 0) return null;
+        const key: ktune.Key = .{ .kind = .mv, .fmt = @tagName(fmt), .rows = @intCast(rows_n), .cols = @intCast(cols_n) };
+        if (self.kt_done.contains(key)) return null;
+        self.kt_done.put(self.gpa, key, {}) catch return null;
+        if (self.kt_loaded) if (ktune.File.find(self.kt_file, key)) |e| {
+            const rw: u16 = @intCast(@max(1, @min(4, e.choice)));
+            return if (std.mem.indexOfScalar(u16, spec.rwChoices(fmt, cols_n, t), rw) != null) rw else null;
+        };
+        // first use: time the bit-identical RW choices on the real resident weights
+        return self.ktTuneMv(w, fmt, rows_n, cols_n, t, x);
+    }
+
+    const KtMv = struct {
+        gpu: *Gpu,
+        fmt: spec.Fmt,
+        w_dev: hal.DevPtr,
+        x: hal.DevPtr,
+        rows: u32,
+        cols: u32,
+        y: hal.DevPtr,
+        xq: hal.DevPtr,
+        xs: hal.DevPtr,
+        ref: []f32,
+        fn impl(ctx: *anyopaque, choice: i64) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const g = s.gpu;
+            const rw: u16 = @intCast(choice);
+            const t = spec.default(s.fmt, s.rows, s.cols);
+            const name: [:0]u8 = blk: {
+                var b: [64]u8 = undefined;
+                const nm = if (rw > 1)
+                    try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}_r{d}", .{ @tagName(s.fmt), s.cols, t, rw })
+                else
+                    try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}", .{ @tagName(s.fmt), s.cols, t });
+                b[nm.len] = 0;
+                break :blk b[0..nm.len :0];
+            };
+            const f = try g.func(name.ptr);
+            const sh = spec.shape(s.rows, t, rw);
+            var pw = s.w_dev;
+            var py = s.y;
+            var rows: u32 = s.rows;
+            switch (s.fmt) {
+                .q8q8 => {
+                    var pq = s.xq;
+                    var ps = s.xs;
+                    var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows };
+                    g.launches += 1;
+                    try B.launch(f, sh.grid, sh.block, 0, g.stream, p[0..5]);
+                },
+                .q8g, .bf16 => {
+                    var px = s.x;
+                    var p = [_]?*anyopaque{ &pw, &px, &py, &rows };
+                    g.launches += 1;
+                    try B.launch(f, sh.grid, sh.block, 0, g.stream, p[0..4]);
+                },
+                .q6q8 => unreachable,
+            }
+        }
+        fn run(ctx: *anyopaque, choice: i64) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            try impl(ctx, choice);
+            try B.syncStream(s.gpu.stream);
+        }
+        fn vfy(ctx: *anyopaque, choice: i64) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const g = s.gpu;
+            impl(ctx, choice) catch return false;
+            B.syncStream(g.stream) catch return false;
+            const got = g.gpa.alloc(f32, s.rows) catch return false;
+            defer g.gpa.free(got);
+            g.get(got, s.y) catch return false;
+            for (got, s.ref) |a, b| if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) return false;
+            return true;
+        }
+    };
+
+    /// Times every RW choice for (fmt, rows, cols) at the default T on the resident
+    /// weights already in VRAM; the winner feeds the spec table's `ask` (and the
+    /// cache). A variant that errors or mismatches is dropped, never fatal.
+    fn ktTuneMv(self: *Gpu, w: Hit, fmt: spec.Fmt, rows_n: usize, cols_n: usize, t: u16, x: hal.DevPtr) ?u16 {
+        if (now() >= self.kt_deadline) return null;
+        const rws = spec.rwChoices(fmt, cols_n, t);
+        if (rws.len < 2) return null;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var st: KtMv = .{ .gpu = self, .fmt = fmt, .w_dev = w.dev, .x = x, .rows = @intCast(rows_n), .cols = @intCast(cols_n), .y = 0, .xq = 0, .xs = 0, .ref = &.{} };
+        st.y = self.allocF32(rows_n) catch return null;
+        defer self.freeDev(st.y);
+        if (fmt == .q8q8) {
+            if (self.xslot(x, cols_n)) |sl| {
+                st.xq = sl.xq;
+                st.xs = sl.xs;
+            } else {
+                self.quantX(x, cols_n) catch return null;
+                if (self.xslot(x, cols_n)) |sl| {
+                    st.xq = sl.xq;
+                    st.xs = sl.xs;
+                } else return null;
+            }
+        }
+        st.ref = aa.alloc(f32, rows_n) catch return null;
+        // the generic kernel at the default T: the reference every variant must match
+        self.ktRunGeneric(w, fmt, rows_n, cols_n, x, &st) catch return null;
+        self.get(st.ref, st.y) catch return null;
+        var choices: [3]i64 = @splat(1);
+        for (rws, 0..) |rw, i| choices[i] = rw;
+        const graphs = self.graphs_on;
+        self.graphs_on = false;
+        defer self.graphs_on = graphs;
+        const r = ktune.tune(choices[0..rws.len], self.kt_deadline -| now(), ktune.monoNow, &st, KtMv.run, &st, KtMv.vfy, &st);
+        if (r.timed == 0 and r.dropped == 0) return null;
+        const win: u16 = @intCast(@max(1, @min(4, r.choice)));
+        if (std.mem.indexOfScalar(u16, rws, win) == null) return null;
+        self.ktNote(.{ .kind = "mv", .fmt = @tagName(fmt), .rows = @intCast(rows_n), .cols = @intCast(cols_n), .choice = win, .ns_per = r.ns_per });
+        std.debug.print("zn tune: mv {s} {d}x{d}: RW {d} ({d} ns/run, {d} tried, {d} dropped)\n", .{ @tagName(fmt), rows_n, cols_n, win, r.ns_per, r.timed, r.dropped });
+        return win;
+    }
+
+    fn ktRunGeneric(self: *Gpu, w: Hit, fmt: spec.Fmt, rows_n: usize, cols_n: usize, x: hal.DevPtr, st: *KtMv) !void {
+        var pw = w.dev;
+        var py = st.y;
+        var rows: u32 = @intCast(rows_n);
+        switch (fmt) {
+            .q8q8 => {
+                var pq = st.xq;
+                var ps = st.xs;
+                var cols_p: u32 = @intCast(cols_n);
+                var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols_p };
+                const f = if (rows_n >= warp_rows_min) (try self.act8Funcs())[1] else (try self.act8Funcs())[2];
+                try B.launch(f, if (rows_n >= warp_rows_min) .{ (rows + 7) / 8, 1, 1 } else .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, &p);
+            },
+            .q8g, .bf16 => {
+                var px = x;
+                var gl: u32 = w.gl;
+                const f = self.funcs(w, .bf16)[if (rows_n >= warp_rows_min) 0 else 1];
+                var cols_p: u32 = @intCast(cols_n);
+                var p5 = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols_p, &gl };
+                const np: usize = if (fmt == .q8g) 6 else 5;
+                try B.launch(f, if (rows_n >= warp_rows_min) .{ (rows + 7) / 8, 1, 1 } else .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, p5[0..np]);
+            },
+            .q6q8 => unreachable,
+        }
+        try B.syncStream(self.stream);
+    }
+
+    /// The mm_q8q8_tc80 vs ...80s tile for (rows, cols, n): cached, or tuned on the
+    /// real weights (both tiles are bit-identical; the check runs here too).
+    pub fn ktGemm80(self: *Gpu, w: Hit, rows_n: usize, cols_n: usize, n: usize, bq: hal.DevPtr, bs: hal.DevPtr) u1 {
+        const heuristic: u1 = if (rows_n >= 1024) 0 else 1;
+        if (self.kt_off or self.mod80 == null) return heuristic;
+        const key: ktune.Key = .{ .kind = .gemm, .fmt = "q8q8", .rows = @intCast(rows_n), .cols = @intCast(cols_n), .n = @intCast(n) };
+        if (self.gemm80s.get(key)) |v| return v;
+        if (self.kt_done.contains(key)) return heuristic;
+        self.kt_done.put(self.gpa, key, {}) catch return heuristic;
+        if (self.kt_loaded) if (ktune.File.find(self.kt_file, key)) |e| {
+            const v: u1 = @intCast(@as(u8, @intCast(@min(1, @max(0, e.choice)))));
+            self.gemm80s.put(self.gpa, key, v) catch {};
+            return v;
+        };
+        const v = self.ktTuneGemm80(heuristic, w, rows_n, cols_n, n, bq, bs);
+        self.gemm80s.put(self.gpa, key, v) catch {};
+        return v;
+    }
+
+    const KtGemm = struct {
+        gpu: *Gpu,
+        k: [2]hal.Func,
+        pw: hal.DevPtr,
+        pq: hal.DevPtr,
+        ps: hal.DevPtr,
+        py: hal.DevPtr,
+        rows: u32,
+        cols: u32,
+        nn: u32,
+        ref: []f32,
+        ylen: usize,
+        fn grid(s: *@This(), choice: i64) [3]u32 {
+            const bm: u32 = if (choice == 0) 128 else 64;
+            return .{ (s.rows + bm - 1) / bm * ((s.nn + 127) / 128), 1, 1 };
+        }
+        fn impl(ctx: *anyopaque, choice: i64) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            var pg = [_]?*anyopaque{ &s.pw, &s.pq, &s.ps, &s.py, &s.rows, &s.cols, &s.nn };
+            s.gpu.launches += 1;
+            try B.launch(s.k[@intCast(choice)], s.grid(choice), .{ 256, 1, 1 }, 0, s.gpu.stream, &pg);
+        }
+        fn run(ctx: *anyopaque, choice: i64) anyerror!void {
+            try impl(ctx, choice);
+            try B.syncStream(@as(*@This(), @ptrCast(@alignCast(ctx))).gpu.stream);
+        }
+        fn vfy(ctx: *anyopaque, choice: i64) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            impl(ctx, choice) catch return false;
+            B.syncStream(s.gpu.stream) catch return false;
+            const got = s.gpu.gpa.alloc(f32, s.ylen) catch return false;
+            defer s.gpu.gpa.free(got);
+            s.gpu.get(got, s.py) catch return false;
+            for (got, s.ref) |a, b| if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) return false;
+            return true;
+        }
+    };
+
+    fn ktTuneGemm80(self: *Gpu, heuristic: u1, w: Hit, rows_n: usize, cols_n: usize, n: usize, bq: hal.DevPtr, bs: hal.DevPtr) u1 {
+        if (now() >= self.kt_deadline) return heuristic;
+        if (self.k_gemm80 == null) self.k_gemm80 = .{ (self.func80("mm_q8q8_tc80") catch return heuristic).?, (self.func80("mm_q8q8_tc80s") catch return heuristic).? };
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const ylen = n * rows_n;
+        var st: KtGemm = .{ .gpu = self, .k = self.k_gemm80.?, .pw = w.dev, .pq = bq, .ps = bs, .py = 0, .rows = @intCast(rows_n), .cols = @intCast(cols_n), .nn = @intCast(n), .ref = aa.alloc(f32, ylen) catch return heuristic, .ylen = ylen };
+        st.py = self.allocF32(ylen) catch return heuristic;
+        defer self.freeDev(st.py);
+        KtGemm.impl(&st, heuristic) catch return heuristic;
+        B.syncStream(self.stream) catch return heuristic;
+        self.get(st.ref, st.py) catch return heuristic;
+        const graphs = self.graphs_on;
+        self.graphs_on = false;
+        defer self.graphs_on = graphs;
+        const r = ktune.tune(&.{ 0, 1 }, self.kt_deadline -| now(), ktune.monoNow, &st, KtGemm.run, &st, KtGemm.vfy, &st);
+        const win: u1 = @intCast(@as(u8, @intCast(@min(1, @max(0, r.choice)))));
+        self.ktNote(.{ .kind = "gemm", .fmt = "q8q8", .rows = @intCast(rows_n), .cols = @intCast(cols_n), .n = @intCast(n), .choice = win, .ns_per = r.ns_per });
+        std.debug.print("zn tune: gemm q8q8 {d}x{d} n={d}: tile {s} ({d} ns/run, {d} tried, {d} dropped)\n", .{ rows_n, cols_n, n, if (win == 0) "tc80" else "tc80s", r.ns_per, r.timed, r.dropped });
+        return win;
+    }
+
+    /// `zn tune` (and the GPU test): tune every hot shape for the one descriptor now,
+    /// on fresh random weights already in VRAM. Returns the picks written.
+    pub fn ktTuneAll(self: *Gpu, d: *const @import("descr.zig").Desc) !usize {
+        // `zn tune` re-times on purpose: the cache is used by normal runs, not here
+        self.kt_off = false;
+        self.kt_deadline = now() + ktune.budget_ms * std.time.ns_per_ms * 4; // an explicit tune runs its shapes, bounded
+        if (!self.kt_loaded) self.ktLoad();
+        self.kt_done.clearRetainingCapacity();
+        self.spec.model = d;
+        const counts_before = self.kt_file.entries.len;
+        // matvec shapes: a fresh matrix per shape, the real input already in VRAM
+        for (comptime @import("descr.zig").all[0].shapes()) |s| {
+            const rows = s.rows;
+            const cols = s.cols;
+            if (spec.default(.q8q8, rows, cols) == 0) continue;
+            if (@as(usize, rows) * cols > (64 << 20)) continue; // (the lm_head: no room to hold it whole)
+            const raw = try self.gpa.alloc(u16, @as(usize, rows) * cols);
+            defer self.gpa.free(raw);
+            var r = std.Random.DefaultPrng.init(@as(u64, rows) * 1000003 + cols);
+            const rnd = r.random();
+            for (raw) |*v| v.* = @import("../pack/safetensors.zig").f32ToBf16(rnd.floatNorm(f32) * 0.1);
+            const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+            try self.uploadQ8(m);
+            const hit = self.findHit(m) orelse continue;
+            const xh = try self.gpa.alloc(f32, cols);
+            defer self.gpa.free(xh);
+            for (xh) |*v| v.* = rnd.floatNorm(f32);
+            const dx = try self.allocF32(cols);
+            defer self.freeDev(dx);
+            try self.put(dx, xh);
+            try self.quantX(dx, cols);
+            _ = self.ktMvPick(hit, .bf16, rows, cols, dx);
+            self.drop(m);
+            self.dropSlots();
+        }
+        // GEMM tile: one prefill-ish shape (n = 64)
+        {
+            const rows: usize = 4096;
+            const cols: usize = 2048;
+            const n: usize = 64;
+            const raw = try self.gpa.alloc(u16, rows * cols);
+            defer self.gpa.free(raw);
+            var r = std.Random.DefaultPrng.init(0x6e77);
+            const rnd = r.random();
+            for (raw) |*v| v.* = @import("../pack/safetensors.zig").f32ToBf16(rnd.floatNorm(f32) * 0.1);
+            const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+            try self.uploadQ8(m);
+            const hit = self.findHit(m) orelse return @intCast(self.kt_file.entries.len - counts_before);
+            const xh = try self.gpa.alloc(f32, n * cols);
+            defer self.gpa.free(xh);
+            for (xh) |*v| v.* = rnd.floatNorm(f32);
+            const dx = try self.allocF32(n * cols);
+            defer self.freeDev(dx);
+            try self.put(dx, xh);
+            try self.quantRows(dx, cols, n, false);
+            _ = self.ktGemm80(hit, rows, cols, n, self.bq, self.bs);
+            self.drop(m);
+        }
+        self.ktSave();
+        return self.kt_file.entries.len - counts_before;
+    }
+
     /// Where zn tune keeps this machine's picks.
     pub fn tunePath(self: *const Gpu, buf: []u8) ![]u8 {
         const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
@@ -299,6 +729,16 @@ pub const Gpu = struct {
     }
 
     pub fn deinit(self: *Gpu) void {
+        self.ktSave();
+        if (self.kt_loaded) {
+            if (self.kt_file.entries.len > 0) self.gpa.free(self.kt_file.entries);
+            self.kt_arena.deinit();
+            self.gpa.free(self.kt_file.gpu);
+            self.gpa.free(self.kt_file.cc);
+            self.gpa.free(self.kt_file.driver);
+        }
+        self.kt_done.deinit(self.gpa);
+        self.gemm80s.deinit(self.gpa);
         prof.report();
         self.hand.deinit();
         self.spec.deinit(self.gpa);
@@ -1128,7 +1568,8 @@ pub const Gpu = struct {
                 if (self.k_gemm80 == null and self.mod80 != null) self.k_gemm80 = .{ (try self.func80("mm_q8q8_tc80")).?, (try self.func80("mm_q8q8_tc80s")).? };
                 if (self.k_gemm80) |k| { // m16n8k32: 128 x 128 tiles, 64 x 128 under 1024 rows
                     tc80_calls += 1;
-                    const bm: u32 = if (dec_rows >= 1024) 128 else 64;
+                    const tile = self.ktGemm80(w, m.rows, m.cols, n, self.bq, self.bs);
+                    const bm: u32 = if (tile == 0) 128 else 64;
                     return self.launch(k[@intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
                 }
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
@@ -1334,6 +1775,19 @@ pub const Gpu = struct {
             const sh = spec.shape(rows_n, k.t, k.rw);
             return self.launch(k.f, sh.grid, sh.block, 0, params[0..5]);
         }
+        if (!self.spec.off and self.spec.model != null) {
+            // the autotuned RW at the default T (bit-identical to the generic kernel)
+            const hit: Hit = .{ .dev = w, .q8 = true, .gl = 6 };
+            if (self.ktMvPick(hit, .bf16, rows_n, cols_n, 0)) |rw| {
+                if (rw > 1) {
+                    var b: [64]u8 = undefined;
+                    const nm = try std.fmt.bufPrint(&b, "mvs_q8q8_{d}_{d}_r{d}", .{ cols_n, spec.default(.q8q8, rows_n, cols_n), rw });
+                    const f = try self.func(b[0..nm.len :0].ptr);
+                    const sh = spec.shape(rows_n, spec.default(.q8q8, rows_n, cols_n), rw);
+                    return self.launch(f, sh.grid, sh.block, 0, params[0..5]);
+                }
+            }
+        }
         if (rows_n >= warp_rows_min) return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
@@ -1447,6 +1901,21 @@ pub const Gpu = struct {
             const sh = spec.shape(rows_n, k.t, k.rw);
             return self.launch(k.f, sh.grid, sh.block, 0, params[0..4]);
         };
+        if (!self.spec.off and self.spec.model != null) {
+            if (self.ktMvPick(w, enc, rows_n, cols_n, x)) |rw| {
+                if (rw > 1) {
+                    const fmt2 = sf orelse unreachable;
+                    const t = spec.default(fmt2, rows_n, cols_n);
+                    if (t != 0) {
+                        var b: [64]u8 = undefined;
+                        const nm = try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}_r{d}", .{ @tagName(fmt2), cols_n, t, rw });
+                        const kf = try self.func(b[0..nm.len :0].ptr);
+                        const sh = spec.shape(rows_n, t, rw);
+                        return self.launch(kf, sh.grid, sh.block, 0, params[0..4]);
+                    }
+                }
+            }
+        }
         if (rows_n >= warp_rows_min) {
             try self.launch(f[0], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
         } else {

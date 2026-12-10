@@ -4,6 +4,9 @@ const testing = std.testing;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const Gpu = @import("gpu.zig").Gpu;
+const ktune = @import("ktune.zig");
+const descr = @import("descr.zig");
+const spec = @import("mv_spec.zig");
 const gpu_zig = @import("gpu.zig");
 const hal = @import("../gpu/hal.zig");
 const offload = @import("offload.zig");
@@ -2076,6 +2079,54 @@ test "k_route_t: a round's rows routed into runOn's tables, moe.route's choice b
             try testing.expectEqualSlices(u32, &sel, tab[t * ts + 1 ..][0..k]);
             try testing.expectEqualSlices(f32, &w, got[n * ts + t * k ..][0..k]);
         }
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "ktune: the tuner picks among real variants; picks match the reference bit for bit" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    gpu.act8 = true;
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    defer gpu.dropSlots();
+    const picked = try gpu.ktTuneAll(&descr.qwen4_35b_a3b);
+    try testing.expect(gpu.kt_file.entries.len > 0); // it timed and recorded picks
+    _ = picked;
+    // every picked shape still computes bit for bit what the generic kernel gives
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x177);
+    const rnd = prng.random();
+    for (gpu.kt_file.entries) |e| {
+        if (!std.mem.eql(u8, e.kind, "mv")) continue;
+        const rows: usize = e.rows;
+        const cols: usize = e.cols;
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.1);
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        try gpu.uploadQ8(m);
+        defer gpu.drop(m);
+        const xh = try a.alloc(f32, cols);
+        for (xh) |*v| v.* = rnd.floatNorm(f32);
+        const dx = try gpu.allocF32(cols);
+        defer gpu.freeDev(dx);
+        const dy = try gpu.allocF32(rows);
+        defer gpu.freeDev(dy);
+        try gpu.put(dx, xh);
+        try gpu.quantX(dx, cols);
+        const want = try a.alloc(f32, rows);
+        const got = try a.alloc(f32, rows);
+        gpu.spec.off = true;
+        try gpu.mvDev(m, dx, dy);
+        try gpu.get(want, dy);
+        gpu.spec.off = false;
+        gpu.spec.tuned.clearRetainingCapacity();
+        gpu.spec.max_rw = 4; // the cached pick must win over the heuristic cap
+        try gpu.mvDev(m, dx, dy);
+        try gpu.get(got, dy);
+        for (want, got) |w, g| try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
     }
     try testing.expect(!gpu.failed);
 }

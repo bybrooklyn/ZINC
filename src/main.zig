@@ -193,6 +193,7 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "ple-extract")) return zinc.ple_extract_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "mtp-accept")) return zinc.mtp_accept_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
     if (std.mem.eql(u8, cmd, "mtp-tune")) return zinc.mtp_tune_cmd.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "tune")) return zinc.ktune_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "qch-train")) return zinc.qch_train_cmd.run(io, init.gpa, arena, args[2..], stdout);
 
     if (std.mem.eql(u8, cmd, "inspect")) {

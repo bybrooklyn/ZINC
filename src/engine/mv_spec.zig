@@ -165,7 +165,7 @@ pub fn path(buf: []u8, home: []const u8, dir: []const u8, gpu: []const u8, ptx: 
 
 var drv_buf: [256]u8 = undefined;
 /// /proc/driver/nvidia/version's first line ("" without it).
-fn driver() []const u8 {
+pub fn driver() []const u8 {
     const f = libc.fopen("/proc/driver/nvidia/version", "r") orelse return "";
     defer _ = libc.fclose(f);
     const n = libc.fread(&drv_buf, 1, drv_buf.len, f);
