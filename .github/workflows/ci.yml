@@ -30,7 +30,10 @@ jobs:
       - run: bash -n install.sh
       - run: zig build check -Dcpu=x86_64_v4+avx512vnni+gfni
       - run: zig build test-all -Dcpu=x86_64_v3 --release=fast --summary all --test-timeout 10m
-      - run: python3 -c "import numpy" && python3 tools/predict/test_predict.py
+      - name: Predictor test (needs numpy; runner images no longer ship it)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy > /dev/null
+          python3 tools/predict/test_predict.py
       - run: zig build -Dtarget=x86_64-windows -Dcpu=x86_64_v3 --release=fast # zn.exe links
       - run: pwsh -NoProfile -Command '$null = [ScriptBlock]::Create((Get-Content -Raw install.ps1))'
   cross:
