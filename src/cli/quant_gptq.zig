@@ -253,7 +253,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         o.stream_dir = sdir;
     }
     const ram_stream = streamRam(c, threads);
-    var table: engine.xerr.Table = .{ .layers = lay.layers, .experts = lay.experts, .hidden = lay.hidden, .inter = lay.inter, .rotated = o.rot_seed != null, .samples = o.err_samples, .rows = try arena.alloc(engine.xerr.Row, lay.layers) };
+    var table: engine.xerr.Table = .{ .layers = lay.layers, .experts = lay.experts, .hidden = lay.hidden, .inter = lay.inter, .rotated = o.rot_seed != null, .samples = o.err_samples, .per_expert = try arena.alloc(engine.xerr.PerExpert, lay.layers * lay.experts), .rows = try arena.alloc(engine.xerr.Row, lay.layers) };
     if (errors != null) o.errors = &table;
     if (errs_only) {
         try out.print("zn quant: held-out error of every expert format over {d} tokens, {d} experts a layer -> {s}\n", .{ n, o.err_samples, errors.? });

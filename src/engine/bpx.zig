@@ -46,9 +46,15 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
     if (bytes.len < @sizeOf(Header)) return bad("too short");
     if (@intFromPtr(bytes.ptr) % @alignOf(u16) != 0) return bad("not aligned in memory");
     const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version < 1 or h.version > 3)) return bad("not a bitplane experts file");
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version < 1 or h.version > 4)) return bad("not a bitplane experts file");
     if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return bad("unknown header fields");
-    l.plan = h.plan() orelse return bad("unknown expert formats");
+    const a0 = model.arena.allocator();
+    if (h.version == 4) {
+        const kt_len = @as(usize, h.layers) * h.experts * 2;
+        if (h.layers != l.layers or h.experts != l.experts) return bad("made for another model shape");
+        if (bytes.len < @sizeOf(Header) + kt_len) return bad("too short for its kind table");
+        l.plan = Header.planFromTable(&h, a0, bytes[@sizeOf(Header)..][0..kt_len], l.layers, l.experts) orelse return bad("unknown expert formats");
+    } else l.plan = h.plan() orelse return bad("unknown expert formats");
     if (h.rot == 1 and !(rot.ok(l.hidden) and rot.ok(l.inter))) return bad("rotated, but the sizes are not powers of two");
     if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter) return bad("made for another model shape");
     if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
@@ -68,17 +74,24 @@ pub fn layerMats(a: std.mem.Allocator, l: Layout, li: usize, bytes: []const u8) 
     const gu = try a.alloc(XMat, l.experts);
     const dn = try a.alloc(XMat, l.experts);
     for (0..l.experts) |e| {
-        gu[e] = .init(l.plan.gu[li], 2 * l.inter, l.hidden, @constCast(bytes.ptr + l.guPlanesAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))));
-        dn[e] = .init(l.plan.dn[li], l.hidden, l.inter, @constCast(bytes.ptr + l.dnDataAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))));
+        gu[e] = .init(l.guKind(li, e), 2 * l.inter, l.hidden, @constCast(bytes.ptr + l.guPlanesAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))));
+        dn[e] = .init(l.dnKind(li, e), l.hidden, l.inter, @constCast(bytes.ptr + l.dnDataAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))));
         if (gu[e].kind == .tcq3) gu[e].table = bytes[@offsetOf(Header, "tcq_table")..][0..128];
         if (dn[e].kind == .tcq3) dn[e].table = bytes[@offsetOf(Header, "tcq_table")..][0..128];
     }
     return .{ gu, dn };
 }
 
-/// Whether the VRAM cache can hold the layer (its 4-bit slots take codes up to 15).
+/// Whether the VRAM cache can serve the layer exactly as stored. The GPU slots hold at
+/// most 4-bit codes and the cache's kernels run one layer's formats for every expert,
+/// so a layer mixing formats between experts (or carrying q8/tcq3) stays on the CPU.
 pub fn cacheable(l: Layer) bool {
-    return l.gu.len > 0 and l.gu[0].kind != .q8 and l.dn[0].kind != .q8 and l.gu[0].kind != .tcq3 and l.dn[0].kind != .tcq3;
+    if (l.gu.len == 0) return false;
+    for (l.gu, l.dn) |g, d| {
+        if (g.kind != l.gu[0].kind or d.kind != l.dn[0].kind) return false;
+        if (g.kind == .q8 or d.kind == .q8 or g.kind == .tcq3 or d.kind == .tcq3) return false;
+    }
+    return true;
 }
 
 /// The widest gate_up and down formats (bits) of the model's cacheable layers: the VRAM
@@ -86,7 +99,8 @@ pub fn cacheable(l: Layer) bool {
 pub fn widest(model: anytype) [2]u8 {
     var b: [2]u8 = .{ 0, 0 };
     for (model.layers) |*l| if (l.moe.bp) |bp| if (cacheable(bp)) {
-        b = .{ @max(b[0], bp.gu[0].kind.bits()), @max(b[1], bp.dn[0].kind.bits()) };
+        for (bp.gu) |g| b[0] = @max(b[0], g.kind.bits());
+        for (bp.dn) |d| b[1] = @max(b[1], d.kind.bits());
     };
     return if (b[0] == 0) .{ 4, 4 } else b;
 }
@@ -183,7 +197,7 @@ pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?
 pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in: ?*const Calib, seed: ?u64, plan: *const Plan, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
     var l = Layout.forModel(model);
     l.plan = plan.*;
-    if (l.plan.trellis(l.layers)) return bad("tcq3 is quantized by GPTQ only (zn quant --gptq --bitplane)");
+    if (l.plan.trellis(l.layers, l.experts)) return bad("tcq3 is quantized by GPTQ only (zn quant --gptq --bitplane)");
     const cal = if (seed != null) null else cal_in;
     const I2 = 2 * l.inter;
     const gu_d = try gpa.alloc(u8, l.guTiles() * (l.hidden / G) * Kind.q8.tileBytes());
@@ -206,11 +220,11 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
         var lt: Totals = .{};
         const r: ?rot.Rot = if (seed) |s| try rot.Rot.init(gpa, s, li, l.hidden, l.inter) else null;
         defer if (r) |x| x.deinit(gpa);
-        const gk = l.plan.gu[li];
-        const dk = l.plan.dn[li];
-        const gd = gu_d[0..l.guPlanes(li)];
-        const dd = dn_d[0..l.dnData(li)];
         for (0..l.experts) |e| {
+            const gk = l.guKind(li, e);
+            const dk = l.dnKind(li, e);
+            const gd = gu_d[0..l.guExp(li, e)];
+            const dd = dn_d[0..l.dnExp(li, e)];
             try shutdown.check(); // Ctrl+C: the caller drops the partial file
             if (release and e + 1 < l.experts) {
                 layer.moe.gate_up.rowsView((e + 1) * I2, I2).willNeed();
@@ -235,12 +249,18 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
         tot.gate_up.add(lt.gate_up);
         tot.down.add(lt.down);
         if (log) |w| {
-            try w.print("layer {d}/{d}: relative error gate_up ({s}) {e:.3}, down ({s}) {e:.3}\n", .{ li + 1, l.layers, @tagName(gk), lt.gate_up.rel(), @tagName(dk), lt.down.rel() });
+            try w.print("layer {d}/{d}: relative error gate_up {e:.3}, down {e:.3}\n", .{ li + 1, l.layers, lt.gate_up.rel(), lt.down.rel() });
             try w.flush();
         }
     }
     try aw.finish();
     const h = Header.make(xfile.fingerprint(model), l, seed);
+    if (l.plan.perExpert()) {
+        const kt = try gpa.alloc(u8, l.kindTableBytes());
+        defer gpa.free(kt);
+        Header.writeKindTable(l, kt);
+        try sink.put(@sizeOf(Header), kt);
+    }
     try sink.put(0, std.mem.asBytes(&h));
     return tot;
 }

@@ -369,9 +369,10 @@ fn checkExperts(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const Co
     var hb: [@sizeOf(bpx.Header)]u8 = undefined;
     if (try f.readPositionalAll(io, &hb, 0) != hb.len) return badExperts("shorter than its header");
     const h = std.mem.bytesToValue(bpx.Header, &hb);
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version != 1 and h.version != 2)) return badExperts("not a Q4ZB v1/v2 bitplane experts file");
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version < 1 or h.version > 4)) return badExperts("not a Q4ZB bitplane experts file");
     if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return badExperts("unknown header fields");
     var l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
+    if (h.version == 4) return badExperts("per-expert experts files are not packaged yet");
     l.plan = h.plan() orelse return badExperts("unknown expert formats");
     if (l.layers != c.numLayers() or l.experts != c.num_experts or l.hidden != c.hidden_size or l.inter != c.moe_inter or !l.ok())
         return badExperts("made for another model shape");
@@ -381,7 +382,7 @@ fn checkExperts(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const Co
     if (size != l.fileBytes()) return badExperts("wrong size (damaged or truncated)");
     var q: mf.Q4zb = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter, .fingerprint = "" };
     if (h.rot == 1) q.rot_seed = try std.fmt.allocPrint(a, "{x:0>16}", .{h.rot_seed});
-    if (h.version == 2) {
+    if (h.version >= 2) {
         const p = try a.alloc([]const u8, l.layers);
         for (p, 0..) |*s, li| s.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ @tagName(l.plan.gu[li]), @tagName(l.plan.dn[li]) });
         q.plan = p;

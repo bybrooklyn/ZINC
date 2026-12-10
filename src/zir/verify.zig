@@ -133,7 +133,7 @@ fn checkExperts(io: std.Io, dir: []const u8, m: *const mf.Manifest, e: *const mf
     const h = std.mem.bytesToValue(bpx.Header, &hb);
     var fp: [16]u8 = undefined;
     _ = std.fmt.bufPrint(&fp, "{x:0>16}", .{h.fingerprint}) catch unreachable;
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != @as(u32, if (q.plan != null) 2 else 1) or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version < 1 or h.version > 3) or (h.version == 1) != (q.plan == null) or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or
         h.layers != q.layers or h.experts != q.experts or h.hidden != q.hidden or h.inter != q.inter or
         !std.mem.eql(u8, &fp, q.fingerprint)) return badExperts();
     // rotation and formats as the manifest says (validated: the layout parses)

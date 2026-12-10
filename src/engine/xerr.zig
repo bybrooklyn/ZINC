@@ -1,6 +1,9 @@
-//! What each expert format costs a layer: relative output error ||(W - Q) X^T||^2 / ||W X^T||^2
-//! of GPTQ (and of plain rounding) at every format, per layer and projection, on held-out
-//! tokens of the layer walk (every 4th block of 64), over a sample of the layer's experts.
+//! What each expert format costs: relative output error ||(W - Q) X^T||^2 / ||W X^T||^2
+//! of GPTQ (plain rounding for the _rtn columns; trellis GPTQ for tcq3) at every format,
+//! per layer and projection, on held-out tokens of the layer walk (every 4th block of
+//! 64), over a sample of the layer's experts. `per_expert` adds every expert's errors
+//! (sampled experts measured; the rest inherit the layer mean, relabelled below) and
+//! routed-token counts, so `zn alloc` can spend bits per expert, hot ones first.
 const std = @import("std");
 const Model = @import("model.zig").Model;
 const Pool = @import("pool.zig").Pool;
@@ -10,13 +13,18 @@ const rot = @import("rot.zig");
 const Kind = @import("xmat.zig").Kind;
 const Stats = @import("xwrite.zig").Stats;
 
-pub const nk = Kind.all.len;
+pub const nk = Kind.measured.len;
+
+/// Kind.measured's index of k (the uniform grids, then tcq3).
+pub fn index(k: Kind) usize {
+    return std.mem.indexOfScalar(Kind, &Kind.measured, k).?;
+}
 
 fn heldOut(t: u32) bool {
     return (t / 64) % 4 == 3;
 }
 
-/// One layer: relative errors by Kind.all index.
+/// One layer: relative errors by Kind.measured index.
 pub const Row = struct {
     gate_up: [nk]f64 = @splat(0),
     down: [nk]f64 = @splat(0),
@@ -32,16 +40,23 @@ pub const Table = struct {
     inter: usize,
     rotated: bool,
     samples: usize,
-    kinds: []const Kind = &Kind.all,
+    /// [layers][experts]: per-expert GPTQ relative errors and routed counts (0 where
+    /// unmeasured; sampled experts hold measurements, the rest inherit the layer's).
+    /// Null in files written before per-expert tables.
+    per_expert: ?[]PerExpert = null,
+    kinds: []const Kind = &Kind.measured,
     rows: []Row,
 };
 
-pub fn index(k: Kind) usize {
-    return std.mem.indexOfScalar(Kind, &Kind.all, k).?;
-}
+pub const PerExpert = struct {
+    gate_up: [nk]f64 = @splat(0),
+    down: [nk]f64 = @splat(0),
+    count: usize = 0,
+    measured: bool = false,
+};
 
 /// Fill `row` from layer li's collected inputs (already rotated when o.rot_seed is set).
-pub fn layer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const gl.Collector, o: gl.Options, samples: usize, row: *Row) !void {
+pub fn layer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const gl.Collector, o: gl.Options, samples: usize, row: *Row, tab: ?*Table) !void {
     const c = &m.cfg;
     const H = c.hidden_size;
     const I = c.moe_inter;
@@ -84,6 +99,25 @@ pub fn layer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, c
         row.down[f] = tot.s[1][f][0].rel();
         row.gate_up_rtn[f] = tot.s[0][f][1].rel();
         row.down_rtn[f] = tot.s[1][f][1].rel();
+    }
+    // per-expert rows (when the table has them): counts first, then the sampled
+    // experts' measurements; every other expert inherits the layer row (alloc
+    // weights it by its route count, so a hot expert still prices by traffic)
+    if (tab) |tb| {
+        if (tb.per_expert) |pe| {
+            for (0..E) |e| {
+                const u = li * E + e;
+                pe[u] = .{ .gate_up = row.gate_up, .down = row.down, .count = col.count(e), .measured = false };
+            }
+            for (res) |r| if (r.held > 0) {
+                const u: usize = li * E + r.e;
+                for (0..nk) |f| {
+                    pe[u].gate_up[f] = r.s[0][f][0].rel();
+                    pe[u].down[f] = r.s[1][f][0].rel();
+                }
+                pe[u].measured = true;
+            };
+        }
     }
 }
 
@@ -165,8 +199,28 @@ const Job = struct {
             const imp = try j.gpa.alloc(f32, d);
             defer j.gpa.free(imp);
             if (!ok) diagImp(xtr.items, n, d, j.avg[k], j.o.prior, xtt, h, imp);
-            for (Kind.all, 0..) |kind, f| {
+            for (Kind.measured, 0..) |kind, f| {
                 const fmt = kind.format();
+                if (kind == .tcq3) {
+                    const cb = @import("gptq_grid.zig");
+                    // quantTcq3 rebuilds and damps its own H (with the diagonal fallback),
+                    // exactly as the file writer runs it: the measured error is the file's.
+                    const tiles = try j.gpa.alloc(u8, rows / 8 * (d / 128) * 384);
+                    defer j.gpa.free(tiles);
+                    const sc16 = try j.gpa.alloc(u16, rows * d / 128);
+                    defer j.gpa.free(sc16);
+                    _ = cb.quantTcq3(j.gpa, rows, d, w[0 .. rows * d], xtr.items, n, j.avg[k], j.o, ew, tiles, sc16) catch {
+                        r.s[k][f][0] = .{};
+                        r.s[k][f][1] = .{};
+                        continue;
+                    };
+                    const q = gptq.outErr(rows, d, w, ew, xt, ne, ybuf);
+                    r.s[k][f][0] = .{ .energy = q[0], .err = q[1] };
+                    // no plain-rounding tcq3: mirror the GPTQ column (unused by sens,
+                    // which only perturbs to uniform formats; keep it honest-ish)
+                    r.s[k][f][1] = r.s[k][f][0];
+                    continue;
+                }
                 if (ok) {
                     _ = gptq.solve(fmt, rows, d, w[0 .. rows * d], h, v, ew, sc[128 * d + d ..], codes, scales);
                 } else gptq.rtn(fmt, rows, d, w[0 .. rows * d], imp, ew, codes, scales);

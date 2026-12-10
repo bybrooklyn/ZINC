@@ -355,14 +355,14 @@ pub fn packBpx(k: bpx.Kind, rows: usize, cols: usize, codes: []const u8, scales:
 /// Expert e's gate_up (or down) codes and scales into layer li's bytes (buf starts at the layer).
 pub fn putBpx(l: bpx.Layout, li: usize, e: usize, down: bool, codes: []const u8, scales: []const f16, buf: []u8) void {
     const at = bpxAt(l, li, e, down, buf);
-    packBpx(if (down) l.plan.dn[li] else l.plan.gu[li], if (down) l.hidden else 2 * l.inter, if (down) l.inter else l.hidden, codes, scales, at.data, at.scales);
+    packBpx(if (down) l.dnKind(li, e) else l.guKind(li, e), if (down) l.hidden else 2 * l.inter, if (down) l.inter else l.hidden, codes, scales, at.data, at.scales);
 }
 
 /// Expert e's gate_up (or down) tiles and scales in layer li's bytes (buf starts at the layer).
 pub fn bpxAt(l: bpx.Layout, li: usize, e: usize, down: bool, buf: []u8) struct { data: []u8, scales: []u16 } {
     const at = l.layerOffset(li);
-    if (!down) return .{ .data = buf[l.guPlanesAt(li, e) - at ..][0..l.guPlanes(li)], .scales = @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])) };
-    return .{ .data = buf[l.dnDataAt(li, e) - at ..][0..l.dnData(li)], .scales = @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])) };
+    if (!down) return .{ .data = buf[l.guPlanesAt(li, e) - at ..][0..l.guExp(li, e)], .scales = @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])) };
+    return .{ .data = buf[l.dnDataAt(li, e) - at ..][0..l.dnExp(li, e)], .scales = @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])) };
 }
 
 /// Codes [rows][padded cols] and scales into qmat rows (xfile).
@@ -387,7 +387,7 @@ pub const Target = union(enum) {
 
     fn formats(t: Target, li: usize) [2]Format {
         return switch (t) {
-            .bpx => |l| .{ l.plan.gu[li].format(), l.plan.dn[li].format() },
+            .bpx => |l| .{ l.guKind(li, 0).format(), l.dnKind(li, 0).format() },
             .xfile => |l| .{ l.gate_up, l.down },
         };
     }
@@ -709,7 +709,13 @@ pub fn quantLayerH(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: us
 /// /// Quantize layer li's experts into buf (the layer's bytes in the target's layout).
 pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const Collector, o: Options, target: Target, buf: []u8) !Totals {
     // tcq3 is quantized by its own trellis GPTQ (quantTcq3), not AWQ or AutoRound
-    if (whole(o) and target == .bpx and (target.bpx.plan.gu[li] == .tcq3 or target.bpx.plan.dn[li] == .tcq3)) return error.TcqNeedsGptq;
+    if (whole(o) and target == .bpx) blk: {
+        const l = target.bpx;
+        for (0..m.cfg.num_experts) |e| {
+            if (l.guKind(li, e) == .tcq3 or l.dnKind(li, e) == .tcq3) return error.TcqNeedsGptq;
+        }
+        break :blk;
+    }
     const c = &m.cfg;
     const E = c.num_experts;
     const avg_gu = try avgRows(gpa, pool, col.all.items, c.hidden_size);
@@ -744,7 +750,6 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
             const hid = cf.hidden_size;
             const I = cf.moe_inter;
             const moe = &j.m.layers[j.li].moe;
-            const fmts = j.target.formats(j.li);
             const n = j.col.count(e);
             if (whole(j.o)) return j.wholeExpert(e);
             var xq: ?[]f32 = null; // down's inputs through the quantized gate_up (gptaq)
@@ -753,7 +758,12 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
                 const rows = if (k == 0) 2 * I else hid;
                 const d = if (k == 0) hid else I;
                 const mat: Mat = if (k == 0) moe.gate_up.rowsView(e * rows, rows) else moe.down.rowsView(e * rows, rows);
-                const fmt = fmts[k];
+                const kind: ?bpx.Kind = switch (j.target) {
+                    .bpx => |l| if (k == 0) l.guKind(j.li, e) else l.dnKind(j.li, e),
+                    .xfile => null,
+                };
+                // per-expert formats: the grid follows this expert's kind, not the layer's
+                const fmt = if (kind) |kd| kd.format() else j.target.formats(j.li)[k];
                 const pc = fmt.paddedCols(d);
                 const w = try j.gpa.alloc(f32, 2 * rows * d);
                 defer j.gpa.free(w);
@@ -764,10 +774,6 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
                 for (0..rows) |r| mat.row(r, w[r * d ..][0..d]);
                 if (j.rot) |ro| rot.rotateRows(if (k == 0) ro.gu else ro.dn, w[0 .. rows * d]);
                 const x = if (k == 0) j.col.xs[e].items else j.col.act[e].items;
-                const kind: ?bpx.Kind = switch (j.target) {
-                    .bpx => |l| if (k == 0) l.plan.gu[j.li] else l.plan.dn[j.li],
-                    .xfile => null,
-                };
                 const s = if (kind == .tcq3) blk: {
                     const at = bpxAt(j.target.bpx, j.li, e, k == 1, j.buf);
                     break :blk try @import("gptq_grid.zig").quantTcq3(j.gpa, rows, d, w[0 .. rows * d], x, n, j.avg[k], j.o, w[rows * d ..], at.data, at.scales);
@@ -808,7 +814,11 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
             for (0..2 * I) |r| gu.row(r, w[r * hid ..][0..hid]);
             const dn = moe.down.rowsView(e * hid, hid);
             for (0..hid) |r| dn.row(r, w[2 * I * hid + r * I ..][0..I]);
-            var out = try @import("xtune.zig").expert(j.gpa, j.o, .{ .fmts = j.target.formats(j.li), .hid = hid, .inter = I, .n = n, .gu = w[0 .. 2 * I * hid], .dn = w[2 * I * hid ..], .x = j.col.xs[e].items, .act = j.col.act[e].items, .avg_gu = j.avg[0], .avg_dn = j.avg[1], .ro = j.rot, .seed = j.li * j.m.cfg.num_experts + e });
+            const fmts: [2]Format = switch (j.target) {
+                .bpx => |l| .{ l.guKind(j.li, e).format(), l.dnKind(j.li, e).format() },
+                .xfile => j.target.formats(j.li),
+            };
+            var out = try @import("xtune.zig").expert(j.gpa, j.o, .{ .fmts = fmts, .hid = hid, .inter = I, .n = n, .gu = w[0 .. 2 * I * hid], .dn = w[2 * I * hid ..], .x = j.col.xs[e].items, .act = j.col.act[e].items, .avg_gu = j.avg[0], .avg_dn = j.avg[1], .ro = j.rot, .seed = j.li * j.m.cfg.num_experts + e });
             defer out.deinit(j.gpa);
             for (0..2) |k| {
                 const rows = if (k == 0) 2 * I else hid;
@@ -906,7 +916,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
         if (col.failed) return error.OutOfMemory;
         if (o.cap > 0) col.capTo(o.cap);
         if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li, !whole(o));
-        if (o.errors) |t| try @import("xerr.zig").layer(gpa, pool, m, li, &col, o, o.err_samples, &t.rows[li]);
+        if (o.errors) |t| try @import("xerr.zig").layer(gpa, pool, m, li, &col, o, o.err_samples, &t.rows[li], t);
         const lb = buf[0..target.layerBytes(li)];
         const lt = if (o.write) try quantLayer(gpa, pool, m, li, &col, o, target, lb) else Totals{};
         col.clear();
@@ -1026,6 +1036,12 @@ fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *Stat
     switch (target) {
         .bpx => |l| {
             const h = bpx.Header.make(xfile.fingerprint(m), l, o.rot_seed);
+            if (l.plan.perExpert()) {
+                const kt = try gpa.alloc(u8, l.kindTableBytes());
+                defer gpa.free(kt);
+                bpx.Header.writeKindTable(l, kt);
+                try sink.put(@sizeOf(bpx.Header), kt);
+            }
             try sink.put(0, std.mem.asBytes(&h));
         },
         .xfile => |l| {
@@ -1111,8 +1127,8 @@ fn putCkpt(io: std.Io, dir: []const u8, li: usize, seed: u64, bytes: []const u8)
 
 fn logErrs(w: *std.Io.Writer, li: usize, r: *const @import("xerr.zig").Row) !void {
     try w.print("layer {d} held-out GPTQ error ({d} tokens) gate_up", .{ li + 1, r.held_tokens });
-    for (bpx.Kind.all, r.gate_up) |k, e| try w.print(" {s} {e:.3}", .{ @tagName(k), e });
+    for (bpx.Kind.measured, r.gate_up) |k, e| try w.print(" {s} {e:.3}", .{ @tagName(k), e });
     try w.writeAll(", down");
-    for (bpx.Kind.all, r.down) |k, e| try w.print(" {s} {e:.3}", .{ @tagName(k), e });
+    for (bpx.Kind.measured, r.down) |k, e| try w.print(" {s} {e:.3}", .{ @tagName(k), e });
     try w.writeAll("\n");
 }

@@ -305,8 +305,8 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
             return e;
         };
         if (bg or engine.ram_budget.current != null) try @import("load_tier.zig").setup(io, m, bytes, out);
-        const mixed = std.mem.readInt(u32, bytes[4..8], .little) == 2;
-        try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (mixed) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        const ver = std.mem.readInt(u32, bytes[4..8], .little);
+        try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (ver >= 3) "mixed formats (tcq3/per-expert)" else if (ver == 2) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
     }
     const l = engine.xfile.attach(m, bytes) catch |e| {

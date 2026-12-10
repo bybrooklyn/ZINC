@@ -155,8 +155,14 @@ pub fn checkExperts(head: []const u8, size: u64, l: bpx.Layout) Experts {
         return if (std.mem.eql(u32, &got, &dims)) .qmat else .wrong_shape;
     }
     if (!std.mem.eql(u8, head[0..4], "Q4ZB")) return .not_experts;
-    if (v != 1) return .newer;
+    if (v < 1 or v > 4) return .newer;
     if (!std.mem.eql(u32, &got, &dims)) return .wrong_shape;
+    if (v == 4) {
+        // per-expert formats: the size needs the kind table, which this header-only
+        // check does not read; a header-sized floor cannot tell truncated from fine
+        if (size < @sizeOf(bpx.Header) + l.layers * l.experts * 2) return .truncated;
+        return .{ .bitplane = .{ .rotated = head.len >= 36 and std.mem.readInt(u32, head[32..36], .little) != 0 } };
+    }
     if (size < l.fileBytes()) return .truncated;
     return .{ .bitplane = .{ .rotated = head.len >= 36 and std.mem.readInt(u32, head[32..36], .little) != 0 } };
 }
@@ -215,7 +221,7 @@ test "experts header verdicts" {
     var other = l;
     other.layers = 3;
     try std.testing.expectEqual(Experts.wrong_shape, checkExperts(std.mem.asBytes(&h), l.fileBytes(), other));
-    h.version = 2;
+    h.version = 5;
     try std.testing.expectEqual(Experts.newer, checkExperts(std.mem.asBytes(&h), l.fileBytes(), l));
     try std.testing.expectEqual(Experts.not_experts, checkExperts("hello world, this is not it", 100, l));
     try std.testing.expectEqual(Level.block, (Experts{ .truncated = {} }).level());

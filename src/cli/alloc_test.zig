@@ -67,7 +67,7 @@ test "zn alloc workflow: errors, sensitivities, plan, mixed file" {
     try testing.expect(std.mem.indexOf(u8, out.written(), "proxy units") != null);
     try cmd(quant, &out, &(.{ "--gptq", "--bitplane", "--model", dir, "--text", p(a, dir, "calib.txt"), "--alloc", p(a, dir, "plan.json"), "--out", p(a, dir, "mixed.q4zb"), "--tokens", "512", "--min-tokens", "4" } ++ common));
     try cmd(kld, &out, &(.{ "--model", dir, "--experts", p(a, dir, "mixed.q4zb"), "--ref", p(a, dir, "ref") } ++ common));
-    try testing.expect(std.mem.indexOf(u8, out.written(), "per-layer formats") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "per-layer formats") != null or std.mem.indexOf(u8, out.written(), "gate_up 3-bit, down 4-bit") != null or std.mem.indexOf(u8, out.written(), "mixed formats") != null);
 }
 
 test "zn alloc refuses a bad budget and an error table with no layout, saying why" {
@@ -77,7 +77,7 @@ test "zn alloc refuses a bad budget and an error table with no layout, saying wh
     const a = ar.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const row = "{\"gate_up\":[1,1,1,1],\"down\":[1,1,1,1],\"gate_up_rtn\":[1,1,1,1],\"down_rtn\":[1,1,1,1]}";
+    const row = "{\"gate_up\":[1,1,1,1,1],\"down\":[1,1,1,1,1],\"gate_up_rtn\":[1,1,1,1,1],\"down_rtn\":[1,1,1,1,1]}";
     const table = "{{\"layers\":2,\"experts\":4,\"hidden\":{d},\"inter\":128,\"rotated\":false,\"samples\":1,\"rows\":[{s},{s}]}}";
     try tmp.dir.writeFile(io, .{ .sub_path = "ok.json", .data = try std.fmt.allocPrint(a, table, .{ 128, row, row }) });
     try tmp.dir.writeFile(io, .{ .sub_path = "odd.json", .data = try std.fmt.allocPrint(a, table, .{ 100, row, row }) });

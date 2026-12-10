@@ -1,7 +1,10 @@
-//! Bits per layer for the routed experts. Predicted KL is a sum over layers and projections
-//! of s * e(format): e is the held-out GPTQ output error (xerr table), s the KL per unit of
-//! error, measured by perturbing one layer at a time (zn kld --xsens) or, proxy-only, one
-//! constant. A knapsack over layers then picks the formats under a byte budget.
+//! Bits per routed expert. Predicted KL is a sum over layers, experts and projections of
+//! w * s * e(format): e is the held-out GPTQ output error (xerr table, per expert where
+//! measured, the layer's otherwise), s the KL per unit of error (zn kld --xsens, or one
+//! constant proxy-only), w the expert's share of routed tokens in its layer. A knapsack
+//! over (layer, expert) pairs then picks the formats under a byte budget: exact DP when
+//! the unit cap is small (per-layer plans), otherwise the Lagrangian with a greedy
+//! byte-exact repair (per-expert plans at real scale: 10k items, ~10^5 unit cap).
 const std = @import("std");
 const Kind = @import("xmat.zig").Kind;
 const xl = @import("xlayout.zig");
@@ -22,10 +25,14 @@ pub const Sens = struct {
     pub const Entry = struct { layer: usize, down: bool, to: Kind, kl: f64 };
 };
 
-/// A plan as JSON (also what zn alloc writes).
+/// A plan as JSON (also what zn alloc writes). Per-expert plans carry `experts:`
+/// ([layers][experts] gate_up/down kind names); `gate_up`/`down` then hold expert 0's.
 pub const PlanFile = struct {
     gate_up: []const Kind,
     down: []const Kind,
+    gate_up_e: ?[][]const Kind = null,
+    down_e: ?[][]const Kind = null,
+    experts: ?usize = null,
     bytes: usize = 0,
     predicted_kl: ?f64 = null,
 };
@@ -35,6 +42,31 @@ pub fn planOf(p: *const PlanFile, layers: usize) !xl.Plan {
     var plan: xl.Plan = .{};
     @memcpy(plan.gu[0..layers], p.gate_up);
     @memcpy(plan.dn[0..layers], p.down);
+    if (p.gate_up_e != null) return error.BadPlan; // per-expert: planOfE owns the slices
+    return plan;
+}
+
+/// planOf for a per-expert PlanFile: slices owned by allocator `a` (leak-free callers
+/// pass an arena). Expert 0's entry must repeat `gate_up`/`down`.
+pub fn planOfE(p: *const PlanFile, a: std.mem.Allocator, layers: usize) !xl.Plan {
+    if (p.gate_up.len != layers or p.down.len != layers or layers > xl.max_layers) return error.BadPlan;
+    const ge = p.gate_up_e orelse return error.BadPlan;
+    const de = p.down_e orelse return error.BadPlan;
+    const E = p.experts orelse return error.BadPlan;
+    if (ge.len != layers or de.len != layers or E == 0) return error.BadPlan;
+    var plan: xl.Plan = .{};
+    const gu = try a.alloc(Kind, layers * E);
+    const dn = try a.alloc(Kind, layers * E);
+    plan.gu_e = gu;
+    plan.dn_e = dn;
+    for (0..layers) |li| {
+        if (ge[li].len != E or de[li].len != E) return error.BadPlan;
+        if (ge[li][0] != p.gate_up[li] or de[li][0] != p.down[li]) return error.BadPlan;
+        @memcpy(gu[li * E ..][0..E], ge[li]);
+        @memcpy(dn[li * E ..][0..E], de[li]);
+        plan.gu[li] = gu[li * E];
+        plan.dn[li] = dn[li * E];
+    }
     return plan;
 }
 
@@ -46,6 +78,7 @@ pub fn parsePlan(a: std.mem.Allocator, text: []const u8, layers: usize) !xl.Plan
         return .uniform(g, d);
     };
     const p = try std.json.parseFromSliceLeaky(PlanFile, a, text, .{ .ignore_unknown_fields = true });
+    if (p.gate_up_e != null) return planOfE(&p, a, layers);
     return planOf(&p, layers);
 }
 
@@ -59,6 +92,30 @@ pub const Pred = struct {
 
     pub fn layer(p: *const Pred, li: usize, g: Kind, d: Kind) f64 {
         return p.s_gu[li] * p.t.rows[li].gate_up[xerr.index(g)] + p.s_dn[li] * p.t.rows[li].down[xerr.index(d)];
+    }
+    /// One expert's priced error: its share of its layer's routed tokens times its own
+    /// (or the layer's) errors. Weights sum to 1 per layer, so a per-expert total is
+    /// comparable to the per-layer one (and equals it at the layer's formats).
+    pub fn expert(p: *const Pred, li: usize, e: usize, g: Kind, d: Kind) f64 {
+        const w = p.weight(li, e);
+        const pe = if (p.t.per_expert) |x| x[li * p.t.experts + e] else null;
+        const eg = if (pe) |v| v.gate_up[xerr.index(g)] else p.t.rows[li].gate_up[xerr.index(g)];
+        const ed = if (pe) |v| v.down[xerr.index(d)] else p.t.rows[li].down[xerr.index(d)];
+        return w * (p.s_gu[li] * eg + p.s_dn[li] * ed);
+    }
+    pub fn weight(p: *const Pred, li: usize, e: usize) f64 {
+        const pe = p.t.per_expert orelse return 1.0 / @as(f64, @floatFromInt(p.t.experts));
+        var sum: f64 = 0;
+        for (0..p.t.experts) |k| sum += @floatFromInt(pe[li * p.t.experts + k].count);
+        if (sum <= 0) return 1.0 / @as(f64, @floatFromInt(p.t.experts));
+        return @as(f64, @floatFromInt(pe[li * p.t.experts + e].count)) / sum;
+    }
+    pub fn totalE(p: *const Pred, plan: *const xl.Plan, layers: usize, experts: usize) f64 {
+        var s = p.offset;
+        for (0..layers) |li| for (0..experts) |e| {
+            s += p.expert(li, e, plan.guKindE(li, e, experts), plan.dnKindE(li, e, experts));
+        };
+        return s;
     }
     pub fn total(p: *const Pred, plan: *const xl.Plan) f64 {
         var s = p.offset;
@@ -122,10 +179,14 @@ fn fill(s: []f64, m: f64) void {
 }
 
 pub const Options = struct {
-    gate_up: []const Kind = &.{ .bp2, .bp3, .q4 },
+    gate_up: []const Kind = &.{ .bp2, .bp3, .tcq3, .q4 },
     down: []const Kind = &.{ .bp3, .q4, .q8 },
-    /// Down gets more bits than gate_up in every layer (as GSQ-RCO's allocation found).
+    /// Down gets at least as many bits as gate_up (as GSQ-RCO's allocation found);
+    /// tcq3 (3 bits, trellis) counts as 3 here.
     down_above: bool = true,
+    /// One format pair per (layer, expert) instead of per layer. Needs per-expert
+    /// errors and counts in the table.
+    per_expert: bool = false,
 };
 
 /// Bytes of the experts file for `plan`, in units of E*I*H/8 (gate_up costs 2 bits a unit,
@@ -137,7 +198,25 @@ pub fn unitBytes(l: xl.Layout) usize {
     return l.experts * l.inter * l.hidden / 8;
 }
 pub fn fixedBytes(l: xl.Layout) usize {
-    return @sizeOf(xl.Header) + l.layers * l.experts * 2 * (l.guScales() + l.dnScales());
+    return fixedBytesE(l, l.plan.perExpert());
+}
+/// fixedBytes for a plan of the given shape (the layout's own plan may be unset when
+/// allocate runs: its output is what decides).
+pub fn fixedBytesE(l: xl.Layout, per_expert: bool) usize {
+    return @sizeOf(xl.Header) + (if (per_expert) l.layers * l.experts * 2 else 0) + l.layers * l.experts * 2 * (l.guScales() + l.dnScales());
+}
+/// Tiles bytes of one expert at (g, d), the knapsack's cost unit (bytes, exact).
+pub fn expertBytes(l: xl.Layout, g: Kind, d: Kind) usize {
+    return l.guTiles() * (l.hidden / 128) * g.tileBytes() + l.dnTiles() * (l.inter / 128) * d.tileBytes();
+}
+
+pub fn byteCap(l: xl.Layout, budget: usize) !usize {
+    return byteCapE(l, budget, l.plan.perExpert());
+}
+pub fn byteCapE(l: xl.Layout, budget: usize, per_expert: bool) !usize {
+    const fixed = fixedBytesE(l, per_expert);
+    if (budget <= fixed) return error.TooSmall;
+    return budget - fixed;
 }
 
 /// The plan with the least predicted KL whose file fits in `budget` bytes.
@@ -145,9 +224,10 @@ pub fn allocate(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget: usiz
     var opts: std.ArrayList([2]Kind) = .empty;
     defer opts.deinit(a);
     for (o.gate_up) |g| for (o.down) |d| {
-        if (!o.down_above or d.bits() > g.bits()) try opts.append(a, .{ g, d });
+        if (!o.down_above or d.bits() >= g.bits()) try opts.append(a, .{ g, d });
     };
     if (opts.items.len == 0) return error.NoOptions;
+    if (o.per_expert) return allocateExpert(a, p, l, budget, opts.items);
     const fixed = fixedBytes(l);
     if (budget < fixed) return error.TooSmall;
     const cap = @min((budget - fixed) / unitBytes(l), l.layers * 24);
@@ -167,6 +247,165 @@ pub fn allocate(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget: usiz
         plan.dn[li] = opts.items[k][1];
     }
     return plan;
+}
+
+/// Per-expert allocation: one option per (layer, expert). Prices come from Pred.expert
+/// (route-weighted); costs are exact tile bytes. Small problems take the exact DP;
+/// large ones a Lagrangian bisection on the byte price with greedy repair to fit.
+pub fn allocateExpert(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget: usize, opts: []const [2]Kind) !xl.Plan {
+    const L = l.layers;
+    const E = l.experts;
+    if (p.t.per_expert == null) return error.NoPerExpertData;
+    const N = L * E;
+    const cap = try byteCapE(l, budget, true); // tiles bytes only; fixedBytes pays the rest
+    const K = opts.len;
+    var cost = try a.alloc(usize, K);
+    defer a.free(cost);
+    for (opts, 0..) |op, k| cost[k] = expertBytes(l, op[0], op[1]);
+    var val = try a.alloc(f64, N * K);
+    defer a.free(val);
+    for (0..L) |li| for (0..E) |e| for (opts, 0..) |op, k| {
+        val[(li * E + e) * K + k] = p.expert(li, e, op[0], op[1]);
+    };
+    const pick = try a.alloc(usize, N);
+    defer a.free(pick);
+    // the cost unit is the gcd of the option costs (tile bytes share a divisor);
+    // the DP is exact in those units when the table fits
+    var unit: usize = 0;
+    for (cost) |c| unit = std.math.gcd(unit, c);
+    if (unit == 0) unit = 1;
+    const capU = cap / @max(1, unit);
+    if (@as(u128, N) * (capU + 1) <= 32_000_000) {
+        // exact DP in units of the smallest tile cost (capU covers every option:
+        // costs are multiples of unit only when bits share a divisor; fall back if not)
+        var multiples = true;
+        for (cost) |c| {
+            if (c % unit != 0) multiples = false;
+        }
+        if (multiples) {
+            const ucost = try a.alloc(usize, K);
+            defer a.free(ucost);
+            for (cost, 0..) |c, k| ucost[k] = c / unit;
+            const got = try knapsack(a, N, ucost, val, capU);
+            defer a.free(got);
+            @memcpy(pick, got);
+        } else try lagrangian(N, K, cost, val, cap, pick);
+    } else try lagrangian(N, K, cost, val, cap, pick);
+    var plan: xl.Plan = .{};
+    const gu = try a.alloc(Kind, N);
+    const dn = try a.alloc(Kind, N);
+    plan.gu_e = gu;
+    plan.dn_e = dn;
+    for (0..L) |li| for (0..E) |e| {
+        const k = pick[li * E + e];
+        gu[li * E + e] = opts[k][0];
+        dn[li * E + e] = opts[k][1];
+        if (e == 0) {
+            plan.gu[li] = gu[li * E + e];
+            plan.dn[li] = dn[li * E + e];
+        }
+    };
+    return plan;
+}
+
+/// Lagrangian knapsack: price bytes at lambda, bisect lambda until the picks fit,
+/// then greedily demote the cheapest KL-per-byte losses until they do. `pick` is filled
+/// with option indices; the caller owns it.
+fn lagrangian(N: usize, K: usize, cost: []const usize, val: []const f64, cap_bytes: usize, pick: []usize) !void {
+    var lo: f64 = 0;
+    var hi: f64 = 1;
+    // grow hi until the picks at hi fit (or hi is huge: then everything is minimal)
+    var total_min: usize = 0;
+    for (0..N) |_| {
+        var m: usize = std.math.maxInt(usize);
+        for (cost) |c| m = @min(m, c);
+        total_min += m;
+    }
+    if (total_min > cap_bytes) return error.NoFit;
+    var guard: usize = 0;
+    while (guard < 200) : (guard += 1) {
+        choose(hi, N, K, cost, val, pick);
+        if (bytesOf(pick, N, cost) <= cap_bytes) break;
+        hi *= 2;
+        if (hi > 1e30) return error.NoFit;
+    }
+    guard = 0;
+    while (guard < 80) : (guard += 1) {
+        const mid = (lo + hi) / 2;
+        choose(mid, N, K, cost, val, pick);
+        if (bytesOf(pick, N, cost) <= cap_bytes) hi = mid else lo = mid;
+        if (hi - lo <= hi * 1e-9) break;
+    }
+    choose(hi, N, K, cost, val, pick);
+    // repair: demote the moves with the least KL lost per byte saved until it fits
+    var over = bytesOf(pick, N, cost) -| cap_bytes;
+    while (over > 0) {
+        var best_i: usize = 0;
+        var best_k: usize = 0;
+        var best_ratio: f64 = std.math.inf(f64);
+        for (0..N) |i| {
+            const cur = pick[i];
+            for (0..K) |k| {
+                if (cost[k] >= cost[cur]) continue;
+                const saved = @as(f64, @floatFromInt(cost[cur] - cost[k]));
+                const loss = val[i * K + k] - val[i * K + cur];
+                const ratio = loss / saved;
+                if (ratio < best_ratio) {
+                    best_ratio = ratio;
+                    best_i = i;
+                    best_k = k;
+                }
+            }
+        }
+        if (best_ratio == std.math.inf(f64)) return error.NoFit;
+        over -= cost[pick[best_i]] - cost[best_k];
+        pick[best_i] = best_k;
+    }
+    // spend any slack the bisection's discrete jump left: best KL gained per byte, repeatedly
+    while (true) {
+        const slack = cap_bytes - bytesOf(pick, N, cost);
+        if (slack == 0) break;
+        var best_i: usize = 0;
+        var best_k: usize = 0;
+        var best_ratio: f64 = 0;
+        for (0..N) |i| {
+            const cur = pick[i];
+            for (0..K) |k| {
+                if (cost[k] <= cost[cur] or cost[k] - cost[cur] > slack) continue;
+                const gain = val[i * K + cur] - val[i * K + k];
+                if (gain <= 0) continue;
+                const ratio = gain / @as(f64, @floatFromInt(cost[k] - cost[cur]));
+                if (ratio > best_ratio) {
+                    best_ratio = ratio;
+                    best_i = i;
+                    best_k = k;
+                }
+            }
+        }
+        if (best_ratio == 0) break;
+        pick[best_i] = best_k;
+    }
+}
+
+fn bytesOf(pick: []const usize, N: usize, cost: []const usize) usize {
+    var s: usize = 0;
+    for (0..N) |i| s += cost[pick[i]];
+    return s;
+}
+
+fn choose(lam: f64, N: usize, K: usize, cost: []const usize, val: []const f64, pick: []usize) void {
+    for (0..N) |i| {
+        var bk: usize = 0;
+        var bv: f64 = std.math.inf(f64);
+        for (0..K) |k| {
+            const v = val[i * K + k] + lam * @as(f64, @floatFromInt(cost[k]));
+            if (v < bv) {
+                bv = v;
+                bk = k;
+            }
+        }
+        pick[i] = bk;
+    }
 }
 
 /// One option per layer (cost[k] units, value val[layer][k]) minimizing the summed value

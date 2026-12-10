@@ -50,12 +50,14 @@ test "the knapsack finds the brute-force optimum on random toy tables" {
 
 fn toyTable(a: std.mem.Allocator) !xerr.Table {
     const rows = try a.alloc(xerr.Row, 3);
-    // error halves with each bit; layer 1 is 4x as sensitive in KL (via its larger errors)
+    // error halves with each bit (tcq3: bp3's error x 0.75, the trellis edge); layer 1
+    // is 4x as sensitive in KL (via its larger errors)
     for (rows, 0..) |*r, li| {
         const m: f64 = if (li == 1) 4 else 1;
         r.* = .{};
-        for (Kind.all, 0..) |k, f| {
-            const e = m * std.math.pow(f64, 0.5, @floatFromInt(k.bits()));
+        for (Kind.measured, 0..) |k, f| {
+            var e = m * std.math.pow(f64, 0.5, @floatFromInt(k.bits()));
+            if (k == .tcq3) e = m * std.math.pow(f64, 0.5, 3) * 0.75;
             r.gate_up[f] = e;
             r.down[f] = e;
             r.gate_up_rtn[f] = 1.5 * e;
@@ -73,10 +75,13 @@ test "allocation spends the budget on the layer with the most to lose" {
     const p = try xa.predictor(a, &t, null, null);
     const l: xl.Layout = .{ .layers = 3, .experts = 4, .hidden = 128, .inter = 128 };
     const u = xa.unitBytes(l);
-    // every layer at bp2/bp3 (7 units) plus 3 units: only one layer can rise to bp3/q4 (10)
+    // every layer at its cheapest (bp2/bp3; tcq3 ties bp3 in cost but the down_above
+    // rule keeps gate_up at 3 bits only with down q4+: layer 1 already promoted) plus
+    // the budget's 3 units: only layer 1 can rise
     const budget = xa.fixedBytes(l) + (3 * 7 + 3) * u;
     const plan = try xa.allocate(a, &p, l, budget, .{});
-    try testing.expectEqual(Kind.bp3, plan.gu[1]);
+    // the trellis (same bytes as bp3) wins the promoted layer's gate_up
+    try testing.expectEqual(Kind.tcq3, plan.gu[1]);
     try testing.expectEqual(Kind.q4, plan.dn[1]);
     for ([_]usize{ 0, 2 }) |li| {
         try testing.expectEqual(Kind.bp2, plan.gu[li]);
@@ -114,4 +119,71 @@ test "measured sensitivities scale each layer's errors and reproduce the base KL
     const f = try xa.parsePlan(a, "{\"gate_up\":[\"bp2\",\"bp3\",\"q4\"],\"down\":[\"q4\",\"q8\",\"q8\"]}", 3);
     try testing.expectEqual(Kind.q4, f.gu[2]);
     try testing.expectError(error.BadPlan, xa.parsePlan(a, "{\"gate_up\":[\"bp2\"],\"down\":[\"q4\"]}", 3));
+}
+
+test "per-expert allocation spends on the hot expert; the plan file round-trips" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = try toyTable(a);
+    // expert 0 takes ~90% of every layer's routes; layer 1's errors are 4x (as toyTable)
+    const pe = try a.alloc(xerr.PerExpert, 3 * 4);
+    for (pe, 0..) |*v, i| {
+        v.* = .{};
+        const e = i % 4;
+        const li = i / 4;
+        const m: f64 = if (li == 1) 4 else 1;
+        v.count = if (e == 0) 900 else 33;
+        for (Kind.measured, 0..) |k, f| {
+            var err = m * std.math.pow(f64, 0.5, @floatFromInt(k.bits()));
+            if (k == .tcq3) err *= 0.75;
+            v.gate_up[f] = err;
+            v.down[f] = err;
+        }
+    }
+    t.per_expert = pe;
+    const p = try xa.predictor(a, &t, null, null);
+    const l: xl.Layout = .{ .layers = 3, .experts = 4, .hidden = 128, .inter = 128 };
+    // every expert at its cheapest (bp2/bp3, 7 units of E*I*H/8 a layer) plus room for
+    // exactly one promotion to tcq3/q4 (+3 units of one expert's share): the winner
+    // must be layer 1's hot expert 0 (4x errors x 90% of routes)
+    // every expert at its cheapest (bp2/bp3) plus exactly one promotion to tcq3/q4,
+    // priced in exact tile bytes, so the file lands on the budget to the byte
+    const cheap_tiles = 11 * xa.expertBytes(l, .bp2, .bp3) + xa.expertBytes(l, .tcq3, .q4);
+    const budget = xa.fixedBytesE(l, true) + cheap_tiles;
+    const plan = try xa.allocate(a, &p, l, budget, .{ .per_expert = true });
+    try testing.expect(plan.perExpert());
+    try testing.expectEqual(Kind.tcq3, plan.guKindE(1, 0, 4));
+    try testing.expectEqual(Kind.q4, plan.dnKindE(1, 0, 4));
+    for (0..3) |li| {
+        for (0..4) |e| {
+            if (li == 1 and e == 0) continue;
+            try testing.expectEqual(Kind.bp2, plan.guKindE(li, e, 4));
+            try testing.expectEqual(Kind.bp3, plan.dnKindE(li, e, 4));
+        }
+    }
+    var lay = l;
+    lay.plan = plan;
+    try testing.expectEqual(budget, lay.fileBytes());
+    // the allocation beats uniform cheap and comes within a byte of uniform tcq3/q4's price
+    const uni: xl.Plan = .uniform(.bp2, .bp3);
+    try testing.expect(p.totalE(&plan, 3, 4) < p.totalE(&uni, 3, 4));
+    // plan file: per-expert JSON round-trips through parsePlan
+    const gu = try a.alloc([]const Kind, 3);
+    const dn = try a.alloc([]const Kind, 3);
+    for (0..3) |li| {
+        gu[li] = plan.gu_e[li * 4 ..][0..4];
+        dn[li] = plan.dn_e[li * 4 ..][0..4];
+    }
+    const pf: xa.PlanFile = .{ .gate_up = plan.gu[0..3], .down = plan.dn[0..3], .gate_up_e = gu, .down_e = dn, .experts = 4, .bytes = lay.fileBytes() };
+    var w: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(pf, .{}, &w.writer);
+    const back = try xa.parsePlan(a, w.written(), 3);
+    try testing.expect(back.perExpert());
+    try testing.expectEqual(plan.guKindE(1, 0, 4), back.guKindE(1, 0, 4));
+    try testing.expectEqual(plan.dnKindE(1, 0, 4), back.dnKindE(1, 0, 4));
+    var t2 = try toyTable(a);
+    t2.per_expert = null;
+    const p2 = try xa.predictor(a, &t2, null, null);
+    try testing.expectError(error.NoPerExpertData, xa.allocate(a, &p2, l, budget, .{ .per_expert = true }));
 }

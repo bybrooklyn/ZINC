@@ -183,7 +183,7 @@ fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, p
         return fail(out);
     }
     if (seed != null and cal != null) try out.writeAll("zn quant: --rotate ignores --imatrix (a diagonal importance is flat after the rotation)\n");
-    try out.print("zn quant: bitplane experts ({s}, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (plan.legacy(l.layers)) "gate_up 3-bit, down 4-bit" else "per-layer formats", if (seed != null) ", rotated" else if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
+    try out.print("zn quant: bitplane experts ({s}, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (plan.legacy(l.layers)) "gate_up 3-bit, down 4-bit" else "mixed formats (tcq3/per-expert)", if (seed != null) ", rotated" else if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path});
     const cwd = std.Io.Dir.cwd();

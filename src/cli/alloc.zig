@@ -7,11 +7,13 @@ const Kind = engine.bpx.Kind;
 
 const usage =
     \\usage: zn alloc --errors JSON --budget-gib X [--sens JSON | --base-kl X] [--out PLAN]
-    \\                [--gate-up bp2,bp3,q4] [--down bp3,q4,q8] [--any-order]
+    \\                [--gate-up bp2,bp3,tcq3,q4] [--down bp3,q4,q8] [--any-order] [--per-expert]
     \\  --errors from `zn quant --gptq --bitplane --errors`, --sens from `zn kld --xsens`.
     \\  Without --sens one sensitivity for all (proxy-only); --base-kl (the KL of the
-    \\  gate_up bp3 / down q4 file) puts predictions in KL. Down gets more bits than gate_up
-    \\  unless --any-order. Writes the plan for `zn quant ... --alloc PLAN`.
+    \\  gate_up bp3 / down q4 file) puts predictions in KL. Down gets at least as many bits
+    \\  as gate_up unless --any-order. --per-expert: one format pair per (layer, expert),
+    \\  priced by its measured error and routed-token share (needs them in the table).
+    \\  Writes the plan for `zn quant ... --alloc PLAN`.
     \\
 ;
 
@@ -25,7 +27,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var o: xa.Options = .{};
     var rest: std.ArrayList([]const u8) = .empty;
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--any-order")) o.down_above = false else try rest.append(arena, a);
+        if (std.mem.eql(u8, a, "--any-order")) o.down_above = false else if (std.mem.eql(u8, a, "--per-expert")) o.per_expert = true else try rest.append(arena, a);
     }
     const argv = rest.items;
     if (argv.len % 2 != 0) return bad(out);
@@ -64,32 +66,59 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return fail(out);
     };
     var l: engine.bpx.Layout = .{ .layers = t.layers, .experts = t.experts, .hidden = t.hidden, .inter = t.inter };
-    if (!l.ok() or t.rows.len != t.layers) {
+    if (!l.ok() or t.rows.len != t.layers or (t.per_expert != null and t.per_expert.?.len != t.layers * t.experts)) {
         try out.print("zn alloc: '{s}' has no valid layout ({d} layers, {d} rows, hidden {d}, inter {d}: both multiples of 128)\n", .{ errors.?, t.layers, t.rows.len, t.hidden, t.inter });
         return fail(out);
     }
+    if (o.per_expert and t.per_expert == null) {
+        try out.writeAll("zn alloc: --per-expert needs routed-token counts in the error table (re-run zn quant --gptq --bitplane --errors)\n");
+        return fail(out);
+    }
+    // a uniform plan's file at the same budget is the baseline the gain is quoted against
+    const base_plan: engine.bpx.Plan = .uniform(.bp3, .q4);
+    const kl_base = pred.total(&base_plan);
     const bytes: usize = @intFromFloat(budget.? * (1 << 30));
     l.plan = xa.allocate(arena, &pred, l, bytes, o) catch |e| {
         try out.print("zn alloc: no plan fits {d:.2} GiB ({s})\n", .{ budget.?, @errorName(e) });
         return fail(out);
     };
-    const kl = pred.total(&l.plan);
+    // --per-expert on a table written before per-expert rows existed was refused above
+    const kl = if (o.per_expert) pred.totalE(&l.plan, l.layers, l.experts) else pred.total(&l.plan);
+    const kl_uni = if (o.per_expert) pred.totalE(&base_plan, l.layers, l.experts) else kl_base;
     const unit = if (pred.calibrated) "KL" else "summed relative error (no sensitivities: proxy units)";
     try out.writeAll("layer  gate_up  down   predicted\n");
-    var n: [2][Kind.all.len]usize = @splat(@splat(0));
+    var n: [2][Kind.measured.len]usize = @splat(@splat(0));
     for (0..l.layers) |li| {
         const g = l.plan.gu[li];
         const d = l.plan.dn[li];
-        n[0][xerr.index(g)] += 1;
-        n[1][xerr.index(d)] += 1;
+        if (o.per_expert) {
+            for (0..l.experts) |e| {
+                n[0][xerr.index(l.guKind(li, e))] += 1;
+                n[1][xerr.index(l.dnKind(li, e))] += 1;
+            }
+        } else {
+            n[0][xerr.index(g)] += 1;
+            n[1][xerr.index(d)] += 1;
+        }
         try out.print("{d:>5}  {s:<7}  {s:<5}  {e:.3}\n", .{ li, @tagName(g), @tagName(d), pred.layer(li, g, d) });
     }
-    try out.writeAll("layers per format:");
-    for (Kind.all, 0..) |k, f| try out.print(" {s} {d}/{d}", .{ @tagName(k), n[0][f], n[1][f] });
+    try out.writeAll(if (o.per_expert) "experts per format:" else "layers per format:");
+    for (Kind.measured, 0..) |k, f| try out.print(" {s} {d}/{d}", .{ @tagName(k), n[0][f], n[1][f] });
     const bpw = @as(f64, @floatFromInt(l.fileBytes() * 8)) / @as(f64, @floatFromInt(3 * l.layers * l.experts * l.inter * l.hidden));
-    try out.print(" (gate_up/down)\n{d:.3} GiB, {d:.3} bits a weight; predicted {s}: {e:.4}\n", .{ @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), bpw, unit, kl });
+    try out.print(" (gate_up/down)\n{d:.3} GiB, {d:.3} bits a weight; predicted {s}: {e:.4} (uniform bp3/q4: {e:.4}, gain {d:.1}%)\n", .{ @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), bpw, unit, kl, kl_uni, if (kl_uni > 0) 100 * (1 - kl / kl_uni) else 0 });
     if (plan_path) |p| {
-        const pf: xa.PlanFile = .{ .gate_up = l.plan.gu[0..l.layers], .down = l.plan.dn[0..l.layers], .bytes = l.fileBytes(), .predicted_kl = if (pred.calibrated) kl else null };
+        var pf: xa.PlanFile = .{ .gate_up = l.plan.gu[0..l.layers], .down = l.plan.dn[0..l.layers], .bytes = l.fileBytes(), .predicted_kl = if (pred.calibrated) kl else null };
+        if (o.per_expert) {
+            const ge = try arena.alloc([]const Kind, l.layers);
+            const de = try arena.alloc([]const Kind, l.layers);
+            for (0..l.layers) |li| {
+                ge[li] = l.plan.gu_e[li * l.experts ..][0..l.experts];
+                de[li] = l.plan.dn_e[li * l.experts ..][0..l.experts];
+            }
+            pf.gate_up_e = ge;
+            pf.down_e = de;
+            pf.experts = l.experts;
+        }
         var file = try cwd.createFileAtomic(io, p, .{ .replace = true });
         defer file.deinit(io);
         var buf: [4096]u8 = undefined;
