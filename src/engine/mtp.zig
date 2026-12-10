@@ -145,14 +145,14 @@ pub const Mtp = struct {
             self.chain = false;
         };
         if (self.bp == null) return;
-        // The plan's room (mtp_x) is taken now, between steps; without it, Hold takes
-        // them once rounds draft and gives them back when that stops paying.
+        // only where the plan put them (not the attention mirror's room, and not under
+        // ZINC_MTP_XHOST); without a plan (a bench, a test) Hold decides alone. Taken
+        // once rounds draft, so both states get timed.
+        if (!xPlanned()) return;
         self.hold = self.state.allocator.create(mtp_x.Hold) catch return;
         self.hold.?.* = .{};
-        if (mtp_x.planned()) {
-            self.x_planned = true;
-            self.takeExperts();
-        }
+        self.x_planned = mtp_x.planned();
+        if (self.x_planned) self.takeExperts(); // planned: between steps, not after 128 rounds
     }
 
     /// The plan has room for the head's experts in VRAM (and ZINC_MTP_XHOST is unset).

@@ -54,7 +54,7 @@ pub fn build(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Moe, c: *const Conf
 
 /// The plan reserved the head's experts a resident layer (placement.mtp_x), unless
 /// ZINC_MTP_XHOST keeps them on the CPU. No plan (a bench, a test) counts as planned:
-/// Hold alone then decides, as before.
+/// Hold alone then decides, as before. Callers gate on this before creating a Hold.
 pub fn planned() bool {
     if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
     return if (placement.current) |p| p.vram == null or p.mtp_x else true;
@@ -255,4 +255,73 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     try std.testing.expect(h.expertsHeld());
     h.roundDone(true);
     try std.testing.expect(h.expertsHeld() and h.x_planned);
+}
+
+test "unplanned plan (no room) and ZINC_MTP_XHOST=1: no Hold, experts never held" {
+    const engine = @import("model.zig");
+    const gpa = std.testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, engine.testdata.config, .{});
+    const tc = parsed.value.object.getPtr("text_config").?;
+    inline for (.{ .{ "hidden_size", 128 }, .{ "moe_intermediate_size", 128 }, .{ "num_experts", 16 } }) |kv| try tc.object.put(a, kv[0], .{ .integer = kv[1] });
+    const cfg = try engine.Config.parse(a, try std.json.Stringify.valueAlloc(a, parsed.value, .{}));
+    var base: engine.Model = undefined;
+    base.cfg = cfg;
+    var ck = engine.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try @import("mtp.zig").tinyMtpFile(a, cfg));
+    // (a,b) act like the GPU test above: shared lm/embed rows sized for the head
+    const lm = try a.alloc(u16, cfg.vocab_size * cfg.hidden_size);
+    @memset(lm, 0);
+    const m: @import("mat.zig").Mat = .{ .enc = .bf16, .rows = cfg.vocab_size, .cols = cfg.hidden_size, .data = std.mem.sliceAsBytes(lm) };
+    base.embed = m;
+    base.lm_head = m;
+    try gpu.uploadQ8(m);
+    // both scenarios in one head factory, freed each time
+    const Head = struct {
+        fn make(g: std.mem.Allocator, ar: std.mem.Allocator, b: *engine.Model, c: *engine.Checkpoint, gp: *Gpu) !engine.Mtp {
+            _ = ar;
+            var h = try engine.Mtp.init(g, b, c);
+            try h.bitplaneExperts(null);
+            h.useGpu(gp);
+            if (h.dev == null) return error.SkipZigTest;
+            return h;
+        }
+        fn free(h: *engine.Mtp) void {
+            h.giveExperts();
+            h.deinit();
+        }
+    };
+    const saved = placement.current;
+    defer placement.current = saved;
+    {
+        // no-room plan: vram set, mtp_x false -> planned() false
+        placement.current = .{ .vram = 1 << 30, .mtp_bytes = 1, .mtp_x = false };
+        const want0 = placement.mtp_want.load(.monotonic);
+        var h = try Head.make(gpa, a, &base, &ck, gpu);
+        defer Head.free(&h);
+        try std.testing.expect(!engine.Mtp.xPlanned() and !h.x_planned and h.hold == null and !h.expertsHeld());
+        for (0..300) |_| h.roundDone(true); // >128 drafted rounds: still nothing
+        try std.testing.expect(!h.expertsHeld() and placement.mtp_want.load(.monotonic) == want0);
+    }
+    {
+        // ZINC_MTP_XHOST=1: env vetoes planned() even with no plan at all
+        const c_env = struct {
+            extern "c" fn setenv(n: [*:0]const u8, v: [*:0]const u8, o: c_int) c_int;
+            extern "c" fn unsetenv(n: [*:0]const u8) c_int;
+        };
+        _ = c_env.setenv("ZINC_MTP_XHOST", "1", 1);
+        defer _ = c_env.unsetenv("ZINC_MTP_XHOST");
+        placement.current = null;
+        const want0 = placement.mtp_want.load(.monotonic);
+        var h = try Head.make(gpa, a, &base, &ck, gpu);
+        defer Head.free(&h);
+        try std.testing.expect(!engine.Mtp.xPlanned() and !h.x_planned and h.hold == null and !h.expertsHeld());
+        for (0..300) |_| h.roundDone(true);
+        try std.testing.expect(!h.expertsHeld() and placement.mtp_want.load(.monotonic) == want0);
+    }
 }

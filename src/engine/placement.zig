@@ -1,9 +1,9 @@
 //! Where the weights and caches go, decided once from free VRAM, free RAM and the model's
 //! sizes. VRAM, in order: the int8 trunk, the MTP head's matrices and mirror (asked for:
 //! they take mirror tokens), the GPU attention mirror for 16K tokens, the head's routed
-//! experts when asked for (one resident layer, ~0.4 GiB, before the mirror's rest: drafts
-//! never wait on the CPU, and they fit beside a short mirror on 8 GB cards), the mirror for
-//! the rest of the working context, the trunk's upgrade (bf16 > tiered > int8; real-model
+//! experts when asked for (one resident layer, ~0.4 GiB, before the mirror's rest, but
+//! only after a minimum expert cache is reserved beside the 16K: below that they stay
+//! on the host), the mirror for the rest of the working context, the trunk's upgrade (bf16 > tiered > int8; real-model
 //! KL vs bf16 ~0.001 / 0.0167 / 0.027), then the experts: the cache up to cache_first slots
 //! a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
 //! The adaptive runtime (xadapt: a budget as VRAM frees) may grow 1-7 slots a layer in
@@ -206,23 +206,35 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         left -= mtp_m;
     }
     if (mirror) {
-        // the head's experts (when it and they fit beside a 16K mirror) before the
-        // mirror's rest: on 8 GB the full 32K mirror leaves them no room and drafts
-        // pay the CPU's experts a round (mtp_x.zig). The expert cache takes what is left.
+        // The head's experts (when the MTP head is asked for) come before the mirror's
+        // rest, but never at the cost of the expert cache's floor: on 8 GB that floor
+        // is most of what main left the cache, so the experts stay on host there until
+        // a real-model measurement says the draft saving beats the cache. They fit
+        // when, beside the mirror's first 16K, `floor` bytes remain for the cache
+        // (min_slots a layer, rounded up to split's 256 MB step; 0 when pinned smaller).
+        // The mirror's rest likewise stops at the floor (past the first 16K): with the
+        // head asked for, split still gets its minimum cache on 8 GB; the mirror cap
+        // then falls short of mirrorCap(working) but stays past the working tokens.
         const first_m = first;
-        if (w.mtp and p.mtp_bytes > 0 and z.mtp_experts > 0 and z.mtp_experts <= left -| first_m) {
+        const step: u64 = 256 * MiB; // split's cache step
+        const floor: u64 = if (w.xcache_mb) |mb| @min(mb * MiB, step) else blk: {
+            const need = @as(u64, min_slots) * z.slot * z.layers;
+            break :blk if (need == 0) 0 else (std.math.divCeil(u64, need, step) catch 1) * step;
+        };
+        if (w.mtp and p.mtp_bytes > 0 and z.mtp_experts > 0 and z.mtp_experts <= left -| first_m -| floor) {
             p.mtp_bytes += z.mtp_experts;
             p.mtp_x = true;
             left -= z.mtp_experts;
         }
         const full = mirrorCap(@min(ctx, w.need orelse ctx), z.mirror_align);
-        p.attn_cap = @min(full, std.mem.alignBackward(usize, @intCast(left / mtok), z.mirror_align));
+        const mroom = if (w.mtp and p.mtp_bytes > 0 and !w.borrow and w.need == null) @max(left -| floor, @min(left, first_m)) else left;
+        p.attn_cap = @min(full, std.mem.alignBackward(usize, @intCast(mroom / mtok), z.mirror_align));
         p.attn_full = p.attn_cap == full;
         p.attn_bytes = p.attn_cap * mtok;
         // borrowing (xadapt): the cache may hold the mirror's unbuilt room, so only
         // `need` tokens are reserved; past them the mirror takes its room back.
         // Its first 16K of mirror comes first: if the head's experts fit beside
-        // that alone, they were taken above (the cache holds the rest's room).
+        // that alone (and the cache floor), they were taken above.
         if (w.borrow and w.need == null) {
             const keep = mirrorCap(@min(ctx, mirror_first), z.mirror_align) * mtok;
             const room = @min(p.attn_bytes, keep);
@@ -411,14 +423,18 @@ test "collaborator: int8 trunk, full mirror, MTP, ~25 layers resident and a cach
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
     try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0 and p.mtp_x); // the head's experts too
-    // 8 GB (owner): the head's experts fit beside the mirror's first 16K tokens, at the
-    // cost of its rest (the mirror falls short of the working context) and of the cache
-    // (512 MB to none): drafting on the host measured 17.6 ms a draft (15.9 ms of CPU
-    // experts) on this card, which no cache size repays
+    // 8 GB (owner): the head's experts do NOT fit beside the mirror's first 16K once
+    // the cache floor (min_slots a layer, 8 x 40 x 1.36 MB ~ 415 MB -> 512 MB) is kept:
+    // is most of what main left the cache (512 MB without --mtp), so the experts stay
+    // on the host there and the mirror's rest stops at the cache floor: main's cache
+    // stands (512 MB, 9 slots), the mirror cap falls short of its full size but stays
+    // past the 32K working tokens. Only past that floor do they preempt the rest.
     const o = plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true });
-    try t.expect(o.mtp_x);
-    try t.expect(o.mtp_bytes > 0 and o.attn_cap >= mirror_first and !o.attn_full);
-    try t.expect(o.xcache_mb == 0 and o.xres_layers == 0); // the mirror's rest takes the cache's room
+    try t.expect(!o.mtp_x);
+    try t.expect(o.mtp_bytes > 0 and o.attn_cap >= 32768 and !o.attn_full);
+    try t.expect(o.xcache_mb == 512 and o.xcache_slots == 9 and o.xres_layers == 0);
+    // with room past the floor they are taken (collaborator above; and the runner card)
+    try t.expect(plan(qwen4, 5700 * MiB, null, .{ .ctx = 32768, .mtp = true }).mtp_x);
     // ... and with no 16K of mirror beside them, they stay on the host (said in the line)
     const s0 = plan(qwen4, 3400 * MiB, null, .{ .ctx = 32768, .mtp = true });
     try t.expect(!s0.mtp_x and s0.mtp_bytes > 0 and s0.attn_cap > 8192 and s0.attn_cap < mirror_first);

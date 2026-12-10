@@ -59,6 +59,7 @@ const gpu = [_][]const u8{
     "prefill matches step-by-step",
     "q8r64 entries give the logits",
     "bitplane head experts",
+    "unplanned plan (no room)",
     "PTX twin",
     "engine.fused_q_test.",
     "engine.q6_kernel_test.",
