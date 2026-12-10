@@ -81,6 +81,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const toks = try a.alloc(u32, 64);
     for (toks) |*t| t.* = rnd.uintLessThan(u32, @intCast(V));
     if (small) {
+        // the head arrived holding its experts in VRAM (the plan, or no plan: mtp_x.planned);
+        // give them back for the CPU comparison, then take them again
         dev_head.giveExperts();
         try measure(out, &dev_head, "device step, BF16 experts (CPU), 32K draft vocabulary", hid, toks);
         dev_head.takeExperts();

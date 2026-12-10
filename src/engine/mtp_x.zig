@@ -3,6 +3,7 @@
 //! on the CPU. Held while speculation drafts, given
 //! back after a window of rounds with only Depth's probes (Hold).
 const std = @import("std");
+const sampler = @import("../tok/sampler.zig");
 const bpx = @import("bpx.zig");
 const xl = @import("xlayout.zig");
 const xcache = @import("xcache.zig");
@@ -49,6 +50,14 @@ pub fn build(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Moe, c: *const Conf
     }
     if (key) |k| cache.?.put(k, bytes);
     return bytes;
+}
+
+/// The plan reserved the head's experts a resident layer (placement.mtp_x), unless
+/// ZINC_MTP_XHOST keeps them on the CPU. No plan (a bench, a test) counts as planned:
+/// Hold alone then decides, as before.
+pub fn planned() bool {
+    if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
+    return if (placement.current) |p| p.vram == null or p.mtp_x else true;
 }
 
 /// VRAM of the head's experts as one resident layer.
@@ -213,9 +222,8 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     try h.bitplaneExperts(null);
     h.useGpu(gpu);
     if (h.dev == null) return error.SkipZigTest;
-    try std.testing.expect(!h.expertsHeld()); // taken once rounds draft (Hold)
-    h.takeExperts();
-    try std.testing.expect(h.expertsHeld());
+    // no plan here counts as planned (mtp_x.planned): taken at load, not by Hold
+    try std.testing.expect(h.x_planned and h.expertsHeld());
     const t: u32 = 7;
     const on = try a.dupe(f32, try h.draftLogits(hid, t, 0));
     try std.testing.expectEqual(0, h.state.step_prof.moe); // no CPU experts
@@ -229,6 +237,7 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     h.decoder.layers[0].moe.bp = h.bp; // the same rows on the CPU
     const off = try h.draftLogits(hid, t, 0);
     try std.testing.expect(h.state.step_prof.moe > 0); // the CPU's rows ran
+    try std.testing.expectEqual(sampler.argmax(on), sampler.argmax(off)); // greedy drafts identical
     err = 0;
     mag = 0;
     for (on, off) |x, y| {
@@ -237,4 +246,13 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     }
     std.debug.print("head experts in VRAM vs the CPU's rows: relative L1 {e:.2}\n", .{err / mag});
     try std.testing.expect(err < 0.02 * mag);
+    // planned but given back: the line says so, and roundDone retakes (never hands back)
+    var buf2: [160]u8 = undefined;
+    var w2: std.Io.Writer = .fixed(&buf2);
+    try h.where(&w2);
+    try std.testing.expect(std.mem.endsWith(u8, w2.buffered(), "routed experts on the host (no room yet)\n"));
+    h.roundDone(false);
+    try std.testing.expect(h.expertsHeld());
+    h.roundDone(true);
+    try std.testing.expect(h.expertsHeld() and h.x_planned);
 }

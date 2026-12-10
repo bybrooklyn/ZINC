@@ -38,6 +38,9 @@ pub const Mtp = struct {
     bp_bytes: ?[]align(64) u8 = null,
     bp: ?@import("bpx.zig").Layer = null,
     hold: ?*mtp_x.Hold = null,
+    /// The plan reserved the head's experts VRAM (placement.mtp_x): taken at load and
+    /// re-taken while there is room, never given back by Hold's window.
+    x_planned: bool = false,
     /// Why drafts run on the host (null: its own device step); said by `where`.
     host_why: ?[]const u8 = "no GPU",
     /// Host drafts' head (ZINC_MTP_LOWRANK): the low-rank head's candidates, k a shard, scored
@@ -142,17 +145,19 @@ pub const Mtp = struct {
             self.chain = false;
         };
         if (self.bp == null) return;
-        // only where the plan put them (not the attention mirror's room); taken once rounds
-        // draft, so both states get timed
-        if (!xPlanned()) return;
+        // The plan's room (mtp_x) is taken now, between steps; without it, Hold takes
+        // them once rounds draft and gives them back when that stops paying.
         self.hold = self.state.allocator.create(mtp_x.Hold) catch return;
         self.hold.?.* = .{};
+        if (mtp_x.planned()) {
+            self.x_planned = true;
+            self.takeExperts();
+        }
     }
 
     /// The plan has room for the head's experts in VRAM (and ZINC_MTP_XHOST is unset).
     pub fn xPlanned() bool {
-        if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
-        return if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
+        return mtp_x.planned();
     }
 
     /// ZINC_MTP_CHAIN: the chained-draft path ("0" is off; unset is off until it defaults).
@@ -199,7 +204,7 @@ pub const Mtp = struct {
         try out.writeAll("zn: MTP head: its own device step");
         const q4 = self.decoder.layers[0].moe.q_gate_up != null;
         const on = if (d.ad) |a| !a.off and a.cap > 0 else false;
-        if (self.prof.entries > 0) try out.print(", attention on the {s}, routed experts {s}", .{ if (on) "GPU" else "CPU", if (self.expertsHeld()) "in VRAM" else if (q4) "on the CPU (4-bit)" else "on the CPU" });
+        if (self.prof.entries > 0) try out.print(", attention on the {s}, routed experts {s}", .{ if (on) "GPU" else "CPU", if (self.expertsHeld()) "in VRAM" else if (self.x_planned) "on the host (no room yet)" else if (q4) "on the CPU (4-bit)" else "on the CPU" });
         try out.writeAll("\n");
     }
 
@@ -234,6 +239,10 @@ pub const Mtp = struct {
 
     /// After each speculative round (drafted: it had drafts): hold or give back the experts.
     pub fn roundDone(self: *Mtp, drafted: bool) void {
+        if (self.x_planned) { // the plan's room: (re)take it, and leave Hold out of it
+            if (!self.expertsHeld()) self.takeExperts();
+            return;
+        }
         const h = self.hold orelse return;
         switch (h.round(drafted, self.expertsHeld())) {
             .keep => if (engine.placement.mtp_want.load(.monotonic) > 0) self.takeExperts(), // waiting for room

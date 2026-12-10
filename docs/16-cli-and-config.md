@@ -49,7 +49,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_BF16_DOWN` | With a qmat experts file, keep `down` BF16. |
 | `ZINC_MTP_HOST` | Keep the MTP head off the GPU-resident path. |
 | `ZINC_DRAFT_VOCAB` | MTP draft vocabulary size (default 32768; `0`: the whole vocabulary). |
-| `ZINC_MTP_XHOST` | Keep the MTP head's routed experts on the CPU (not in VRAM while drafting). |
+| `ZINC_MTP_XHOST` | Keep the MTP head's routed experts on the CPU (not in VRAM); otherwise the plan reserves them beside the mirror's first 16K tokens when they fit, and the plan and head lines say when they are on the host instead. |
 | `ZINC_DFLASH_MIX` | With `gen --dflash DIR`: lookup, the DFlash2 drafter and (with `--mtp`) the MTP head as sources; each round takes the one, or the two-branch tree of two, with the most expected tokens a ms (`spec_mix.zig`). |
 | `ZINC_MTP_LOWRANK` | `r[,k[,shards]]` (r a multiple of 16; default k 8, shards 16): drafts on the host score the head's rows through a rank-r factor (subspace iteration on its weights, no training) and score exactly only the top k of each shard (`lowrank_head.zig`). Off by default. `ZINC_MTP_LOWRANK_CHECK=1` also runs the exact head and counts top-1 agreement (`gen` and `mtp-accept` print it). |
 | `ZINC_SPEC_SIBLING` | `n` (1..8): the MTP head's runner-up at the first draft, and n - 1 head drafts after it, as the second branch of a two-branch device round; with the adaptive depth `spec_pick` keeps it only where its acceptance pays for the experts it adds. `gen` only; off by default. |
