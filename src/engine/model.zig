@@ -8,6 +8,7 @@ const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
 
 const moe = @import("moe.zig");
+pub const moe_mod = moe; // moe.zig itself (routeBiased, ZINC_ROUTE_BIAS)
 const state = @import("state.zig");
 const prefill_zig = @import("prefill.zig");
 

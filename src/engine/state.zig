@@ -132,6 +132,12 @@ pub const State = struct {
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,
+    /// One layer's VRAM-resident experts for ZINC_ROUTE_BIAS (moe.routeSel): the caller
+    /// (devstep) sets route_resident+bias_li just before routing that layer; routeSel
+    /// consumes it. bias_swaps counts this state's near-tie swaps.
+    route_resident: []const bool = &.{},
+    bias_li: ?usize = null,
+    bias_swaps: u64 = 0,
     /// Count of each (layer, expert) routing choice in decode, [L][E] (zn kld --route-hist).
     route_hist: ?[]u32 = null,
     /// Each row's routed experts while a speculative loop logs them (spec_sel.zig).

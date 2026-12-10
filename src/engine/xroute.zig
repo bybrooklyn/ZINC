@@ -14,12 +14,15 @@
 //! lines over the bus, faster than the kernels reading it in place), and k_xloop_mv runs
 //! all k. The host counts the logs after the step's last layer is queued (finish), while
 //! the GPU runs on, so the fills are decided from the same counts in the same order.
+//! ZINC_ROUTE_BIAS=<eps> (moe.zig): the same near-tie resident swaps on the GPU routing
+//! (ad_bias in matvec.cu, against the cache map), counted in log word 18 and x.swaps.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
 const XCache = @import("xcache.zig").XCache;
 const Moe = @import("moe.zig").Moe;
+const moe = @import("moe.zig");
 
 /// Off until measured on the real model. ZINC_XROUTE=2 (any value but 0 or 1) turns it on as
 /// designed, the host a layer behind; =1 on with each flag taken at once; =0 the CPU routes.
@@ -46,6 +49,7 @@ pub const XRoute = struct {
     pend: ?Pend = null, // the layer whose flag the host has not taken yet
     routed: u64 = 0, // layers routed here
     all_hit: u64 = 0, // of them, with nothing for the CPU
+    swaps: u64 = 0, // ZINC_ROUTE_BIAS swaps made here (log word 18)
     // loop: the whole layer on the GPU
     kl: hal.Func = null, // k_xloop_route
     htab: hal.DevPtr = 0, // [L][E][4] u64: an expert's gate_up tiles, scales, down tiles, scales (mapped)
@@ -72,7 +76,7 @@ pub const XRoute = struct {
         x.mirror = try B.allocHostRing(layers * experts * 4);
         x.rows = try B.allocHostRing(8 * hidden * 4);
         x.map = try gpu.allocF32(layers * experts);
-        x.st = try gpu.allocF32(1);
+        x.st = try gpu.allocF32(2); // misses | swaps (k_xroute/k_xloop_route)
         x.mapped = try gpa.alloc(usize, layers);
         @memset(x.mapped, 0);
         x.q = try gpa.alloc(Pend, layers);
@@ -93,6 +97,13 @@ pub const XRoute = struct {
 
     fn words(x: *const XRoute) [*]volatile u32 {
         return @ptrCast(@alignCast(x.ring.host_ptr.?));
+    }
+
+    /// A layer's log word (xroute_test reads word 18, the swaps).
+    pub fn logWord(x: *const XRoute, li: usize, i: usize) u32 {
+        const w = x.words();
+        const log: [*]volatile u32 = @volatileCast(w + 2 * x.layers + li * stride_w);
+        return log[i];
     }
 
     /// Flags and gos to 0 (nothing may be waiting on a go).
@@ -241,7 +252,9 @@ pub const XRoute = struct {
         var sc: u64 = x.scratch;
         var sb: u64 = xc.slot_bytes;
         var src = x.ent + 320;
-        var p = [_]?*anyopaque{ &lg, &E, &kk, &nm, &mp, &ht, &pool, &stride, &o[0], &o[1], &o[2], &o[3], &ent, &cnt, &w, &log, &fl, &sc, &sb, &src };
+        var be: f32 = moe.routeBiasEps();
+        var swp = x.st; // one word past misses: st[0] misses, st[1] swaps (k_xloop_route)
+        var p = [_]?*anyopaque{ &lg, &E, &kk, &nm, &mp, &ht, &pool, &stride, &o[0], &o[1], &o[2], &o[3], &ent, &cnt, &w, &log, &fl, &sc, &sb, &src, &be, &swp };
         try gpu.launch(x.kl, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
         var dst = x.scratch;
         var n = x.sizes[li];
@@ -284,7 +297,9 @@ pub const XRoute = struct {
         var hp = hx;
         var nn: u32 = @intCast(n);
         var fl = x.ring.dev_ptr + li * 4;
-        var p = [_]?*anyopaque{ &lg, &E, &kk, &nm, &mp, &tb, &w, &st, &log, &xp, &hp, &nn, &fl };
+        var be: f32 = moe.routeBiasEps();
+        var swp = x.st + 4; // one word past misses
+        var p = [_]?*anyopaque{ &lg, &E, &kk, &nm, &mp, &tb, &w, &st, &log, &xp, &hp, &nn, &fl, &be, &swp };
         try gpu.launch(x.k[0], .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
     }
 
@@ -297,6 +312,7 @@ pub const XRoute = struct {
         if (k > 8) return error.XRouteBadLog;
         x.routed += 1;
         x.all_hit += @intFromBool(w[li] == 1);
+        x.swaps += log[18]; // word 18: this layer's route-bias swaps (0 with eps off)
         return .{ .ids = log[0..k], .wts = @ptrCast(log[8..][0..k]), .mask = log[16] };
     }
 

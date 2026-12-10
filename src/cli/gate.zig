@@ -15,6 +15,7 @@ const usage =
     \\  Compares the model with each REFS/<set>.logits (from zn kld --save) and judges
     \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
     \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run.
+    \\  --route-bias EPS: ZINC_ROUTE_BIAS for this run (compare eps against the gates).
     \\
 ;
 
@@ -83,7 +84,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         engine.placement.mtp_pending = sm;
         @import("../engine/attn_dev.zig").max_cap = sa;
     }
-    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto" } = .{};
+    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto", route_bias: ?f32 = null } = .{};
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var gpu_spec: gpu_opt.Spec = .{};
     var i: usize = 0;
@@ -95,6 +96,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
             o.gpu = v;
+        } else if (std.mem.eql(u8, a, "--route-bias")) {
+            o.route_bias = engine.moe_mod.clampRouteBias(std.fmt.parseFloat(f32, v) catch return bad(out));
         } else return badFlag(out, a);
     }
     if (i != args.len or o.model == null or o.refs == null) return bad(out);
@@ -104,6 +107,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         break :blk check.parseThresholds(arena, txt) catch return failMsg(out, "'{s}' is not a thresholds file", p);
     } else .{};
 
+    if (o.route_bias) |e| engine.moe_mod.route_bias_override = e;
+    defer engine.moe_mod.route_bias_override = null;
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
@@ -164,6 +169,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .gpu_weights = gpuWeights(gpu),
         .gpu = if (gpu != null) o.gpu else "off",
         .threads = threads,
+        .route_bias = engine.moe_mod.routeBiasEps(),
         .thresholds_file = o.th orelse "built-in",
     };
     try report.writeText(out, &meta, &rep);

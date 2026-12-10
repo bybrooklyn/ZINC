@@ -989,9 +989,43 @@ extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, sign
 // by expert, into table [k, ids..]; weights exp(l - max) over their sum (norm) or over every
 // logit's, summed in the CPU's order. Lane x holds logits x + 32j (E <= 256); each pass takes
 // lane 0's pick of the warp's best untaken logit, the same as the serial scan in ad_route_old.
-__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w);
-__device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
-    if (E > 256) return ad_route_old(l, E, k, norm, ids, w);
+// ZINC_ROUTE_BIAS (moe.zig biasSwap, bit for bit): sel ascending, rmap[e] != ~0u is
+// resident. While the strongest resident outside sel trails the weakest non-resident
+// inside by at most log(1-eps) on the logits (p_res >= (1-eps) p_weak), swap them in;
+// resident ties keep the lower expert, weakness ties drop the higher. Lane 0 only.
+// eps <= 0 or no map: nothing. Returns the swaps (at most k).
+__device__ unsigned ad_bias(const float *l, unsigned E, unsigned k, unsigned *sel, const unsigned *rmap, float eps) {
+    if (eps <= 0.f || !rmap) return 0;
+    float thr = log1pf(-eps);
+    unsigned n = 0;
+    while (n < k) {
+        unsigned w = ~0u, b = ~0u;
+        for (unsigned i = 0; i < k; i++)
+            if (rmap[sel[i]] == ~0u && (w == ~0u || l[sel[i]] <= l[w])) w = sel[i];
+        if (w == ~0u) break;
+        for (unsigned e = 0; e < E; e++) {
+            if (rmap[e] == ~0u) continue;
+            bool in = false;
+            for (unsigned i = 0; i < k; i++) in |= sel[i] == e;
+            if (!in && (b == ~0u || l[e] > l[b])) b = e;
+        }
+        if (b == ~0u || l[b] - l[w] < thr) break;
+        for (unsigned i = 0; i < k; i++)
+            if (sel[i] == w) sel[i] = b;
+        for (unsigned i = 1; i < k; i++)
+            for (unsigned j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+                unsigned t = sel[j];
+                sel[j] = sel[j - 1];
+                sel[j - 1] = t;
+            }
+        n++;
+    }
+    return n;
+}
+
+__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps);
+__device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps) {
+    if (E > 256) return ad_route_old(l, E, k, norm, ids, w, rmap, eps, swaps);
     __shared__ unsigned sel[32];
     const unsigned full = 0xffffffffu, none = 0xffffffffu;
     unsigned lane = threadIdx.x;
@@ -1031,6 +1065,8 @@ __device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, 
                 sel[j - 1] = t;
             }
     __syncwarp();
+    if (lane == 0 && swaps) *swaps = ad_bias(l, E, k, sel, rmap, eps);
+    __syncwarp();
     float v = 0.f, d = 0.f;
     if (lane < k) v = (float)exp((double)(l[sel[lane]] - mx));
     if (norm) {
@@ -1046,7 +1082,7 @@ __device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, 
     if (lane < k) ids[lane] = sel[lane], w[lane] = v / d;
 }
 
-__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
+__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps) {
     __shared__ unsigned sel[32];
     unsigned lane = threadIdx.x;
     float mx = -INFINITY;
@@ -1069,6 +1105,7 @@ __device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned no
         __syncwarp();
     }
     if (lane != 0) return;
+    if (swaps) *swaps = ad_bias(l, E, k, sel, rmap, eps);
     for (unsigned i = 1; i < k; i++)
         for (unsigned j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
             unsigned t = sel[j];
@@ -1086,31 +1123,31 @@ __device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned no
 
 extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
     if (threadIdx.x == 0) table[0] = k;
-    ad_route(l, E, k, norm, table + 1, w);
+    ad_route(l, E, k, norm, table + 1, w, nullptr, 0.f, nullptr);
 }
 
 // k_route for n tokens (block t: logits row t into sel, w [n][k]): prefill's routing
 extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
     size_t t = blockIdx.x;
-    ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
+    ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k, nullptr, 0.f, nullptr);
 }
 
 // test-only (route_test.zig): the serial ad_route_old behind k_route and k_route_n
 extern "C" __global__ void k_route_ref(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
     if (threadIdx.x == 0) table[0] = k;
-    ad_route_old(l, E, k, norm, table + 1, w);
+    ad_route_old(l, E, k, norm, table + 1, w, nullptr, 0.f, nullptr);
 }
 
 extern "C" __global__ void k_route_ref_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
     size_t t = blockIdx.x;
-    ad_route_old(l + t * E, E, k, norm, sel + t * k, w + t * k);
+    ad_route_old(l + t * E, E, k, norm, sel + t * k, w + t * k, nullptr, 0.f, nullptr);
 }
 
 // k_route for n tokens into runOn's tables (block t: table + t ts, w + t ws): a round's rows
 extern "C" __global__ void k_route_t(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w, unsigned ts, unsigned ws) {
     size_t t = blockIdx.x;
     if (threadIdx.x == 0) table[t * ts] = k;
-    ad_route(l + t * E, E, k, norm, table + t * ts + 1, w + t * ws);
+    ad_route(l + t * E, E, k, norm, table + t * ts + 1, w + t * ws, nullptr, 0.f, nullptr);
 }
 
 // k_route for a verify round's n rows in one launch (block r: logits row r into table
@@ -1119,7 +1156,7 @@ extern "C" __global__ void k_route_rows(const float *l, unsigned E, unsigned k, 
     size_t r = blockIdx.x;
     unsigned *t = table + r * (1 + k);
     if (threadIdx.x == 0) t[0] = k;
-    ad_route(l + r * E, E, k, norm, t + 1, w + r * k);
+    ad_route(l + r * E, E, k, norm, t + 1, w + r * k, nullptr, 0.f, nullptr);
 }
 
 // Decode routing for a cached layer (k <= 8), one block: ad_route on warp 0, then the
@@ -1129,11 +1166,11 @@ extern "C" __global__ void k_route_rows(const float *l, unsigned E, unsigned k, 
 // hit) or 2.
 extern "C" __global__ void k_xroute(const float *l, unsigned E, unsigned k, unsigned norm, const unsigned *map,
                                     unsigned *table, float *w, unsigned *st, unsigned *log, const float *x, float *hx,
-                                    unsigned n, volatile unsigned *flag) {
-    __shared__ unsigned sel[8], miss;
+                                    unsigned n, volatile unsigned *flag, float bias_eps, unsigned *swaps) {
+    __shared__ unsigned sel[8], miss, sw;
     __shared__ float wv[8];
     unsigned t = threadIdx.x;
-    if (t < 32) ad_route(l, E, k, norm, sel, wv);
+    if (t < 32) ad_route(l, E, k, norm, sel, wv, map, bias_eps, &sw);
     __syncthreads();
     if (t < 32) {
         unsigned e = t < k ? sel[t] : 0, s = t < k ? map[e] : ~0u;
@@ -1145,7 +1182,7 @@ extern "C" __global__ void k_xroute(const float *l, unsigned E, unsigned k, unsi
         }
         if (t >= nh && t < 8) table[1 + t] = 0, w[t] = 0.f;
         if (t < k) log[t] = e, log[8 + t] = __float_as_uint(wt);
-        if (t == 0) table[0] = nh, log[16] = mask, log[17] = k, st[0] = miss = k - nh;
+        if (t == 0) table[0] = nh, log[16] = mask, log[17] = k, log[18] = sw, st[0] = miss = k - nh, swaps[0] = sw;
     }
     __syncthreads();
     if (miss)
@@ -1194,11 +1231,11 @@ extern "C" __global__ void k_xloop_route(const float *l, unsigned E, unsigned k,
                                          unsigned long long o0, unsigned long long o1, unsigned long long o2,
                                          unsigned long long o3, unsigned long long *ent, unsigned *cnt, float *w,
                                          unsigned *log, volatile unsigned *flag, unsigned long long scratch,
-                                         unsigned long long sbytes, unsigned long long *src) {
-    __shared__ unsigned sel[8];
+                                         unsigned long long sbytes, unsigned long long *src, float bias_eps, unsigned *swaps) {
+    __shared__ unsigned sel[8], sw;
     __shared__ float wv[8];
     unsigned t = threadIdx.x;
-    ad_route(l, E, k, norm, sel, wv);
+    ad_route(l, E, k, norm, sel, wv, map, bias_eps, &sw);
     __syncwarp();
     unsigned e = t < k ? sel[t] : 0, s = t < k ? map[e] : ~0u;
     unsigned mask = __ballot_sync(0xffffffffu, s != ~0u);
@@ -1217,7 +1254,7 @@ extern "C" __global__ void k_xloop_route(const float *l, unsigned E, unsigned k,
         w[t] = wv[t];
         log[t] = e, log[8 + t] = __float_as_uint(wv[t]);
     }
-    if (t == 0) cnt[0] = k, log[16] = mask, log[17] = k;
+    if (t == 0) cnt[0] = k, log[16] = mask, log[17] = k, log[18] = sw, swaps[0] = sw;
     if (t >= k && t < 8) src[4 * t] = 0;
     __threadfence_system();
     __syncwarp();

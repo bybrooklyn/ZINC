@@ -111,6 +111,104 @@ test "GPU routing and lookup: the CPU's experts and weights, ties too; hits in r
     try t.expect(all_hit > 5 and r.all_hit == all_hit);
 }
 
+test "k_xroute with a route bias matches moe.routeBiased bit for bit, swaps counted" {
+    const gpa = t.allocator;
+    const gpu = try routingGpu();
+    defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
+    const saved = @import("moe.zig").route_bias_override;
+    defer @import("moe.zig").route_bias_override = saved;
+    const H = 128;
+    const E = 64;
+    const xc = (try xcache.XCache.init(gpa, gpu, 1, E, H, 128, 0, 8, .{})).?;
+    defer xc.deinit();
+    const r = try xroute.XRoute.init(gpa, gpu, 1, E, H);
+    defer r.deinit(gpu);
+    const lg = try gpu.allocF32(E);
+    defer gpu.freeDev(lg);
+    const xin = try gpu.allocF32(H);
+    defer gpu.freeDev(xin);
+    var ring = try hal.Backend.allocHostRing(H * 4);
+    defer hal.Backend.freeHostRing(&ring);
+    var prng = std.Random.DefaultPrng.init(0x51de);
+    const rnd = prng.random();
+    var l: [E]f32 = undefined;
+    var map: [E]u32 = undefined;
+    var resident: [E]bool = undefined;
+    var cfg: @import("config.zig").Config = undefined;
+    for ([_]f32{ 0, 0.01, 0.1, 0.5, 0.9 }) |eps| {
+        @import("moe.zig").route_bias_override = eps;
+        for (0..40) |round| {
+            const k: usize = if (round % 3 == 0) 3 else 8;
+            cfg.norm_topk_prob = round % 2 == 0;
+            for (&l) |*v| v.* = rnd.floatNorm(f32) * 2;
+            if (round % 5 == 0) for (&l, 0..) |*v, i| {
+                v.* = @floatFromInt(i % 7); // ties: lower expert id wins
+            };
+            const p: f32 = @as(f32, @floatFromInt(round % 4)) / 3;
+            for (&map, &resident) |*m, *re| {
+                re.* = rnd.float(f32) < p;
+                m.* = if (re.*) rnd.uintLessThan(u32, 1000) else std.math.maxInt(u32);
+            }
+            var sel: [8]u32 = undefined;
+            var wts: [8]f32 = undefined;
+            const want = @import("moe.zig").routeBiased(&cfg, &l, sel[0..k], wts[0..k], &resident, eps);
+            try gpu.put(r.map, @ptrCast(&map));
+            try gpu.put(lg, &l);
+            r.clear();
+            try r.lookup(gpu, xc, 0, lg, k, cfg.norm_topk_prob, xin, ring.dev_ptr, H);
+            const v = try r.wait(gpu, 0);
+            try t.expectEqualSlices(u32, sel[0..k], v.ids);
+            try t.expectEqualSlices(u32, @ptrCast(wts[0..k]), @ptrCast(v.wts));
+            var sum: f64 = 0;
+            for (v.wts) |w| sum += w;
+            if (cfg.norm_topk_prob) try t.expectApproxEqAbs(@as(f64, 1), sum, 1e-5);
+            // only swaps within the bound: every swapped-in resident's unnormalized
+            // weight is at least (1-eps) of the weakest non-resident it replaced
+            try t.expectEqual(@as(u32, @intCast(want)), r.logWord(0, 18));
+            var plain: [8]u32 = undefined;
+            @import("moe.zig").route(&cfg, &l, plain[0..k], wts[0..k]);
+            for (v.ids) |e| if (std.mem.indexOfScalar(u32, plain[0..k], e) == null and resident[e]) {
+                var weak: f32 = std.math.inf(f32);
+                for (plain[0..k]) |pe| if (!resident[pe]) {
+                    weak = @min(weak, l[pe]);
+                };
+                if (std.math.isFinite(weak)) try t.expect(l[e] - weak >= std.math.log1p(-eps) - 1e-6);
+            };
+        }
+    }
+    try t.expect(!gpu.failed);
+}
+
+test "decode with a route bias: GPU routing and CPU routing agree bit for bit, eps=0 is today" {
+    const gpa = t.allocator;
+    const gpu = try routingGpu();
+    defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
+    var w: det.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try @import("pool.zig").Pool.create(gpa, t.io, 4);
+    defer pool.destroy();
+    const moe = @import("moe.zig");
+    const saved = moe.route_bias_override;
+    defer moe.route_bias_override = saved;
+    for ([_]f32{ 0, 0.05, 0.3 }) |eps| {
+        moe.route_bias_override = eps;
+        const saved_on = xroute.on;
+        xroute.on = false;
+        const a = try det.run(&w, gpu, pool, 4, null);
+        defer gpa.free(a);
+        xroute.on = true;
+        const b = try det.run(&w, gpu, pool, 4, null);
+        defer gpa.free(b);
+        try t.expectEqualSlices(u32, @ptrCast(a), @ptrCast(b));
+        xroute.on = saved_on;
+    }
+    try t.expect(!gpu.failed);
+}
+
 /// Decode with the GPU routing and with the CPU's: equal logits and cache counts.
 fn same(w: *det.Wide, gpu: *Gpu, pool: anytype, slots: usize) ![2]u64 {
     const gpa = t.allocator;

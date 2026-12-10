@@ -27,6 +27,9 @@ const usage =
     \\  with 95% intervals; --baseline: exit 3 when KL rises above the baseline's upper bound.
     \\  --prefill N: the first N tokens go in as a prompt (the GPU-resident prefill), the rest are
     \\  scored step by step from the last of them: the KL the prefill path leaves.
+    \\  --route-bias EPS (compare only): ZINC_ROUTE_BIAS for this run (0: off, the default):
+    \\  KL against eps>0 measures the mild cache-aware routing trade. Reports the swaps made;
+    \\  decode with --batch 1 to see the decode effect (ZINC_XROUTE=1 / GPU_LOOP for VRAM hits).
     \\
 ;
 
@@ -316,7 +319,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         engine.placement.mtp_pending = sm;
         @import("../engine/attn_dev.zig").max_cap = sa;
     }
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null, route_bias: ?f32 = null } = .{};
     var dom: @import("kld_domains.zig").Opts = .{};
     var tokens_given = false;
     var xlayers: [2]usize = .{ 0, std.math.maxInt(usize) };
@@ -355,6 +358,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             dom.window = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--prefill")) {
             prefill_n = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--route-bias")) {
+            o.route_bias = engine.moe_mod.clampRouteBias(std.fmt.parseFloat(f32, v) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--xsens")) {
             o.xsens = v;
         } else if (std.mem.eql(u8, a, "--xsens-layers")) {
@@ -368,6 +373,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const plain = o.text != null or o.save != null or o.ref != null;
     const saving = (o.text != null and o.save != null and o.ref == null and !topk_save and !topk_cmp) or (topk_save and !plain and !topk_cmp);
     const comparing = (o.ref != null and o.text == null and o.save == null and !topk_save and !topk_cmp) or (topk_cmp and !plain and !topk_save);
+    if (o.route_bias != null and !comparing) return bad(out); // a reference must stay unbiased
     if (tokens_given) dom.tokens = tokens;
     dom.batch = batch;
     if (i != args.len) return badFlagFromArgs(out, args);
@@ -448,6 +454,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     st.dev = dev;
     if (skip > 0 or prefill_n > 0) st.trunk = dev; // the skipped context and the prompt prefill on the GPU, as a session's
     if (libc.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+    if (o.route_bias) |e| engine.moe_mod.route_bias_override = e;
+    defer engine.moe_mod.route_bias_override = null;
     if (libc.getenv("ZINC_ROUTE_HIST") != null) {
         const h = try arena.alloc(u32, model.cfg.numLayers() * model.cfg.num_experts);
         @memset(h, 0);
@@ -506,6 +514,12 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (o.json) |p| try writeJson(io, p, &res.rep);
     try out.writeAll("\n");
     try res.rep.print(out);
+    if (engine.moe_mod.routeBiasEps() > 0) {
+        const tot = @as(f64, @floatFromInt(res.rep.kls.items.len * model.cfg.numLayers() * model.cfg.top_k));
+        const gs = if (st.dev) |d| (if (d.xr) |r| r.swaps else 0) else 0;
+        const cpu = st.bias_swaps + (if (st.dev) |d| d.bias_swaps else 0);
+        try out.print("route bias eps {d}: {d} swaps ({d:.2}% of {d:.0} routed entries, CPU {d}, GPU {d})\n", .{ engine.moe_mod.routeBiasEps(), cpu + gs, 100 * @as(f64, @floatFromInt(cpu + gs)) / @max(tot, 1), tot, cpu, gs });
+    }
     if (st.route_hist) |h| try printHist(out, h, model.cfg.numLayers(), model.cfg.num_experts);
     if (st.min_expert_w > 0) try out.print("experts skipped below weight {d}: {d} of {d} ({d:.1}%)\n", .{ st.min_expert_w, st.experts_skipped, positions * model.cfg.numLayers() * model.cfg.top_k, 100.0 * @as(f64, @floatFromInt(st.experts_skipped)) / @as(f64, @floatFromInt(positions * model.cfg.numLayers() * model.cfg.top_k)) });
     try out.flush();

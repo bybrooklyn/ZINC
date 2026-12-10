@@ -88,6 +88,8 @@ pub const Dev = struct {
     host_ple: []f32, // per layer, the PLE gather's output: page-locked, put by kernel in the
     // segment (a layer's own slice: nothing the stream still reads is written again)
     pinned: [3]hal.HostRing = .{ .{}, .{}, .{} }, // page-locked memory behind host_xl, host_y, host_ple
+    resident_buf: []bool = &.{}, // ZINC_ROUTE_BIAS: one layer's resident set for the CPU route
+    bias_swaps: u64 = 0, // its CPU-route swaps (the GPU route's are the XRoute's)
     k: Kernels,
     cnt: Ptr, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
     owned: std.ArrayList(Ptr) = .empty,
@@ -206,6 +208,7 @@ pub const Dev = struct {
         d.host_xl = &.{};
         d.host_y = &.{};
         d.host_ple = &.{};
+        d.resident_buf = &.{};
         d.pinned = .{ .{}, .{}, .{} };
         errdefer d.deinit();
         const A = struct {
@@ -270,6 +273,7 @@ pub const Dev = struct {
         // page-locked, so the copies each token are direct, not staged through the driver
         d.host_xl = try hostBuf(gpa, &d.pinned[0], @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try hostBuf(gpa, &d.pinned[1], H);
+        d.resident_buf = try gpa.alloc(bool, c.num_experts); // freed with pinned in deinit
         // host_ple (pinned[2]) is made at the first GPU PLE step: with the PLE core on the
         // CPU it would only take a handoff slot from batch_pp's rings (handoff.zig has 6).
         for (d.pinned[0..2]) |r| gpu.hand.map(r);
@@ -341,6 +345,7 @@ pub const Dev = struct {
         if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
         if (d.xc) |x| {
             if (x.uses > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of routed experts served from VRAM ({d:.1}% of cached layers' lookups), {d} fills\n", .{ x.quota, 100 * x.hitRate(), 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), x.s.fills });
+            if (moe.routeBiasEps() > 0) std.debug.print("route bias eps {d}: {d} swaps (CPU route {d}, GPU route {d})\n", .{ moe.routeBiasEps(), d.bias_swaps + (if (d.xr) |r| r.swaps else 0), d.bias_swaps, if (d.xr) |r| r.swaps else 0 });
             @import("xfreq.zig").save(x);
             x.deinit();
         }
@@ -362,6 +367,7 @@ pub const Dev = struct {
         d.gpa.free(d.mlp_norm);
         d.gpa.free(d.gdn);
         d.gpa.free(d.pledev); // (its buffers are in owned, freed above)
+        if (d.resident_buf.len != 0) d.gpa.free(d.resident_buf);
         for ([_][]f32{ d.host_xl, d.host_y, d.host_ple }, &d.pinned) |b, *r| {
             d.gpu.hand.unmap(r.*);
             if (r.host_ptr != null) hal.Backend.freeHostRing(r) else d.gpa.free(b);
@@ -1099,7 +1105,7 @@ pub const Dev = struct {
             const res = if (d.xc) |x| x.resident(li) and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null else false;
             // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
             // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
-            const groute = res and !cpu_route and st.trace == null and !route_trace.on() and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
+            const groute = res and !cpu_route and st.trace == null and !route_trace.on() and st.route_hist == null and st.min_expert_w == 0 and moe.routeBiasEps() == 0 and c.top_k <= 32;
             const cached = !res and d.xc != null and d.xc.?.quota > 0 and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null;
             if (cached and xr != null) {
                 try xroute.layer(d, c, st, xr.?, li, m);
@@ -1121,7 +1127,20 @@ pub const Dev = struct {
                 try d.shared(c, m, scale_done);
                 if (!groute) try gpu.segEnd();
             }
-            const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
+            const nsel = if (groute) 0 else blk: {
+                // cached layer, husk routing: the bias sees the cache map as resident
+                if (!res and d.xc != null and d.xc.?.quota > 0 and moe.routeBiasEps() > 0) {
+                    const xc = d.xc.?;
+                    const buf = d.resident_buf;
+                    for (0..c.num_experts) |e| buf[e] = xc.s.slot_of[li * c.num_experts + e] >= 0;
+                    st.route_resident = buf;
+                    st.bias_li = li;
+                }
+                const before = st.bias_swaps;
+                const n = moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
+                d.bias_swaps += st.bias_swaps - before;
+                break :blk n;
+            };
             if (d.xc) |x| x.note(li, if (groute) c.top_k else nsel);
             // deferred experts (defer.zig) move past the immediate ones
             const nim = if (d.dfr) |f| f.split(model, st, li, res, st.moe_sel[0..nsel], st.moe_w[0..nsel]) else nsel;

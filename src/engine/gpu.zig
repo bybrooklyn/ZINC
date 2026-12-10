@@ -176,7 +176,8 @@ pub const Gpu = struct {
     pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false, group_rows: u32 = 0, q6: bool = false };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
-    const max_params = 20;
+    /// Most kernel params a graph segment records (k_xloop_route has 22 with the route bias).
+    const max_params = 24;
     pub const bank_segs = 1024;
     const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
 

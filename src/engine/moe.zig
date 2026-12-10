@@ -48,6 +48,12 @@ fn exp(x: f32) f32 {
 
 pub fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
     selectTopK(logits, sel);
+    weightsOf(c, logits, sel, wts);
+}
+
+/// route's weights for a chosen set (sel ascending): exp(l - max) over the chosen sum
+/// (norm_topk_prob) or over every logit's, in order, as route always did.
+pub fn weightsOf(c: *const Config, logits: []const f32, sel: []const u32, wts: []f32) void {
     var max_l: f32 = -std.math.inf(f32);
     for (logits) |l| max_l = @max(max_l, l);
     var denom: f32 = 0.0;
@@ -58,6 +64,70 @@ pub fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void
         for (logits) |l| denom += exp(l - max_l);
     }
     for (wts) |*wt| wt.* /= denom;
+}
+
+/// ZINC_ROUTE_BIAS=<eps> (0: off, the default): prefer an expert already in VRAM when the
+/// router nearly ties. eps is a relative bound on the router scores (probabilities): a
+/// resident expert outside the top-k swaps in for the weakest non-resident one inside it
+/// while p_resident >= (1 - eps) * p_weak inside, i.e. l_res - l_weak >= log(1 - eps) on
+/// the logits. Repeated (strongest resident against weakest non-resident, ties as
+/// selectTopK's) until neither side qualifies; sel stays ascending and the weights are
+/// renormalized as route's. Off until measured on the real model (zn kld --route-bias).
+/// route_bias_override is the test/kld seam over the env.
+pub var route_bias_override: ?f32 = null;
+var route_bias_env: ?f32 = null;
+
+pub fn clampRouteBias(e: f32) f32 {
+    if (!std.math.isFinite(e) or e < 0) return 0;
+    return @min(e, 0.99);
+}
+
+pub fn routeBiasEps() f32 {
+    if (route_bias_override) |e| return clampRouteBias(e);
+    if (route_bias_env == null) {
+        route_bias_env = if (std.c.getenv("ZINC_ROUTE_BIAS")) |v| clampRouteBias(std.fmt.parseFloat(f32, std.mem.span(v)) catch 0) else 0;
+    }
+    return route_bias_env.?;
+}
+
+/// The near-tie swaps of routeBiased on an ascending sel (logits form): at most k swaps,
+/// each replacing the weakest non-resident inside with the strongest resident outside
+/// while their logits differ by at least log(1 - eps) (lower expert id wins a resident
+/// tie, higher loses a weakness tie -- ad_bias in matvec.cu does the same). The number
+/// of swaps. eps <= 0 changes nothing.
+pub fn biasSwap(logits: []const f32, sel: []u32, resident: []const bool, eps: f32) usize {
+    if (eps <= 0 or sel.len == 0) return 0;
+    const thr = std.math.log1p(-eps); // < 0: l_res - l_weak >= thr keeps p_res >= (1-eps) p_weak
+    var swaps: usize = 0;
+    while (swaps < sel.len) : (swaps += 1) {
+        var weak: ?usize = null;
+        for (sel) |e| {
+            if (resident[e]) continue;
+            if (weak == null or logits[e] <= logits[weak.?]) weak = e;
+        }
+        const w = weak orelse break;
+        var best: ?usize = null;
+        for (0..logits.len) |e| {
+            if (!resident[e] or std.mem.indexOfScalar(u32, sel, @intCast(e)) != null) continue;
+            if (best == null or logits[e] > logits[best.?]) best = e;
+        }
+        const b = best orelse break;
+        if (logits[b] - logits[w] < thr) break;
+        for (sel) |*e| if (e.* == w) {
+            e.* = @intCast(b);
+        };
+        std.mem.sort(u32, sel, {}, std.sort.asc(u32));
+    }
+    return swaps;
+}
+
+/// route, then the near-tie resident swaps (resident[e] of this layer), weights redone
+/// for the swapped set; eps <= 0 is route bit for bit. Returns the swaps.
+pub fn routeBiased(c: *const Config, logits: []const f32, sel: []u32, wts: []f32, resident: []const bool, eps: f32) usize {
+    route(c, logits, sel, wts);
+    const n = biasSwap(logits, sel, resident, eps);
+    if (n > 0) weightsOf(c, logits, sel, wts);
+    return n;
 }
 
 pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, out: []f32) void {
@@ -95,6 +165,16 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
     var sel = st.moe_sel[0..top_k];
     var wts = st.moe_w[0..top_k];
     route(c, logits, sel, wts);
+    // ZINC_ROUTE_BIAS: devstep hands this layer's VRAM-resident set over (st.route_resident
+    // with st.bias_li == li) before routing; every other caller leaves it unset, no swaps.
+    if (routeBiasEps() > 0 and st.bias_li == li) {
+        const n = biasSwap(logits, sel, st.route_resident, routeBiasEps());
+        if (n > 0) {
+            weightsOf(c, logits, sel, wts);
+            st.bias_swaps += n;
+        }
+    }
+    st.bias_li = null;
     if (st.routes) |g| g.put(li, 1, sel, top_k);
 
     if (st.trace) |tr| {
@@ -144,6 +224,49 @@ test "prune keeps the heaviest expert, not the first in expert order" {
     var wts2 = [_]f32{ 0.4, 0.6 }; // none passes: the heavier stays
     try std.testing.expectEqual(@as(usize, 1), prune(&sel2, &wts2, 0.9));
     try std.testing.expectEqual(@as(u32, 2), sel2[0]);
+}
+
+test "route bias eps=0 is route bit for bit, and eps>0 only swaps within the bound" {
+    var cfg: Config = undefined;
+    cfg.top_k = 3;
+    cfg.norm_topk_prob = true;
+    const logits = [_]f32{ 5, 4, 3.9, 3.8, 0, 0 };
+    const resident = [_]bool{ false, false, false, true, true, false };
+    var sel0: [3]u32 = undefined;
+    var w0: [3]f32 = undefined;
+    route(&cfg, &logits, &sel0, &w0);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, &sel0);
+    var sel: [3]u32 = undefined;
+    var w: [3]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), routeBiased(&cfg, &logits, &sel, &w, &resident, 0));
+    try std.testing.expectEqualSlices(u32, &sel0, &sel);
+    try std.testing.expectEqualSlices(u8, @ptrCast(&w0), @ptrCast(&w));
+    // eps=0.1: only expert 3 (logit 3.8) is within 10% of the weakest chosen non-resident
+    // (expert 2, 3.9): exp(-0.1)=0.905 < 0.9? no: 0.905 > 0.9, it swaps; expert 4 (0) never does
+    try std.testing.expectEqual(@as(usize, 1), routeBiased(&cfg, &logits, &sel, &w, &resident, 0.1));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, &sel);
+    var sum: f32 = 0;
+    for (w) |x| sum += x;
+    try std.testing.expect(@abs(sum - 1.0) < 1e-6);
+    for (sel, w) |e, x| try std.testing.expectEqual(exp(logits[e] - 5) / (exp(0) + exp(-1) + exp(-1.2)), x);
+    // too small an eps, or nobody resident outside: no swap
+    try std.testing.expectEqual(@as(usize, 0), routeBiased(&cfg, &logits, &sel, &w, &resident, 0.05));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, &sel);
+    const none = [_]bool{ false, false, false, false, false, false };
+    try std.testing.expectEqual(@as(usize, 0), routeBiased(&cfg, &logits, &sel, &w, &none, 0.5));
+    // two swaps at once, and the norm-off weights stay route's (over every logit)
+    cfg.norm_topk_prob = false;
+    const res2 = [_]bool{ false, true, true, false, false, true };
+    const l2 = [_]f32{ 5, 4.95, 4.9, 4.8, 4.7, 4.85 };
+    try std.testing.expectEqual(@as(usize, 1), routeBiased(&cfg, &l2, &sel, &w, &res2, 0.2));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 5 }, &sel);
+    var all: f32 = 0;
+    for (l2) |l| all += exp(l - 5);
+    for (sel, w) |e, x| try std.testing.expectEqual(exp(l2[e] - 5) / all, x);
+    // malformed eps clamps to off (see routeBiasEps)
+    try std.testing.expectEqual(@as(f32, 0), clampRouteBias(-1));
+    try std.testing.expectEqual(@as(f32, 0), clampRouteBias(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 0.99), clampRouteBias(2));
 }
 
 /// out = sum of wts[i] * expert sel[i](x).

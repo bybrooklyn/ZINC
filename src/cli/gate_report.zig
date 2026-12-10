@@ -15,6 +15,7 @@ pub const Meta = struct {
     gpu_weights: []const u8, // trunk weights in VRAM: bf16, int8 or n/a
     gpu: []const u8,
     threads: usize,
+    route_bias: f32 = 0, // ZINC_ROUTE_BIAS eps this run measured (0: off)
     thresholds_file: []const u8, // "built-in" for the defaults
 };
 
@@ -24,6 +25,7 @@ pub fn writeText(w: *std.Io.Writer, m: *const Meta, r: *const check.Report) !voi
     if (m.experts_fingerprint) |f| try w.print(" ({x:0>16})", .{f});
     try w.print("\n  kv {s}, ple {s}, int8 activations {s}, gpu {s} (weights {s}), {d} threads\n", .{ m.kv, m.ple, m.act8, m.gpu, m.gpu_weights, m.threads });
     try w.print("  thresholds: {s}\n", .{m.thresholds_file});
+    if (m.route_bias > 0) try w.print("  route bias eps {d}\n", .{m.route_bias});
     for (r.sets) |*s| try writeSet(w, s);
     try writeSet(w, &r.overall);
     for (r.missing) |n| try w.print("missing set '{s}': FAIL\n", .{n});
@@ -118,6 +120,7 @@ pub fn writeJson(a: std.mem.Allocator, w: *std.Io.Writer, m: *const Meta, th: *c
         .codecs = .{ .kv = m.kv, .ple = m.ple, .int8_activations = m.act8, .gpu_weights = m.gpu_weights },
         .gpu = m.gpu,
         .threads = m.threads,
+        .route_bias = m.route_bias,
         .thresholds = .{ .file = m.thresholds_file, .values = th.* },
         .sets = sets,
         .overall = try jset(a, &r.overall),
