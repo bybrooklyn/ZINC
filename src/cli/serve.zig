@@ -249,6 +249,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ckpt = load.open(io, gpa, model_dir) catch |e| {
         try err.print("zn serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), engine.diag.last });
         if (!@import("../zir/mount.zig").isPackage(io, model_dir)) try err.writeAll("zn serve: no model there: `zn pull` downloads the ready-made package (no 104 GiB checkpoint or quant run needed), or `zn setup` for the raw checkpoint\n");
+        try @import("friendly.zig").explain(err, e, engine.diag.last, model_dir);
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };

@@ -1259,7 +1259,7 @@ const ChatFailure = struct {
     }
 
     fn shuttingDown(api: chat.Api) ChatFailure {
-        return init(api, "503 Service Unavailable", "server_shutting_down", "overloaded_error", "the server is shutting down");
+        return init(api, "503 Service Unavailable", "server_shutting_down", "overloaded_error", "the server is shutting down (Ctrl+C): retry in a moment, or start it again with `zn serve`");
     }
 
     fn fromError(api: chat.Api, err: anyerror, fit: ?usize) ChatFailure {
@@ -1277,7 +1277,7 @@ const ChatFailure = struct {
             error.InvalidToolArguments => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "tool call arguments must be a JSON object"),
             error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
-            error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
+            error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "this conversation is longer than the context limit: shorten it (a new conversation, or /undo in zn chat) or restart the server with a larger --ctx"),
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
             error.ContextTooLargeForMemory => blk: {
                 // static buffers: ChatFailure.body and its message outlive this frame;
@@ -1286,6 +1286,7 @@ const ChatFailure = struct {
                 const msg = engine.kv_room.refusalText(fit, &engine.kv_room.refusal_buf);
                 break :blk initRt(api, "400 Bad Request", msg, &refusal_body_buf);
             },
+            error.OutOfMemory => init(api, "500 Internal Server Error", "server_error", "api_error", "not enough memory for this request: free some RAM (close other apps), or start the server with --lite (a smaller footprint); `zn doctor` shows what this machine can hold"),
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
             error.UnsupportedServerTool => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc runs only the web_search and web_fetch server tools"),
             error.ZincToolsUnsupportedHere => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc_tools (all built-ins) is not available on /v1/messages or /v1/responses: use /v1/chat/completions, or a web_search/web_fetch server-tool entry"),
@@ -1293,7 +1294,7 @@ const ChatFailure = struct {
             error.UnsupportedN => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "n above 1 is not supported: one choice per request"),
             error.InvalidMaxTokens => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_tokens must be a positive integer"),
             error.ShuttingDown => shuttingDown(api),
-            else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
+            else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix"),
         };
     }
 };
@@ -1467,7 +1468,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
                 return .{
                     .status = "503 Service Unavailable",
                     .content_type = "application/json",
-                    .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded.\"}}"),
+                    .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"no model loaded yet: start one with `zn serve --model <checkpoint dir>` (or `zn setup` to download the model)\"}}"),
                 };
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
@@ -1491,7 +1492,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (!hasModel(cfg)) return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: zn serve --model <checkpoint dir>\"}}"),
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"no model loaded yet: start one with `zn serve --model <checkpoint dir>` (or `zn setup` to download the model)\"}}"),
         };
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
@@ -2020,7 +2021,12 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     // Cache the expert fallback setting before any request threads read it.
     _ = moe.bf16Down();
     try ignoreSigpipe(null);
-    const sock = try listenOn(cfg.host, cfg.port);
+    const sock = listenOn(cfg.host, cfg.port) catch |e| {
+        // a busy port is the common startup failure: name it with the fix
+        try out.print("zn serve: port {d} is already in use ({s}): another `zn serve` (or another program) has it; `zn stop` stops ours, or serve on --port {d}\n", .{ cfg.port, @errorName(e), cfg.port | 1 });
+        try out.flush();
+        return e;
+    };
     var sock_open = true;
     defer if (sock_open) {
         _ = libc.close(sock);
@@ -2807,8 +2813,8 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     bad_cfg.tokenizer = &bad_tok;
     const oai = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
     const ant = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    const oai_error = "{\"error\":{\"type\":\"server_error\",\"message\":\"chat generation failed\"}}";
-    const ant_error = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"chat generation failed\"}}";
+    const oai_error = "{\"error\":{\"type\":\"server_error\",\"message\":\"chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix\"}}";
+    const ant_error = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix\"}}";
     try expectSocketResponse(alloc, bad_cfg, oai ++ bad_body ++ "}", "500 Internal Server Error", "\r\n\r\n" ++ oai_error);
     try expectSocketResponse(alloc, bad_cfg, ant ++ bad_body ++ "}", "500 Internal Server Error", "\r\n\r\n" ++ ant_error);
     try expectSocketResponse(alloc, bad_cfg, oai ++ bad_body ++ ",\"stream\":true}", "200 OK", "data: " ++ oai_error ++ "\n\ndata: [DONE]\n\n");

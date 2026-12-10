@@ -25,7 +25,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         return null;
     }
     const gpu = engine.Gpu.init(gpa, spec.ordinal) catch |e| {
-        try out.print("zn: no GPU: {s}{s}\n", .{ engine.diag.last, if (spec.mode == .auto) "; running on the CPU" else "" });
+        try out.print("zn: no GPU ({s}{s}): the GPU is unavailable, so this runs on the CPU (much slower): `zn doctor` shows the driver/VRAM problem and its fix\n", .{ engine.diag.last, if (spec.mode == .auto) "" else "; --gpu asked for one, so this is fatal" });
         try out.flush();
         if (spec.mode == .auto) _ = try plan.startup(model, null, out);
         if (spec.mode == .auto) return null;

@@ -19,6 +19,8 @@ const loop = @import("chat/loop.zig");
 const cmds = @import("chat/commands.zig");
 const Remote = @import("chat/remote.zig").Remote;
 const running = @import("running.zig");
+const autostart = @import("autostart.zig");
+const friendly = @import("friendly.zig");
 const conv_setup = @import("conv_setup.zig");
 const Store = @import("../server/conv_store.zig").Store;
 const instructions_zig = @import("chat/instructions.zig");
@@ -203,6 +205,10 @@ test "audit2: -p uses a running server as a harness turn, else loads locally" {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+    // Ctrl+C during load/generation: clean stop (exit 130), no stack trace; a second
+    // Ctrl+C exits at once (sys/shutdown.zig's watchdog). Installed early so the
+    // model load below is covered too; the REPL's raw-mode editor handles its own.
+    @import("../sys/shutdown.zig").install() catch {};
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -242,8 +248,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         return @backingInt(config.ExitCode.usage);
     }
     const ctx: Ctx = .{ .io = io, .gpa = gpa, .arena = arena, .home = home, .o = o, .one_shot = one_shot, .out_tty = out_tty, .message = message, .stdout = stdout, .stderr = stderr };
-    // the route decides (route() above, exercised by its test): -p with a
-    // server running is a harness turn on that server; -p alone loads locally.
+    // the route decides (route() above): -p never auto-starts a server (uses a
+    // running one as a harness turn, else loads locally); --prompt may.
     const target = running.target(io, arena, home);
     const server_up = !o.local and running.probe(arena, target.port) != null;
     switch (route(o, in_tty, server_up)) {
@@ -259,6 +265,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         .one_shot_remote_or_local, .interactive => {
             if (!o.local) {
                 if (server_up) return remote(ctx, target);
+                // no server: start one (progress below), unless -p (handled above)
+                const model_dir_auto = o.dir orelse (load.defaultModelDir(io, arena, home) catch null);
+                if (model_dir_auto) |md| {
+                    if (try autostart.ensureServer(io, arena, target, md, log, stderr, .{})) {
+                        if (running.probe(arena, target.port) != null) return remote(ctx, target);
+                    } else {
+                        try stderr.writeAll("zn chat: run `zn doctor` to see what to fix, then try again\n");
+                        try stderr.flush();
+                        return @backingInt(config.ExitCode.refused_resource);
+                    }
+                }
                 try log.writeAll("zn chat: no server running; loading the model in this process\n");
                 try log.flush();
             }
@@ -274,8 +291,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     };
     engine.startup.begin();
     var ckpt: engine.Checkpoint = undefined;
-    var model = load.model(io, gpa, arena, model_dir, &ckpt, log) catch {
+    var model = load.model(io, gpa, arena, model_dir, &ckpt, log) catch |e| {
         try log.flush();
+        _ = friendly.explain(stderr, e, engine.diag.last, model_dir) catch {};
+        try stderr.writeAll("zn chat: run `zn doctor` to see what to fix\n");
+        try stderr.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
@@ -288,8 +308,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     engine.startup.mark("model");
     load.background = true;
     engine.warm.quiet = true; // a line would land in the middle of the display
-    const xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, log) catch {
+    const xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, log) catch |e| {
         try log.flush();
+        _ = friendly.explain(stderr, e, engine.diag.last, model_dir) catch {};
+        try stderr.writeAll("zn chat: run `zn doctor` to see what to fix\n");
+        try stderr.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     engine.startup.mark("experts");
@@ -315,8 +338,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     session.st.dev = dev;
     session.st.trunk = dev;
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
-        try log.print("zn chat: no tokenizer.json in '{s}'\n", .{model_dir});
+        try log.print("zn chat: no tokenizer.json in '{s}': the checkpoint is incomplete; re-download it with `zn pull --run` (or `zn setup`), then `zn doctor`\n", .{model_dir});
         try log.flush();
+        _ = friendly.explain(stderr, error.FileNotFound, engine.diag.last, model_dir) catch {};
+        try stderr.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
@@ -326,6 +351,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, o.spec, &tok) catch |e| {
             try log.print("zn chat: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try log.flush();
+            _ = friendly.explain(stderr, e, engine.diag.last, path) catch {};
+            try stderr.writeAll("zn chat: run `zn doctor` to see what to fix\n");
+            try stderr.flush();
             return @backingInt(config.ExitCode.pack_invalid);
         };
     } else if (o.spec > 0) session.lookup = try engine.spec.Lookup.init(gpa, o.spec, .{});
@@ -466,7 +494,7 @@ const Ctx = struct {
 /// A client of the running server: its model, slots and prefix cache.
 fn remote(x: Ctx, t: running.Target) !u8 {
     var r = Remote.init(x.gpa, x.arena, t.port, t.key) catch |e| {
-        try x.stderr.print("zn chat: the server at port {d} refused: {s}{s}\n", .{ t.port, @errorName(e), if (e == error.Unauthorized) " (set ZINC_API_KEY)" else "" });
+        try x.stderr.print("zn chat: the server at port {d} refused: {s}{s}; run `zn doctor` to see what to fix\n", .{ t.port, @errorName(e), if (e == error.Unauthorized) " (set ZINC_API_KEY)" else "" });
         try x.stderr.flush();
         return 1;
     };

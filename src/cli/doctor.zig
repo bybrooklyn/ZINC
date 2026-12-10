@@ -97,6 +97,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
 
     try r.section("Config");
     try savedConfig(io, a, &r, home, data);
+    try portCheck(io, a, &r);
     try r.section("Tools");
     if (mac) {
         try r.line(.info, "run_code", "the code tool is off on macOS: its sandbox is bubblewrap, which is Linux only", .{});
@@ -312,6 +313,19 @@ fn expertsFile(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Rep
         try r.line(.ok, "fingerprint", "{x:0>16}: made from these weights", .{want});
     } else {
         try r.line(.block, "fingerprint", "made from other weights than {s}: rebuild it (zn setup)", .{dir});
+    }
+}
+
+fn portCheck(io: std.Io, a: std.mem.Allocator, r: *Report) !void {
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const port = @import("running.zig").servePort(io, a, home);
+    const fr = @import("friendly.zig");
+    if (fr.portOwner(a, port)) |who| {
+        try r.line(.ok, "port", "{d} is in use by {s} (a server is already there)", .{ port, who });
+        try r.fix("`zn status` talks to it; `zn stop` stops ours, or serve on --port {d}", .{port | 1});
+    } else {
+        try r.line(.info, "port", "{d} is free (no server listening)", .{port});
+        try r.fix("start one with `zn serve --model <checkpoint dir>` (or `zn chat`)", .{});
     }
 }
 

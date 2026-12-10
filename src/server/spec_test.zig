@@ -87,7 +87,8 @@ test "a failure after the SSE headers is an SSE error, not a second status line"
     var buf: [1024]u8 = undefined;
     const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
     const got = buf[0..n];
-    try testing.expect(std.mem.startsWith(u8, got, "data: {\"error\":{\"message\":\"OutOfMemory\"}}\n\ndata: [DONE]\n\n"));
+    try testing.expect(std.mem.startsWith(u8, got, "data: {\"error\":{\"message\":\"not enough memory"));
+    try testing.expect(has(got, "--lite"));
     try testing.expect(has(got, "HTTP/1.1 500")); // the pre-headers one
     try testing.expect(std.mem.indexOf(u8, got, "HTTP/1.1").? > 0);
 }

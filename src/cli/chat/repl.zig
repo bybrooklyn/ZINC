@@ -211,15 +211,17 @@ pub const Chat = struct {
         var r = (if (more) c.eng.local.cont(c.disp.sink()) else c.eng.reply(&c.convo, c.disp.sink())) catch |e| {
             c.disp.end() catch {};
             switch (e) {
-                error.ContextTooLong => try c.fail("the conversation no longer fits the context ({d} tokens); /undo or /clear", .{c.eng.limit()}),
+                error.ContextTooLong => try c.fail("this conversation is longer than the context ({d} tokens): /undo or /clear, or restart with a larger --ctx", .{c.eng.limit()}),
                 error.Server => try c.fail("{s}", .{c.eng.remote.err_msg}),
                 error.ContextTooLargeForMemory => {
                     var buf: [512]u8 = undefined;
                     try c.fail("{s}; /undo, /clear or free RAM", .{@import("../../engine/kv_room.zig").refusalText(c.eng.fit(), &buf)});
                 },
+                error.OutOfMemory => try c.fail("not enough memory: free some RAM (close other apps), or try `zn chat --lite`; `zn doctor` shows what this machine can hold", .{}),
                 error.NoVision => try c.fail("this model has no vision encoder; images are refused", .{}),
-                error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),
                 else => try c.fail("{s}", .{@errorName(e)}),
+                error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),
+                error.Interrupted => try c.note("interrupted; type a new message to continue", .{}),
             }
             return error.ReplyFailed;
         };

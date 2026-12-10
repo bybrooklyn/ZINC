@@ -516,9 +516,17 @@ pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd
 /// An error out of serveOr: a plain 500 before the SSE headers went out, an SSE error
 /// and the end of the stream after (a second status line would corrupt it).
 pub fn fail(fd: libc.fd_t, headers_sent: bool, e: anyerror) void {
-    if (!headers_sent) return plain(fd, "500 Internal Server Error", @errorName(e));
-    var buf: [256]u8 = undefined;
-    const ev = std.fmt.bufPrint(&buf, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{@errorName(e)}) catch return;
+    const fe = @import("friendly_err.zig");
+    const shown: []const u8 = switch (e) {
+        error.OutOfMemory => fe.oom,
+        error.ContextTooLargeForMemory => "the KV cache for this conversation does not fit in free RAM: free some RAM, start a new conversation, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner",
+        error.ContextTooLong => "this conversation is longer than the context limit: shorten it (a new conversation, or /undo in zn chat) or restart the server with a larger --ctx",
+        error.ShuttingDown => "the server is shutting down (Ctrl+C): retry in a moment, or start it again with `zn serve`",
+        else => "chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix",
+    };
+    if (!headers_sent) return plain(fd, "500 Internal Server Error", shown);
+    var buf: [512]u8 = undefined;
+    const ev = std.fmt.bufPrint(&buf, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{shown}) catch return;
     http.writeAll(fd, ev) catch {};
 }
 

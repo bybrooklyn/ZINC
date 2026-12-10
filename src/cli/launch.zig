@@ -573,7 +573,7 @@ fn runAgentAlive(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, 
         };
     }
     _ = execvp(sp.binary.ptr, @ptrCast(argv.ptr));
-    try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, hint, sp.binary });
+    try out.print("zn: could not launch '{s}' (not found in PATH: install it, or run manually):\n  {s} {s}\n", .{ sp.binary, hint, sp.binary });
     try out.flush();
     return 127;
 }
