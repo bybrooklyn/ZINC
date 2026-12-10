@@ -171,7 +171,9 @@ fn gpuLabel(io: std.Io, a: std.mem.Allocator, gpu_up: bool, pf: *const @import("
                 const desc = @import("../gpu/vulkan.zig").Backend.describe(&buf);
                 return std.fmt.allocPrint(a, "{s}, {d:.1} GiB VRAM, Vulkan ({s})", .{ name, vram, desc }) catch name;
             }
-            if (hal.hip) {
+            if (comptime hal.metal) { // Metal's Backend has no HIP or CUDA fields
+                return std.fmt.allocPrint(a, "{s}, {d:.1} GiB unified memory, Metal", .{ name, vram }) catch name;
+            } else if (hal.hip) {
                 const arch = hal.Backend.hipArch();
                 return std.fmt.allocPrint(a, "{s}, {d:.1} GiB VRAM, HIP/ROCm {s}", .{ name, vram, arch }) catch name;
             }
