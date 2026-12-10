@@ -31,7 +31,8 @@ pub const Env = struct {
     search: @import("engines.zig").Config = .{},
     /// Search-while-thinking off switch (prefetch.zig): no speculative search.
     search_off: bool = false,
-    /// The turn's speculative search, when the loop runs one (prefetch.zig).
+    /// The turn's speculative search, when wired by serve (prefetch.zig).
+    /// Null (default): inert — no thread, nothing fires.
     prefetch: ?*@import("prefetch.zig").Prefetch = null,
     /// A tool result's cap, in bytes (about 4 per token).
     max_result: usize = 32 * 1024,

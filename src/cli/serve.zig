@@ -91,7 +91,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ascii_output = false;
     var grammar = true;
     var tools_on = true; // zn's own tools (docs/29); --no-tools: none anywhere
-    var search_prefetch_on = true; // search while thinking; --no-search-prefetch: off
+    var search_prefetch_on = false; // off by default; --search-prefetch: on
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
@@ -124,6 +124,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         }
         if (std.mem.eql(u8, a, "--long-reserve")) { // long context's VRAM at startup (docs/35)
             engine.placement.want.long_reserve = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--search-prefetch")) {
+            search_prefetch_on = true;
             continue;
         }
         if (std.mem.eql(u8, a, "--no-search-prefetch")) {
@@ -352,7 +356,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     search.cache = try std.fmt.allocPrint(arena, "{s}/cache/searx-public.json", .{data});
     if (tools_on and search.backend != .ddg) try out.print("zn serve: web search through {s} (search.json)\n", .{tools.engines.name(search.backend)});
     var favicons_cache: tools.favicons.Cache = .{ .dir = try std.fmt.allocPrint(arena, "{s}/favicons", .{data}), .io = io };
-    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search, .favicons = &favicons_cache, .search_off = !search_prefetch_on } };
+    var prefetch_wire: ?tools.prefetch.Prefetch = if (search_prefetch_on) .{} else null;
+    defer if (prefetch_wire) |*p| p.join();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search, .favicons = &favicons_cache, .search_off = !search_prefetch_on, .prefetch = if (prefetch_wire) |*p| p else null } };
     defer rt.reg.deinit();
     try tools.builtins.addAll(&rt.reg);
     // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp): init starts none;

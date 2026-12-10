@@ -450,6 +450,7 @@ test "search while thinking: a matching call uses the prefetch, a different one 
         var ev: Events = .{ .a = a };
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = SearchScript.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = true }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
+        defer p.join();
         try testing.expectEqual(@as(usize, 1), p.fired);
         try testing.expect(o.steps.len == 1 and o.steps[0].ok);
         try testing.expect(std.mem.indexOf(u8, o.steps[0].text, "example.org/a") != null);
@@ -462,6 +463,7 @@ test "search while thinking: a matching call uses the prefetch, a different one 
         var ev: Events = .{ .a = a };
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = SearchScript.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = true }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
+        defer p.join();
         try testing.expectEqual(@as(usize, 1), p.fired); // fired once for the thought query
         try testing.expect(o.steps.len == 1); // the real call still ran (chain, no network in test)
     }
@@ -473,6 +475,17 @@ test "search while thinking: a matching call uses the prefetch, a different one 
         var ev: Events = .{ .a = a };
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = SearchScript.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = true }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
+        try testing.expectEqual(@as(usize, 0), p.fired);
+    }
+    // unwired (no Env.prefetch): nothing fires; the real call still searches
+    {
+        var p: prefetch.Prefetch = .{ .search_fn = fakeSearch };
+        const tenv: tool.Env = .{ .io = std.testing.io, .web = .{ .allow_private = true, .pace_ms = 0, .timeout_ms = 3000 } };
+        var s: SearchScript = .{ .tok = &tok, .replies = &.{ try std.fmt.allocPrint(a, "I should search for \x00\"zig release notes\" first.\n{s}", .{try searchCall(a, "zig release notes")}), "done" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = SearchScript.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = true }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        defer p.join();
         try testing.expectEqual(@as(usize, 0), p.fired);
     }
 }

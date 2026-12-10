@@ -1,9 +1,9 @@
 //! Search while thinking: one speculative web_search in the background, started when
-//! thinking (or the user's message) names a likely query with a quote. The hits live
-//! here; webtools.webSearch takes them only if its query matches, else they are
+//! thinking (or the user's typed words) names a likely query with a quote. The hits
+//! live here; webtools.webSearch takes them only if its query matches, else they are
 //! dropped and it searches for itself. Nothing reaches the model beyond the real
-//! call's own result. Off: Env.search_off (set enabled false), no io, or the turn
-//! does not offer web_search — the loop checks the last before firing.
+//! call's own result. Inert unless wired: Env.prefetch must be set (loop arms it
+//! then; owner setting off by default). No thread, no join when unset.
 const std = @import("std");
 const chain = @import("chain.zig");
 const engines = @import("engines.zig");
@@ -71,9 +71,8 @@ fn afterCue(before0: []const u8) bool {
     return false;
 }
 
-/// The user's own words as a look-up: a quoted phrase after a cue, a short
-/// "search for X", or a news/current question kept whole (the model will search
-/// something like it; take() only accepts a close query).
+/// The user's typed words as a look-up: a quoted phrase after a cue, or a short
+/// "search for X". No whole-message path (it could carry file text).
 pub fn fromUser(buf: []u8, msg: []const u8) ?[]const u8 {
     if (detect(buf, msg)) |q| return q;
     const t = std.mem.trim(u8, msg, " \t\r\n");
@@ -88,11 +87,6 @@ pub fn fromUser(buf: []u8, msg: []const u8) ?[]const u8 {
                 return buf[0..rest.len];
             }
             return null;
-        };
-    for ([_][]const u8{ "latest", "newest", "breaking news", "what happened", "current price", "news today" }) |a|
-        if (std.mem.indexOf(u8, lw, a) != null) {
-            @memcpy(buf[0..t.len], t);
-            return buf[0..t.len];
         };
     return null;
 }
@@ -139,9 +133,13 @@ pub const Prefetch = struct {
     status: u16 = 0,
     arena: ?std.heap.ArenaAllocator = null,
     thread: ?std.Thread = null,
+    /// Joinable worker, once its thread handle was handed to join/detach.
+    thread_live: bool = false,
     io: ?std.Io = null,
     gpa: ?std.mem.Allocator = null,
     enabled: bool = true,
+    /// Domain rules for the fired query (site: filters), empty: none.
+    domains: @import("domains.zig").Domains = .{},
     /// Waste guard: once fired this turn (reset only at the turn's start), never again,
     /// even after a take() spent it.
     spent: bool = false,
@@ -149,8 +147,9 @@ pub const Prefetch = struct {
     search_fn: ?*const fn (a: std.mem.Allocator, io: std.Io, cfg: engines.Config, o: web.Options, q: []const u8, recency: ?engines.Recency) anyerror!engines.Found = null,
 
     pub fn reset(p: *Prefetch) void {
-        const keep = .{ .gpa = p.gpa, .enabled = p.enabled, .search_fn = p.search_fn };
-        p.* = .{ .gpa = keep.gpa, .enabled = keep.enabled, .search_fn = keep.search_fn };
+        p.join();
+        const keep = .{ .gpa = p.gpa, .enabled = p.enabled, .search_fn = p.search_fn, .domains = p.domains };
+        p.* = .{ .gpa = keep.gpa, .enabled = keep.enabled, .search_fn = keep.search_fn, .domains = keep.domains };
     }
 
     /// Fire the one speculative search for `q` in the background; true when fired.
@@ -170,10 +169,12 @@ pub const Prefetch = struct {
         p.done.store(false, .release);
         p.thread = std.Thread.spawn(.{}, worker, .{ p, cfg, o }) catch {
             p.started = false;
+            p.spent = false;
             p.fired -= 1;
             p.query_len = 0;
             return false;
         };
+        p.thread_live = true;
         return true;
     }
 
@@ -181,13 +182,19 @@ pub const Prefetch = struct {
         const io = p.io orelse return;
         const gpa = p.gpa orelse return;
         var ar = std.heap.ArenaAllocator.init(gpa);
-        defer if (!p.done.load(.acquire)) ar.deinit();
         const a = ar.allocator();
-        const q = a.dupe(u8, p.query[0..p.query_len]) catch return;
+        const q0 = a.dupe(u8, p.query[0..p.query_len]) catch {
+            ar.deinit();
+            return;
+        };
+        const q = if (p.domains.empty()) q0 else (p.domains.query(a, q0) catch q0);
         const f = if (p.search_fn) |s| s(a, io, cfg, o, q, null) catch engines.Found{ .hits = &.{}, .engine = "", .status = 503 } else chain.search(a, io, cfg, o, q, null) catch engines.Found{ .hits = &.{}, .engine = "", .status = 503 };
         p.mu.lockUncancelable(io);
         defer p.mu.unlock(io);
-        if (!p.started or p.query_len == 0) return; // discarded in flight
+        if (!p.started or p.query_len == 0) {
+            ar.deinit();
+            return;
+        } // discarded in flight
         if (p.arena) |*old| old.deinit();
         p.arena = ar;
         p.hits = f.hits;
@@ -200,7 +207,7 @@ pub const Prefetch = struct {
     /// Wait up to `timeout_ms` for it, then (copied into `a`) hand over the hits when
     /// `q` matches the fired query. Either way the prefetch is spent: a later call
     /// searches itself, and the hit arena is freed.
-    pub fn take(p: *Prefetch, a: std.mem.Allocator, io: std.Io, q: []const u8, timeout_ms: u64) !?engines.Found {
+    pub fn take(p: *Prefetch, a: std.mem.Allocator, io: std.Io, q: []const u8, timeout_ms: u64, domains: @import("domains.zig").Domains) !?engines.Found {
         p.mu.lockUncancelable(io);
         const any = p.started;
         p.mu.unlock(io);
@@ -208,13 +215,20 @@ pub const Prefetch = struct {
         var waited: u64 = 0;
         while (!p.done.load(.acquire) and waited < timeout_ms) : (waited += 5)
             std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        if (!p.done.load(.acquire)) return null;
         p.mu.lockUncancelable(io);
         defer p.mu.unlock(io);
         const hit = p.started and p.query_len > 0 and p.done.load(.acquire) and p.status == 200 and matches(p.query[0..p.query_len], q);
         var out: ?engines.Found = null;
         if (hit) {
-            const hs = try a.alloc(ddg.Hit, p.hits.len);
-            for (p.hits, hs) |h, *o| o.* = .{ .title = try a.dupe(u8, h.title), .url = try a.dupe(u8, h.url), .snippet = try a.dupe(u8, h.snippet), .date = try a.dupe(u8, h.date) };
+            var hs = try a.alloc(ddg.Hit, p.hits.len);
+            var k: usize = 0;
+            for (p.hits) |h| {
+                if (!domains.empty() and !domains.allows(h.url, false)) continue;
+                hs[k] = .{ .title = try a.dupe(u8, h.title), .url = try a.dupe(u8, h.url), .snippet = try a.dupe(u8, h.snippet), .date = try a.dupe(u8, h.date) };
+                k += 1;
+            }
+            hs = hs[0..k];
             out = .{ .hits = hs, .engine = try a.dupe(u8, p.engine), .status = p.status, .note = try a.dupe(u8, p.note) };
         }
         p.started = false;
@@ -233,9 +247,12 @@ pub const Prefetch = struct {
 
     /// Join the worker and drop everything. Call before the allocator goes away.
     pub fn join(p: *Prefetch) void {
-        if (p.thread) |t| {
-            t.join();
-            p.thread = null;
+        if (p.thread_live) {
+            if (p.thread) |t| {
+                t.join();
+                p.thread = null;
+            }
+            p.thread_live = false;
         }
         if (p.arena) |*ar| {
             ar.deinit();
@@ -257,9 +274,31 @@ test "detector: only a quoted query after a search cue fires" {
     try std.testing.expectEqualStrings("latest zig", detect(&buf, "Searching for \u{201c}latest zig\u{201d}.") orelse return error.NoQuery);
     try std.testing.expectEqualStrings("Rust borrow checker", fromUser(&buf, "search for Rust borrow checker") orelse return error.NoQuery);
     try std.testing.expect(fromUser(&buf, "tell me a story about a fox") == null);
+    // no whole-message path: news words alone never fire the whole text
+    try std.testing.expect(fromUser(&buf, "what is the latest news today about SECRET") == null);
+    try std.testing.expect(fromUser(&buf, "[Attached file notes.txt]\nlatest SECRETFILETEXT") == null);
     try std.testing.expect(matches("zig 0.14 release notes", "zig 0.14 release notes"));
     try std.testing.expect(matches("zig release notes", "zig 0.14 release notes"));
     try std.testing.expect(!matches("zig release notes", "python packed arrays"));
     try std.testing.expect(!matches("llm", "llm research breakthroughs"));
     try std.testing.expect(matches("llm research", "llm research breakthroughs"));
+}
+
+test "prefetch stress: repeated fire/take/join frees the arena once" {
+    const Fake = struct {
+        fn search(a: std.mem.Allocator, _: std.Io, _: engines.Config, _: web.Options, _: []const u8, _: ?engines.Recency) anyerror!engines.Found {
+            const hs = try a.alloc(ddg.Hit, 1);
+            hs[0] = .{ .title = "T", .url = "https://example.org/a", .snippet = "s" };
+            return .{ .hits = hs, .engine = "fake", .status = 200 };
+        }
+    };
+    for (0..2000) |i| {
+        var p: Prefetch = .{ .gpa = std.testing.allocator, .search_fn = Fake.search };
+        defer p.join();
+        try std.testing.expect(p.fire(std.testing.io, .{}, .{}, "zig release notes"));
+        var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer ar.deinit();
+        _ = try p.take(ar.allocator(), std.testing.io, "zig release notes", if (i % 3 == 0) 0 else 3000, .{});
+        p.join();
+    }
 }

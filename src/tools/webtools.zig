@@ -59,7 +59,7 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     const query = if (c.domains) |d| try d.query(a, asked) else asked;
     // a speculative search fired while thinking (prefetch.zig): use it on a close
     // match, discard it otherwise — no second request for the same query.
-    var found = if (c.prefetch) |p| try p.take(a, io, query, 5000) orelse try chain.search(a, io, c.env.search, c.env.web, query, recency) else try chain.search(a, io, c.env.search, c.env.web, query, recency);
+    var found = if (c.prefetch) |p| try p.take(a, io, query, 5000, if (c.domains) |d| d.* else .{}) orelse try chain.search(a, io, c.env.search, c.env.web, query, recency) else try chain.search(a, io, c.env.search, c.env.web, query, recency);
     if (auto and found.status == 200 and found.hits.len == 0) { // nothing that new: any date
         recency = null;
         found = try chain.search(a, io, c.env.search, c.env.web, query, null);

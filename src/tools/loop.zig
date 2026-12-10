@@ -143,9 +143,6 @@ pub const Outcome = struct {
     /// and this turn's web_search results' (exact match; never links from pages or MCP).
     allowed_urls: std.ArrayList([]const u8) = .empty,
 
-    /// The turn's speculative search (search while thinking); joined at the turn's end.
-    prefetching: ?*prefetch.Prefetch = null,
-
     pub fn allowUrl(o: *Outcome, url: []const u8) !void {
         if (!o.urlAllowed(url)) try o.allowed_urls.append(o.arena.allocator(), try o.arena.allocator().dupe(u8, url));
     }
@@ -156,7 +153,6 @@ pub const Outcome = struct {
     }
 
     pub fn deinit(o: *Outcome) void {
-        if (o.prefetching) |p| p.join();
         o.arena.deinit();
     }
 
@@ -259,17 +255,18 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     // offered, search is on, and there is an io. An obvious look-up in the user's
     // message fires now; the thinking stream fires it later (Tee.watch).
     var watch: ?Tee.Watch = null;
-    if (!env.tenv.search_off and env.tenv.io != null and env.reg.find("web_search") != null and offered(turn.tools, "web_search")) {
-        const p = env.tenv.prefetch orelse try a.create(prefetch.Prefetch);
-        if (env.tenv.prefetch == null) o.prefetching = p;
-        p.reset();
-        p.gpa = o.arena.child_allocator;
-        p.enabled = true;
-        p.io = env.tenv.io;
-        watch = .{ .p = p, .io = env.tenv.io.?, .cfg = env.tenv.search, .o = env.tenv.web };
-        if (turn.user.len > 0) {
-            var buf: [prefetch.max_query]u8 = undefined;
-            if (prefetch.fromUser(&buf, turn.user)) |q| _ = p.fire(env.tenv.io.?, env.tenv.search, env.tenv.web, q);
+    // Inert unless wired: Env.prefetch set by serve when the owner setting asks.
+    if (env.tenv.prefetch) |p| {
+        if (!env.tenv.search_off and env.tenv.io != null and env.reg.find("web_search") != null and offered(turn.tools, "web_search")) {
+            p.reset();
+            p.gpa = o.arena.child_allocator;
+            p.enabled = true;
+            p.io = env.tenv.io;
+            watch = .{ .p = p, .io = env.tenv.io.?, .cfg = env.tenv.search, .o = env.tenv.web };
+            if (turn.user.len > 0) {
+                var buf: [prefetch.max_query]u8 = undefined;
+                if (prefetch.fromUser(&buf, turn.user)) |q| _ = p.fire(env.tenv.io.?, env.tenv.search, env.tenv.web, q);
+            }
         }
     }
     var tee: Tee = .{ .a = a, .out = out, .watch = if (watch) |*w| w else null };
@@ -350,7 +347,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     o.reasoning_parts = try tee.parts(tee.reasoning_parts);
     o.steps = steps.items;
     o.gens = gens.items;
-    if (o.prefetching) |p| p.join();
+    if (env.tenv.prefetch) |p| p.join();
 }
 
 const Seg = struct { text: []const u8, special: bool };

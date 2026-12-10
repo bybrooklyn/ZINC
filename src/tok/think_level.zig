@@ -112,6 +112,50 @@ pub fn lastUser(root: Obj) []const u8 {
     return "";
 }
 
+/// Only the user's typed words of the last user message: documents-first parts
+/// ("[Attached file …]") and fetched pasted-page parts ("[Fetched …]") are
+/// dropped. For prefetch queries (prefetch.zig): never send file/page text out.
+pub fn typedUser(a: std.mem.Allocator, root: Obj) ![]const u8 {
+    if (root.get("input")) |in| if (in == .string) return stripAdded(in.string);
+    const list = root.get("messages") orelse root.get("input") orelse return "";
+    if (list != .array) return "";
+    var i = list.array.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = list.array.items[i];
+        if (m != .object or !std.mem.eql(u8, str(m.object, "role") orelse "", "user")) continue;
+        const c = m.object.get("content") orelse return "";
+        if (c == .string) return stripAdded(c.string);
+        if (c != .array) return "";
+        var out: std.ArrayList(u8) = .empty;
+        var one: ?[]const u8 = null;
+        for (c.array.items) |p| {
+            if (p != .object) continue;
+            const t = str(p.object, "text") orelse continue;
+            const tt = std.mem.trim(u8, t, " \t\r\n");
+            if (std.mem.startsWith(u8, tt, "[Attached file") or std.mem.startsWith(u8, tt, "[Attached archive") or std.mem.startsWith(u8, tt, "[Fetched ")) continue;
+            if (one == null and out.items.len == 0) one = tt else {
+                if (out.items.len > 0) try out.append(a, ' ');
+                try out.appendSlice(a, tt);
+            }
+        }
+        return if (out.items.len == 0) (one orelse "") else out.items;
+    }
+    return "";
+}
+
+fn stripAdded(s0: []const u8) []const u8 {
+    var s = s0;
+    while (true) {
+        const t = std.mem.trimStart(u8, s, " \t\r\n");
+        if (!std.mem.startsWith(u8, t, "[Attached file") and !std.mem.startsWith(u8, t, "[Attached archive")) break;
+        const at = std.mem.indexOf(u8, t, "\n\n") orelse return "";
+        s = t[at + 2 ..];
+    }
+    if (std.mem.indexOf(u8, s, "\n\n[Fetched ")) |at| s = s[0..at];
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+
 fn obj(o: Obj, k: []const u8) ?Obj {
     const v = o.get(k) orelse return null;
     return if (v == .object) v.object else null;
@@ -183,4 +227,9 @@ test "API fields map to levels" {
     , .{});
     defer v.deinit();
     try std.testing.expectEqualStrings("c", lastUser(v.value.object));
+    const typed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Attached file secret.txt]\\nSECRETFILE\\n\\n\"},{\"type\":\"text\",\"text\":\"search for zig\"}]}]}", .{});
+    defer typed.deinit();
+    var tarena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer tarena.deinit();
+    try std.testing.expectEqualStrings("search for zig", try typedUser(tarena.allocator(), typed.value.object));
 }
