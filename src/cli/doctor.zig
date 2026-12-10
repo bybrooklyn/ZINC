@@ -86,7 +86,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
         try cpu(io, a, &r, &pf);
         try memory(&r, &pf);
         try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
-        try gpu(&r, &pf);
+        try gpu(io, a, &r, &pf);
     }
 
     try r.section("Storage");
@@ -156,7 +156,7 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
     if (pf.swap_used > 1 << 30) try r.line(.warn, "swap", "{d:.1} GiB in use: model pages may be swapped out", .{gib(pf.swap_used)});
 }
 
-fn gpu(r: *Report, pf: *const preflight.Result) !void {
+fn gpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result) !void {
     var vb: [16]u8 = undefined;
     const drv = chk.cudaVersion(&vb, pf.cuda.driver_version);
     const vk = try vulkan(r, pf.cuda.gpu_available);
@@ -177,6 +177,17 @@ fn gpu(r: *Report, pf: *const preflight.Result) !void {
         },
     });
     if (k != .none and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
+    // who else holds VRAM (the owner's startup: Discord's GPU process had ~1.1 GiB and
+    // the expert cache planned 0 slots): name them, with a tip
+    {
+        const vu = @import("vram_users.zig");
+        const users = vu.topUsers(io, a, 3);
+        for (users) |u| {
+            const nm = if (u.name.len > 0) u.name else "?";
+            try r.line(.warn, "VRAM", "{s} (pid {d}) holds {d} MiB of VRAM", .{ nm, u.pid, u.mib });
+        }
+        if (vu.tip(users)) |t| try r.fix("{s}", .{t});
+    }
 }
 
 /// The first Vulkan GPU, as the Vulkan backend sees it; false if none (or on a Mac).

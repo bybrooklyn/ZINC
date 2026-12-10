@@ -35,9 +35,9 @@ pub var borrow = false;
 /// What the cache leaves free of the unbuilt mirror while borrowing (its next growth).
 pub const borrow_keep: u64 = 64 << 20;
 
-pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
+pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, last_grow_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
 
-pub const Stats = struct { grows: u64 = 0, shrinks: u64 = 0, oom: u64 = 0, last_shrink_us: u64 = 0, max_shrink_us: u64 = 0, last_freed: u64 = 0, published: u64 = 0, dropped: u64 = 0 };
+pub const Stats = struct { grows: u64 = 0, shrinks: u64 = 0, oom: u64 = 0, last_shrink_us: u64 = 0, max_shrink_us: u64 = 0, last_freed: u64 = 0, last_grow: u64 = 0, published: u64 = 0, dropped: u64 = 0, last_quota: usize = 0, last_res: usize = 0 };
 
 pub const Adapt = struct {
     gpa: std.mem.Allocator,
@@ -64,6 +64,7 @@ pub const Adapt = struct {
     ev: hal.Event = null,
     dev: ?*const @import("devstep.zig").Dev = null, // its attention mirror (reserve)
     st: Stats = .{},
+    noted_big_other: bool = false, // startup notice printed once (serve names other VRAM users)
 
     pub fn create(gpa: std.mem.Allocator, x: *XCache, model: *const Model, nres: usize, cfg: vram.Config) !*Adapt {
         const a = try gpa.create(Adapt);
@@ -78,6 +79,21 @@ pub const Adapt = struct {
         } else |_| try gpa.alloc(u8, n);
         a.ev = B.createEvent();
         a.held.store(x.heldBytes(), .monotonic);
+        a.st.last_quota = x.quota;
+        a.st.last_res = nres;
+        // seed from what fits now, so a transiently low free VRAM at startup is not a
+        // permanent 0: the controller grows it as VRAM frees (serve polls every 250 ms).
+        // Never shrink below what the startup plan already holds: the plan sized the trunk
+        // and mirror, this seed is only the cache's head start (ceiling applies once capped).
+        if (B.memInfo()) |m| {
+            const room = m.free -| (cfg.headroom + cfg.margin + a.reserve());
+            const room64 = room - room % @max(1, cfg.quantum);
+            a.ctl.want = x.heldBytes();
+            if (room64 >= cfg.grow_min) a.ctl.want = x.heldBytes() + room64;
+            a.ctl.calm_since = gov.nowMs();
+            a.free.store(m.free, .monotonic);
+            a.budget.store(a.ctl.want, .release);
+        }
         x.after_step = .{ .ctx = a, .f = afterStep };
         return a;
     }
@@ -121,12 +137,21 @@ pub const Adapt = struct {
         a.budget.store(b, .release);
     }
 
-    /// The governor thread, every poll: free VRAM in, a budget out.
+    /// Serve asked to name big other VRAM users at startup (the owner's 0-slot start):
+    /// kept for startup reporting; serve prints them itself.
+    pub fn noteOtherVramUser(a: *Adapt, printed: bool) void {
+        a.noted_big_other = printed;
+    }
+
+    /// The governor thread, every poll: free VRAM in, a budget out. (free = the caller's
+    /// free-VRAM source; tests feed a mocked one.)
     pub fn decide(a: *Adapt, now: u64, free: u64) void {
         a.free.store(free, .monotonic);
         if (a.refused.swap(false, .acq_rel)) a.ctl.refused(now, a.held.load(.monotonic));
         const b = a.ctl.step(.{ .now_ms = now, .free = free, .held = a.held.load(.monotonic), .reserve = a.reserve(), .ceiling = a.ceiling.load(.monotonic), .busy = a.busy.load(.monotonic) }) orelse return;
         a.budget.store(b, .release);
+        const held_mb = a.held.load(.monotonic) / MiB;
+        if (b > a.held.load(.monotonic)) std.debug.print("zn: VRAM expert cache grows: budget {d} MB (free {d} MB)\n", .{ b / MiB, free / MiB }) else if (b < a.held.load(.monotonic)) std.debug.print("zn: VRAM expert cache shrinks: budget {d} MB (held {d} MB, free {d} MB)\n", .{ b / MiB, held_mb, free / MiB });
     }
 
     /// VRAM of ours still to come: the MTP head, and the attention mirror's planned room
@@ -191,7 +216,17 @@ pub const Adapt = struct {
             a.st.last_shrink_us = us;
             a.st.max_shrink_us = @max(a.st.max_shrink_us, us);
             a.st.last_freed = before - after;
-        } else if (after > before) a.st.grows += 1;
+        } else if (after > before) {
+            a.st.grows += 1;
+            a.st.last_grow = after - before;
+        }
+        // log a grow/shrink once, when the target actually changes shape
+        if (x.quota != a.st.last_quota or a.nres != a.st.last_res) {
+            const dir: []const u8 = if (after >= before and (x.quota > a.st.last_quota or a.nres > a.st.last_res)) "grows" else "shrinks";
+            std.debug.print("zn: VRAM expert cache {s}: {d} slots a layer, {d} resident layers, held {d} MB\n", .{ dir, x.quota, a.nres, after / MiB });
+            a.st.last_quota = x.quota;
+            a.st.last_res = a.nres;
+        }
         const left = (t.slots != x.quota or (t.layers > a.nres and a.nres < a.max_layers)) and !a.refused.load(.monotonic);
         a.busy.store(left, .monotonic);
         return left;
@@ -300,6 +335,7 @@ pub const Adapt = struct {
             .last_shrink_ms = @as(f64, @floatFromInt(s.last_shrink_us)) / 1000,
             .max_shrink_ms = @as(f64, @floatFromInt(s.max_shrink_us)) / 1000,
             .last_freed_mb = s.last_freed / MiB,
+            .last_grow_mb = s.last_grow / MiB,
             .decided = .{ .grows = a.ctl.grows, .shrinks = a.ctl.shrinks },
         };
     }

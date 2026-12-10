@@ -2,17 +2,20 @@
 //! The budget is the VRAM the adaptive part holds: expert cache slabs and resident expert
 //! layers (engine/xadapt.zig turns a budget into slabs and layers by the placement rules).
 //! Free below `headroom`: shrink at once by the deficit plus `margin`. Free above headroom +
-//! margin for `calm_ms` since the last shrink: grow into it, leaving headroom + margin.
-//! The gap between the two (margin) is the hysteresis.
+//! margin for `calm_ms` since the last decision: grow into it, leaving headroom + margin.
+//! The gap between the two (margin) is the hysteresis. Growth is quantized to `quantum`
+//! steps so a small freeing still grows something (the owner's 8 GB card at ~1 GiB free
+//! grew nothing under a 700 MiB headroom + 256 MiB margin + 64 MiB minimum).
 const std = @import("std");
 
 const MiB = 1 << 20;
 
 pub const Config = struct {
-    headroom: u64 = 700 * MiB, // placement.headroom
-    margin: u64 = 256 * MiB,
+    headroom: u64 = 512 * MiB, // shrink below this much free VRAM (not placement.headroom: the cache can shrink in one poll, the trunk cannot)
+    margin: u64 = 128 * MiB, // hysteresis band; growth leaves headroom + margin free
     grow_min: u64 = 64 * MiB, // less spare than this: not worth a grow
-    calm_ms: u64 = 30_000,
+    quantum: u64 = 64 * MiB, // budgets move in these steps
+    calm_ms: u64 = 5_000,
 };
 
 pub const Input = struct {
@@ -38,9 +41,11 @@ pub const Ctl = struct {
     /// A new budget for the adaptive part, or null to leave it.
     pub fn step(c: *Ctl, in: Input) ?u64 {
         const k = c.cfg;
+        const q = @max(1, k.quantum);
         if (in.free < k.headroom or in.held > in.ceiling) {
             c.calm_since = in.now_ms;
-            const need = if (in.free < k.headroom) k.headroom - in.free + k.margin else 0;
+            const need0 = if (in.free < k.headroom) k.headroom - in.free + k.margin else 0;
+            const need = std.mem.alignForward(u64, need0, q);
             const b = @min(in.held -| need, in.ceiling);
             if (b >= in.held) return null; // nothing of ours to give
             c.shrinks += 1;
@@ -49,8 +54,10 @@ pub const Ctl = struct {
         }
         if (in.busy) return null; // the last grow is still being filled
         if (in.now_ms -| c.calm_since < k.calm_ms) return null;
-        const room = @min(in.free -| (k.headroom + k.margin + in.reserve), in.ceiling -| in.held);
+        const room0 = @min(in.free -| (k.headroom + k.margin + in.reserve), in.ceiling -| in.held);
+        const room = room0 - room0 % q;
         if (room < k.grow_min) return null;
+        c.calm_since = in.now_ms; // one grow per calm window: no flapping
         c.grows += 1;
         c.want = in.held + room;
         return c.want;
@@ -81,29 +88,53 @@ fn drive(c: *Ctl, held: *u64, frees: []const u64, dt: u64, t0: *u64) ?u64 {
 
 test "pressure shrinks at once by the deficit plus margin" {
     var c = Ctl.init(.{}, 0);
-    // 2 GiB held, a game takes free from 1.5 GiB to 300 MiB
+    // 2 GiB held, a game takes free to 300 MiB: deficit 212 + margin 128 = 340, quantized to 384
     const b = c.step(.{ .now_ms = 250, .free = 300 * MiB, .held = 2048 * MiB }).?;
-    try t.expectEqual(@as(u64, 2048 - (400 + 256)) * MiB, b);
+    try t.expectEqual(@as(u64, 2048 - 384) * MiB, b);
     try t.expectEqual(@as(u64, 1), c.shrinks);
     // nothing held: nothing to give
     var d = Ctl.init(.{}, 0);
     try t.expectEqual(@as(?u64, null), d.step(.{ .now_ms = 1, .free = 0, .held = 0 }));
 }
 
-test "growth waits for 30 s of calm after a shrink, then fills to headroom + margin" {
+test "growth waits for calm_ms, then fills to the grow watermark in quantum steps" {
     var c = Ctl.init(.{}, 0);
     var held: u64 = 1024 * MiB;
     var now: u64 = 0;
     // a dip: shrink
-    try t.expect(drive(&c, &held, &.{600 * MiB}, 250, &now) != null);
+    try t.expect(drive(&c, &held, &.{400 * MiB}, 250, &now) != null);
     const after = held;
-    // the app closes: 3 GiB free, but only 20 s pass
-    try t.expectEqual(@as(?u64, null), drive(&c, &held, &@as([80]u64, @splat(3072 * MiB)), 250, &now));
+    // the app closes: 3 GiB free, but only ~2.5 s pass (calm is 5 s)
+    try t.expectEqual(@as(?u64, null), drive(&c, &held, &@as([10]u64, @splat(3072 * MiB)), 250, &now));
     try t.expectEqual(after, held);
-    // past 30 s: one grow to 3072 - 700 - 256 more
-    const g = drive(&c, &held, &@as([40]u64, @splat(3072 * MiB)), 250, &now).?;
-    try t.expectEqual(after + (3072 - 956) * MiB, g);
+    // past the calm: one grow to 3072 - 640 more (quantized to 64 MiB)
+    const g = drive(&c, &held, &@as([12]u64, @splat(3072 * MiB)), 250, &now).?;
+    try t.expectEqual(after + (3072 - 640) * MiB, g);
     try t.expectEqual(@as(u64, 1), c.grows);
+    // no second grow until another calm window passes
+    try t.expectEqual(@as(?u64, null), c.step(.{ .now_ms = now + 250, .free = 3072 * MiB, .held = held }));
+}
+
+test "owner incident: ~1 GiB free after a 0-slot start grows the cache within seconds" {
+    var c = Ctl.init(.{}, 0);
+    var held: u64 = 0; // started with 0 slots while other processes held VRAM
+    var now: u64 = 0;
+    // transiently low free VRAM at startup: nothing to grow, nothing held to shrink
+    try t.expectEqual(@as(?u64, null), drive(&c, &held, &@as([4]u64, @splat(400 * MiB)), 250, &now));
+    // ~1 GiB frees up (another app exits): within a few seconds the cache grows
+    // (free 1004 - 640 watermark = 364, quantized to 320 MiB)
+    const g = drive(&c, &held, &@as([24]u64, @splat(1004 * MiB)), 250, &now).?;
+    try t.expectEqual(@as(u64, 320 * MiB), g);
+    try t.expectEqual(@as(u64, 1), c.grows);
+    // another process then takes VRAM: free falls below headroom, shrink at once
+    held = g;
+    const s = c.step(.{ .now_ms = now + 250, .free = 300 * MiB, .held = held }).?;
+    try t.expect(s < held);
+    try t.expectEqual(@as(u64, 1), c.shrinks);
+    // and it does not flap back: free hovering in the band changes nothing
+    var h2 = s;
+    var n2 = now + 500;
+    try t.expectEqual(@as(?u64, null), drive(&c, &h2, &@as([80]u64, @splat(560 * MiB)), 250, &n2));
 }
 
 test "a free figure between headroom and headroom + margin holds still (hysteresis)" {
@@ -111,16 +142,16 @@ test "a free figure between headroom and headroom + margin holds still (hysteres
     var held: u64 = 512 * MiB;
     var now: u64 = 0;
     var f: [400]u64 = undefined;
-    for (&f, 0..) |*v, i| v.* = ([_]u64{ 710, 900, 800, 950 })[i % 4] * MiB;
+    for (&f, 0..) |*v, i| v.* = ([_]u64{ 520, 600, 550, 630 })[i % 4] * MiB;
     try t.expectEqual(@as(?u64, null), drive(&c, &held, &f, 500, &now));
 }
 
 test "the cap bounds growth and takes back what is above it; reserve is left free" {
     var c = Ctl.init(.{ .calm_ms = 0 }, 0);
-    try t.expectEqual(@as(?u64, 1000 * MiB), c.step(.{ .now_ms = 1, .free = 8000 * MiB, .held = 0, .ceiling = 1000 * MiB }));
+    try t.expectEqual(@as(?u64, 960 * MiB), c.step(.{ .now_ms = 1, .free = 8000 * MiB, .held = 0, .ceiling = 1000 * MiB }));
     try t.expectEqual(@as(?u64, 600 * MiB), c.step(.{ .now_ms = 2, .free = 8000 * MiB, .held = 1000 * MiB, .ceiling = 600 * MiB }));
     var d = Ctl.init(.{ .calm_ms = 0 }, 0);
-    try t.expectEqual(@as(?u64, (4000 - 956 - 1000) * MiB), d.step(.{ .now_ms = 1, .free = 4000 * MiB, .held = 0, .reserve = 1000 * MiB }));
+    try t.expectEqual(@as(?u64, 2304 * MiB), d.step(.{ .now_ms = 1, .free = 4000 * MiB, .held = 0, .reserve = 1000 * MiB }));
 }
 
 test "no second grow until the first is filled; a refusal restarts the calm" {

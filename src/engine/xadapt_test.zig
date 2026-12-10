@@ -172,6 +172,72 @@ test "adaptive VRAM: a refused allocation shrinks on the step thread and retries
     try t.expectEqual(@as(u64, (100 << 20) + placement.mtp_pending), a.reserve());
 }
 
+test "adaptive VRAM: mocked free VRAM drives grow/shrink/hysteresis (owner incident)" {
+    const gpa = t.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.Backend.vmmGranularity() == 0) return error.SkipZigTest;
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    const c = &m.cfg;
+    // the tiny model (5 layers x 8 experts) is all-resident at any budget, so size the
+    // policy as the real model (40 x 256): budget -> slots, cache-first
+    const slotBytes: usize = 1359872; // the real model's slot (~1.3 MB): 320 MiB -> a few slots a layer
+    const sz: placement.Sizes = .{ .trunk = .{ 0, 0, 0 }, .mirror_tok = 0, .mtp_dense = 0, .mtp_tok = 0, .slot = slotBytes, .layers = 40, .experts = 256, .experts_file = 0, .conv_tok = 0, .conv_fixed = 0 };
+    const slotsPolicy = struct {
+        var s: placement.Sizes = undefined;
+        fn f(_: placement.Sizes, b: u64, want: placement.Want) placement.Split {
+            return placement.split(s, b, want);
+        }
+    };
+    slotsPolicy.s = sz;
+    xadapt.policy = slotsPolicy.f;
+    defer xadapt.policy = placement.split;
+    xcache.slot_stride = 419328;
+    xcache.slab_bytes = 2 << 20;
+    defer xcache.slot_stride = null;
+    defer xcache.slab_bytes = 64 << 20;
+    const x = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
+    defer x.deinit();
+    const a = try xadapt.Adapt.create(gpa, x, m, 0, .{});
+    defer a.destroy();
+    a.z = sz;
+    a.max_layers = 0; // slots only, as on the real model at this budget scale
+    a.setCap(0);
+    const now0 = @import("../gov/governor.zig").nowMs();
+    // clear create()'s real-VRAM seed: this test drives a mocked free source
+    a.budget.store(xadapt.none, .release);
+    a.ctl.want = 0;
+    a.ctl.calm_since = now0;
+    // mocked free-VRAM source: pretend only 400 MiB is free, then ~1 GiB, then a taker
+    a.decide(now0, 400 << 20);
+    _ = a.work(true);
+    try t.expectEqual(@as(usize, 0), x.quota); // 0 slots at low free VRAM (the incident's start)
+    // free VRAM rises: after the calm, slots grow (no flapping first)
+    var now = now0 + 250;
+    a.decide(now, 1004 << 20);
+    _ = a.work(true);
+    try t.expectEqual(@as(usize, 0), x.quota); // still calm: not yet
+    now += 6000;
+    a.decide(now, 1004 << 20);
+    while (a.work(true)) {}
+    try t.expect(x.quota > 0); // grew as VRAM freed
+    const grown = x.quota;
+    // free hovering in the hysteresis band: no change, no flap
+    now += 250;
+    a.decide(now, 560 << 20);
+    _ = a.work(true);
+    try t.expectEqual(grown, x.quota);
+    // another process takes VRAM: free falls below headroom, shrink promptly
+    now += 250;
+    a.decide(now, 200 << 20);
+    _ = a.work(true);
+    try t.expect(x.quota < grown);
+    try t.expect(a.report().shrinks >= 1);
+}
+
 /// Every slot the cache holds, and every expert of a resident layer, as uploaded bytes
 /// against the host's conversion of that expert.
 fn expectIntact(x: *xcache.XCache, m: *const qwen4.Model) !void {

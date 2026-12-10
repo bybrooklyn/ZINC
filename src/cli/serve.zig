@@ -266,6 +266,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
+    // name big other VRAM users when the plan left the expert cache at 0 slots (the
+    // owner's startup): Discord/a browser's GPU process, with a one-line tip
+    if (gpu != null and engine.placement.current != null and engine.placement.current.?.xcache_mb == 0) {
+        const vu = @import("vram_users.zig");
+        const users = vu.topUsers(io, arena, 3);
+        for (users) |u| {
+            const nm = if (u.name.len > 0) u.name else "?";
+            try out.print("zn serve: {s} (pid {d}) holds {d} MiB of VRAM; the expert cache starts at 0 slots and grows as VRAM frees\n", .{ nm, u.pid, u.mib });
+        }
+        if (vu.tip(users)) |t| try out.print("zn serve: tip: {s}\n", .{t});
+        try out.flush();
+    }
     const adapt = if (adapt_on) startAdapt(gpa, dev, &model) else null;
     defer if (adapt) |a| {
         hal.oom_hook = null;
@@ -566,7 +578,7 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     const x = (dev orelse return null).xc orelse return null;
     var nres: usize = 0;
     while (nres < x.layers and x.resident(nres)) nres += 1;
-    const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{ .headroom = engine.placement.headroom }) catch return null;
+    const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{}) catch return null;
     a.setCap(vram_cap);
     a.dev = dev;
     engine.xadapt.active = a;

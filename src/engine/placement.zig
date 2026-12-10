@@ -4,6 +4,9 @@
 //! the MTP head's matrices and mirror (asked for: they take mirror tokens), the mirror for
 //! the rest of the working context, the head's experts, then the experts: the cache up
 //! to cache_first slots a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
+//! The adaptive runtime (xadapt: a budget as VRAM frees) may grow 1-7 slots a layer in
+//! 64 MB grains (Want.adaptive); the startup plan and every other caller keep min_slots
+//! in 256 MB steps. That exception is unmeasured on the real model (`zn bench xcache`).
 //! --ctx is a cap, not a reservation: everything is sized for min(ctx, working).
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
@@ -21,6 +24,9 @@ pub const ram_margin: u64 = 4 * GiB;
 pub const copy_margin: u64 = 2 * GiB;
 /// Fewer expert-cache slots a layer than this serve too little to pay (3-4 measured no
 /// speedup with the old LRU, docs/21; `zn bench xcache` puts 8 at ~20% of expert uses).
+/// The adaptive runtime alone (Want.adaptive) may use 1-7: it grows from 0 as VRAM frees
+/// and shrinks again in one poll, so a few slots beat none while VRAM is transiently low.
+/// Unmeasured on the real model: `zn bench xcache` should price 1-7 slots before any default changes.
 pub const min_slots = 8;
 /// Slots a layer the cache fills before whole layers go resident: a layer's last experts
 /// serve little (docs/09: the busiest 25% take 81% of a document's choices), while a
@@ -105,6 +111,7 @@ pub const Want = struct {
     long_reserve: bool = false, // --long-reserve / ZINC_LONG_RESERVE=1: keys and gather at startup
     kv: enum { bf16, nvfp4, int8 } = .bf16, // the KV codec the mirror is sized for (--kv)
     borrow: bool = false, // the cache may hold the mirror's unbuilt room (xadapt.borrow)
+    adaptive: bool = false, // xadapt's runtime budgets: 1-7 slots a layer, 64 MB grains (never the startup plan)
 
     pub fn fromEnv(w: Want) Want {
         var o = w;
@@ -253,6 +260,8 @@ pub fn split(z: Sizes, left_: u64, w: Want) Split {
     var r: Split = .{};
     const per = z.slot * z.experts;
     var auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / @max(1, z.slot), z.layers, z.experts, cache_first));
+    // (cache-first is residentFor's job: layers only past cache_first slots a layer;
+    // a second guard here was a no-op for >96-expert models, so it is gone.)
     // the cache goes in 256 MB steps: a layer back to it while that leaves it under cache_first a layer
     while (auto_res > 0 and auto_res < z.layers) : (auto_res -= 1) {
         const rest = z.layers - auto_res;
@@ -265,9 +274,14 @@ pub fn split(z: Sizes, left_: u64, w: Want) Split {
         r.cache_mb = mb;
     } else {
         const rest = z.layers - r.layers;
-        const mb = @min(left, z.slot * rest * z.experts) / MiB / 256 * 256;
+        // adaptive only: fine grains first (64 MB steps, down to a single slot a layer, so a
+        // freeing of a few hundred MB grows some slots), then 256 MB steps past cache_first.
+        // every other path: 256 MB steps and min_slots (main's measurement above).
+        var mb: u64 = @min(left, z.slot * rest * z.experts) / MiB;
+        const grain: u64 = if (w.adaptive and mb * MiB / @max(1, z.slot) / @max(1, rest) <= cache_first) 64 else 256;
+        mb = mb / grain * grain;
         const slots = if (z.slot == 0 or rest == 0) 0 else mb * MiB / z.slot / rest;
-        r.cache_mb = if (slots >= min_slots) mb else 0;
+        r.cache_mb = if (slots >= min_slots) mb else if (w.adaptive and slots >= 1 and r.layers == 0) mb else 0;
         // too little for a cache: whole layers, if one fits
         if (r.cache_mb == 0 and r.layers == 0 and w.xres_layers == null and per > 0) r.layers = @min(z.layers, left / per);
     }
@@ -463,6 +477,26 @@ test "a run that needs 4K tokens: the same int8 trunk, the mirror's room to the 
 test "too little VRAM for 8 slots a layer: a resident layer instead, as before" {
     const p = plan(qwen4, 4250 * MiB, null, .{ .ctx = 32768 });
     try t.expect(p.xcache_mb == 0 and p.xres_layers == 1);
+}
+
+test "adaptive only: a few hundred MB freed grows a few slots, not nothing (owner incident)" {
+    // the adaptive want (xadapt's runtime budgets) may use 1-7 slots a layer in 64 MB
+    // grains; every other path keeps min_slots above (measured: 3-4 gave no speedup)
+    const p = plan(qwen4, 4250 * MiB, null, .{ .ctx = 32768, .adaptive = true });
+    try t.expect(p.xcache_mb == 384 and p.xcache_slots == 7 and p.xres_layers == 0);
+    const s = split(qwen4, 320 * MiB, .{ .adaptive = true });
+    try t.expect(s.cache_mb >= 256 and s.cache_mb <= 320 and s.slots >= 1);
+    try t.expectEqual(@as(usize, 0), split(qwen4, 320 * MiB, .{}).slots);
+    try t.expectEqual(@as(usize, 0), split(qwen4, 32 * MiB, .{ .adaptive = true }).slots);
+    // past cache_first the 256 MB steps return
+    const big = split(qwen4, 8192 * MiB, .{ .adaptive = true });
+    try t.expect(big.cache_mb % 256 == 0 or big.layers > 0);
+    // cache first at tiny budgets: no resident layer starves the cache (xadapt on the
+    // tiny model: 320 MiB of budget must give slots, not whole layers)
+    const tiny: Sizes = .{ .trunk = .{ 0, 0, 0 }, .mirror_tok = 0, .mtp_dense = 0, .mtp_tok = 0, .slot = 1359872, .layers = 40, .experts = 256, .experts_file = 0, .conv_tok = 0, .conv_fixed = 0 };
+    const ts = split(tiny, 320 * MiB, .{ .adaptive = true });
+    try t.expect(ts.slots > 0 and ts.layers == 0);
+}
 }
 
 test "resident layers only past cache_first slots a layer" {
