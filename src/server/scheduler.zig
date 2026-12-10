@@ -32,6 +32,8 @@ pub const Options = struct {
     conv_idle_ns: u64 = 5 * 60 * std.time.ns_per_s,
 };
 
+pub const ParkHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
+
 pub const Scheduler = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -52,6 +54,7 @@ pub const Scheduler = struct {
     seats: std.atomic.Value(usize) = .init(0),
     quit: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
+    park_hook: ?ParkHook = null, // tests: parkGrows pauses after slot_released is set, before it frees rd/slot
     work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
     swept: u64 = 0, // when idle conversations were last looked at
     busy_at: u64 = 0, // when a tick last did work
@@ -724,8 +727,14 @@ pub const Scheduler = struct {
             if (!t.grow_mode) continue;
             t.take();
             const want = t.parked and !t.want_back and !t.slot_released;
+            // claim the release here, under the lock: reacquireGrow/cancelGrow
+            // in the gap below must see a truly parked ticket, not cancel a
+            // park parkGrows is already carrying out (it would strand t with
+            // rd == null on a freed slot)
+            if (want) t.slot_released = true;
             t.lock.unlock();
             if (!want) continue;
+            if (s.park_hook) |h| h.f(h.ctx);
             const ss = s.sessionOf(t.slot);
             if (!t.ended and t.fed > t.start) {
                 // keep the fed prefix: history to t.fed, spans trimmed (as finish)
@@ -739,9 +748,6 @@ pub const Scheduler = struct {
             t.rd = null;
             if (s.marks.fetchRemove(t) != null) {}
             const slot = t.slot;
-            t.take();
-            t.slot_released = true;
-            t.lock.unlock();
             s.slots.release(slot);
         }
     }
@@ -772,6 +778,8 @@ pub const Scheduler = struct {
             };
             _ = s.active.orderedRemove(i);
             s.beginParked(t, slot) catch |e| {
+                s.sessionOf(slot).forget();
+                s.slots.release(slot); // pickIndex marked it busy: retireReleased never frees it
                 s.retireReleased(t);
                 s.done(t, e);
             };

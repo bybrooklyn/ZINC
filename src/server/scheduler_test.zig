@@ -216,6 +216,166 @@ test "grow park: reacquire before parkGrows cancels the park (no hang)" {
     try testing.expect(!slots.busy[0]);
 }
 
+test "grow park: reacquire in the parkGrows gap sees the release, no strand" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    try s.start();
+    s.hold.store(true, .release); // ticks run directly, never racing the loop
+    defer s.hold.store(false, .release);
+    const t = try admitGrow(s, long[0..6]);
+    // park_hook parks parkGrows (a tick on its own thread) after the want
+    // check: deterministic, no sleeps decide the interleaving
+    const Gate = struct {
+        reached: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+        fn hook(ctx: *anyopaque) void {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            g.reached.store(true, .release);
+            while (!g.proceed.load(.acquire)) std.atomic.spinLoopHint();
+        }
+    };
+    var gate: Gate = .{};
+    s.park_hook = .{ .ctx = &gate, .f = Gate.hook };
+    s.releaseGrow(t);
+    const tick_th = try std.Thread.spawn(.{}, struct {
+        fn go(s2: *Scheduler) void {
+            _ = s2.tick();
+        }
+    }.go, .{s});
+    var spins: usize = 0;
+    while (!gate.reached.load(.acquire)) : (spins += 1) {
+        try testing.expect(spins < 20_000_000);
+        std.atomic.spinLoopHint();
+    }
+    const reacq_done = try gpa.create(std.atomic.Value(bool));
+    defer gpa.destroy(reacq_done);
+    reacq_done.store(false, .release);
+    var reacq_err: ?anyerror = null; // written before reacq_done, read after join
+    const reacq_th = try std.Thread.spawn(.{}, struct {
+        fn go(s2: *Scheduler, t2: *@import("lane.zig").Ticket, done: *std.atomic.Value(bool), err: *?anyerror) void {
+            if (s2.reacquireGrow(t2)) {} else |e| err.* = e;
+            done.store(true, .release);
+        }
+    }.go, .{ s, t, reacq_done, &reacq_err });
+    // reacquire must take slot_released (want_back = true) and wait: it must
+    // NOT return by cancelling the park. Give it a bounded chance to misbehave.
+    try testing.expect(!boundedWait(reacq_done, 50));
+    t.take();
+    const mid = .{ t.parked, t.want_back, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ true, true, true }, mid);
+    gate.proceed.store(true, .release);
+    s.park_hook = null;
+    tick_th.join();
+    var spins2: usize = 0;
+    while (spins2 < 20000) : (spins2 += 1) {
+        _ = s.tick();
+        if (reacq_done.load(.acquire)) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try testing.expect(boundedWait(reacq_done, 5000));
+    reacq_th.join();
+    try testing.expectEqual(@as(?anyerror, null), reacq_err);
+    t.take();
+    const back = .{ t.parked, t.want_back, t.slot_released, t.rd != null };
+    t.lock.unlock();
+    try testing.expectEqual([4]bool{ false, false, false, true }, back);
+    try testing.expect(slots.busy[0]);
+    t.cancel.store(true, .release);
+    var spins3: usize = 0;
+    while (spins3 < 20000) : (spins3 += 1) {
+        _ = s.tick();
+        t.take();
+        const d = t.done;
+        t.lock.unlock();
+        if (d) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    t.take();
+    const finished = t.done;
+    t.lock.unlock();
+    try testing.expect(finished);
+    gpa.destroy(t);
+    try testing.expect(!slots.busy[0]);
+}
+
+test "grow unpark: beginParked failure releases the picked slot (no leak)" {
+    const gpa = testing.allocator;
+    const kv_room = engine.kv_room;
+    const saved = .{ kv_room.avail, kv_room.margin, kv_room.nvfp4_after };
+    defer {
+        kv_room.avail = saved[0];
+        kv_room.margin = saved[1];
+        kv_room.nvfp4_after = saved[2];
+    }
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    // first admission fits; ss.room in beginParked then fails: room short.
+    // BF16 is refused, and total <= nvfp4_after so no NVFP4 rescue.
+    kv_room.avail = roomAvail;
+    kv_room.margin = 0;
+    kv_room.nvfp4_after = std.math.maxInt(usize);
+    room_fake = std.math.maxInt(u64);
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    t.take();
+    const parked = .{ t.parked, t.slot_released, t.rd == null };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ true, true, true }, parked);
+    try testing.expect(!slots.busy[0]);
+    // reacquire asks back on its own thread; a tick (here) unparks it, its
+    // room fails, and reacquire returns that error
+    room_fake = 0;
+    const reacq_done = try gpa.create(std.atomic.Value(bool));
+    defer gpa.destroy(reacq_done);
+    reacq_done.store(false, .release);
+    var reacq_err: ?anyerror = null; // written before reacq_done, read after join
+    const reacq_th = try std.Thread.spawn(.{}, struct {
+        fn go(s2: *Scheduler, t2: *@import("lane.zig").Ticket, done: *std.atomic.Value(bool), err: *?anyerror) void {
+            if (s2.reacquireGrow(t2)) {} else |e| err.* = e;
+            done.store(true, .release);
+        }
+    }.go, .{ s, t, reacq_done, &reacq_err });
+    var ticks: usize = 0;
+    while (!reacq_done.load(.acquire) and ticks < 20000) : (ticks += 1) {
+        _ = s.tick(); // unparkGrows: pickIndex, beginParked fails, release + retire
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try testing.expect(boundedWait(reacq_done, 5000));
+    reacq_th.join();
+    try testing.expectEqual(@as(?anyerror, error.ContextTooLargeForMemory), reacq_err);
+    t.take();
+    const done1 = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(done1[0]);
+    try testing.expectEqual(@as(?anyerror, error.ContextTooLargeForMemory), done1[1]);
+    try testing.expect(!slots.busy[0]); // the leak: busy forever, later requests hang
+    gpa.destroy(t);
+    // a second request on the one slot must complete
+    room_fake = std.math.maxInt(u64);
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try s.start();
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
 fn check(on_gpu: bool) !void {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
