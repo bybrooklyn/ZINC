@@ -219,11 +219,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
-    const o = parseArgs(io, home, args) orelse {
-        try stderr.writeAll(usage_text);
-        try stderr.flush();
-        return @backingInt(config.ExitCode.usage);
-    };
+    const o = parseArgs(io, home, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(stderr, "chat", args, usage_text, &.{ "--show-thinking", "--no-color", "--ascii-only", "--local", "--no-tools", "--verbose", "--no-ascii-only", "--resume", "-p", "--output-format", "--max-turns", "--allowed-tools", "--cwd", "--timeout", "--model", "--experts", "--mtp", "--prompt", "--image", "--system", "--think", "--temp", "--top-p", "--top-k", "--presence", "--frequency", "--repetition", "--seed", "--max-tokens", "--gpu", "--threads", "--ctx", "--kv-nvfp4-after", "--kv", "--spec" });
     const in_tty = term.isTty(0);
     const out_tty = term.isTty(1);
     const headless = o.via_dash_p; // -p only: --prompt stays a plain one-shot
@@ -800,4 +796,15 @@ test {
     _ = @import("chat/tools.zig");
     _ = @import("chat/files.zig");
     _ = @import("chat/pty.zig");
+}
+
+test "chat: an unknown flag names the flag, shows usage, exits nonzero" {
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer, &err.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "zn chat: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "usage: zn chat ") != null);
 }

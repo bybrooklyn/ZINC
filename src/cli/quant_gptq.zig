@@ -166,7 +166,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             stream_dir_arg = v;
         } else if (eq(a, "--err-samples")) {
             o.err_samples = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     const errs_only = errors != null and path == null and probe == null;
     if (i != argv.len or dir == null or texts.items.len == 0 or (!errs_only and (path == null) == (probe == null))) return bad(out);
@@ -584,6 +584,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "quant", flag, usage);
 }
 
 fn fail(out: *std.Io.Writer) !u8 {

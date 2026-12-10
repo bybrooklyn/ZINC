@@ -146,7 +146,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             w.borrow = true;
             continue;
         }
-        if (i + 1 >= args.len) return usage(out);
+        if (i + 1 >= args.len) return badFlag(out, a);
         i += 1;
         const v = args[i];
         if (std.mem.eql(u8, a, "--kv")) {
@@ -154,7 +154,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         } else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
             w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out);
             ctx_set = true;
-        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return usage(out) else return usage(out);
+        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a) else return badFlag(out, a);
     }
     if (os.darwin and !ctx_set) w.ctx = 8192; // 1M tokens of KV do not fit beside the model in 16-24 GB
     try dry(io, gpa, w, vram, ram, gpu, out);
@@ -162,6 +162,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
+    try out.flush();
+    return 2;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    try out.print("zn plan: unknown flag '{s}'\n", .{flag});
     try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
     try out.flush();
     return 2;
@@ -189,6 +196,15 @@ test "plan arguments" {
     var w: std.Io.Writer = .fixed(&buf);
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
     try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));
+}
+
+test "plan: an unknown flag names the flag, shows usage, exits nonzero" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer);
+    try std.testing.expectEqual(@as(u8, 2), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn plan: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn plan ") != null);
 }
 
 test "the MTP head's draft vocabulary rows count in its VRAM (66 MiB for Qwen4's 32K)" {

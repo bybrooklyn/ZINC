@@ -200,7 +200,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.switch_ = false;
             continue;
         }
-        if (i + 1 >= args.len) return bad(out);
+        if (i + 1 >= args.len) return badFlag(out, a);
         const v = args[i + 1];
         i += 1;
         if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--work")) o.work = v else if (std.mem.eql(u8, a, "--budget-gib")) {
@@ -215,7 +215,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         } else if (std.mem.eql(u8, a, "--gen-tokens")) {
             o.gen_tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
             gen_set = true;
-        } else if (std.mem.eql(u8, a, "--text")) try texts.append(arena, v) else if (std.mem.eql(u8, a, "--seeds")) o.seeds = v else if (std.mem.eql(u8, a, "--kl-text")) o.kl_text = v else if (std.mem.eql(u8, a, "--status")) status_path = v else return bad(out);
+        } else if (std.mem.eql(u8, a, "--text")) try texts.append(arena, v) else if (std.mem.eql(u8, a, "--seeds")) o.seeds = v else if (std.mem.eql(u8, a, "--kl-text")) o.kl_text = v else if (std.mem.eql(u8, a, "--status")) status_path = v else return badFlag(out, a);
     }
     o.texts = texts.items;
     const cwd = std.Io.Dir.cwd();
@@ -277,6 +277,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "compile", flag, usage);
 }
 
 fn fail(out: *std.Io.Writer) !u8 {

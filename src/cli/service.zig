@@ -86,10 +86,16 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
             start = false;
             continue;
         }
-        if (i + 1 >= args.len) return bad;
+        if (i + 1 >= args.len) {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        }
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch return bad else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch return bad else return bad;
+        if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch return bad else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch return bad else {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        }
     }
     const cfg_home = if (libc.getenv("XDG_CONFIG_HOME")) |x| std.mem.span(x) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
     const dir = try std.fmt.allocPrint(a, "{s}/systemd/user", .{cfg_home});
@@ -118,8 +124,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         _ = systemctl(io, a, &.{ "status", "--no-pager", unit_name });
         try lingerHint(io, a, out);
     } else {
-        try out.writeAll(usage);
-        try out.flush();
+        _ = try @import("cli_io.zig").badFlag(out, "service", cmd, usage);
         return bad;
     }
     try out.flush();

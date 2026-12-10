@@ -23,11 +23,11 @@ fn run(init: std.process.Init) !u8 {
     const io = init.io;
 
     var out_buf: [4096]u8 = undefined;
-    var out_w: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
+    var out_w = zinc.cli_io.streaming_stdout(io, &out_buf);
     const stdout = &out_w.interface;
 
     var err_buf: [1024]u8 = undefined;
-    var err_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
+    var err_w = zinc.cli_io.streaming_stderr(io, &err_buf);
     const stderr = &err_w.interface;
 
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
@@ -116,7 +116,12 @@ fn run(init: std.process.Init) !u8 {
         var json = false;
         var bench = true;
         for (args[2..]) |a| {
-            if (std.mem.eql(u8, a, "--json")) json = true else if (std.mem.eql(u8, a, "--no-bench")) bench = false else return @backingInt(zinc.config.ExitCode.usage);
+            if (std.mem.eql(u8, a, "--json")) json = true else if (std.mem.eql(u8, a, "--no-bench")) bench = false else {
+                try stderr.print("zn preflight: unknown flag '{s}'\n", .{a});
+                try stderr.print("usage: zn preflight [--json] [--no-bench]\n", .{});
+                try stderr.flush();
+                return @backingInt(zinc.config.ExitCode.usage);
+            }
         }
         return @backingInt(try zinc.preflight.run(io, stdout, bench, json));
     }
@@ -147,6 +152,10 @@ fn run(init: std.process.Init) !u8 {
                 out_dir = args[i];
             } else if (std.mem.eql(u8, args[i], "--run")) {
                 run_now = true;
+            } else if (std.mem.startsWith(u8, args[i], "-")) {
+                try stderr.print("zn pull: unknown flag '{s}'\nusage: zn pull [--repo ID] [--out DIR] [--run]\n", .{args[i]});
+                try stderr.flush();
+                return @backingInt(zinc.config.ExitCode.usage);
             }
         }
         if (run_now) {
@@ -203,7 +212,16 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "qch-train")) return zinc.qch_train_cmd.run(io, init.gpa, arena, args[2..], stdout);
 
     if (std.mem.eql(u8, cmd, "inspect")) {
-        if (args.len < 3) return @backingInt(zinc.config.ExitCode.usage);
+        if (args.len < 3) {
+            try stderr.print("zn inspect: usage: zn inspect <pack.qpk>\n", .{});
+            try stderr.flush();
+            return @backingInt(zinc.config.ExitCode.usage);
+        }
+        if (std.mem.startsWith(u8, args[2], "-")) {
+            try stderr.print("zn inspect: unknown flag '{s}'\nusage: zn inspect <pack.qpk>\n", .{args[2]});
+            try stderr.flush();
+            return @backingInt(zinc.config.ExitCode.usage);
+        }
         zinc.qpk.inspect(io, arena, stdout, args[2]) catch |err| {
             try stderr.print("zn: invalid pack '{s}' ({s})\n", .{ args[2], @errorName(err) });
             try stderr.flush();

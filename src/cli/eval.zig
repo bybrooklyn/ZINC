@@ -101,11 +101,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (args.len > 0 and std.mem.eql(u8, args[0], "fetch")) return fetchCmd(io, a, args[1..], out);
     if (args.len > 0 and std.mem.eql(u8, args[0], "check")) return @import("eval_check.zig").run(io, a, args[1..], out);
     for (args) |x| if (std.mem.eql(u8, x, "--suite")) return @import("eval_bench.zig").run(io, a, args, out);
-    const o = parse(a, args) orelse {
-        try out.writeAll(usage);
-        try out.flush();
-        return 1;
-    };
+    const o = parse(a, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "eval", args, usage, &.{ "--quick", "--full", "--long", "--dry", "--compare", "--no-save", "--no-think", "--temp", "--key", "--local", "--serve", "--data", "--history", "--json", "--only", "--recall", "--port", "--seed", "--coding", "--tools", "--math", "--compaction", "--math-tokens", "--suite", "--model" });
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
     const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/{s}.jsonl", .{ dir, if (o.mode == .dry) "dry" else "history" });
@@ -301,4 +297,13 @@ test "eval: options" {
     try std.testing.expect(parse(a, &.{ "--port", "x" }) == null);
     try std.testing.expect(parse(a, &.{"--bogus"}) == null);
     try std.testing.expectEqual(@as(f32, 0.6), parse(a, &.{ "--temp", "0.6" }).?.temp);
+}
+
+test "eval: an unknown flag names the flag, shows usage, exits nonzero" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn eval: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn eval ") != null);
 }

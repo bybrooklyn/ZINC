@@ -10,7 +10,7 @@ const setup_web = @import("../server/setup_web.zig");
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var port: u16 = 8080;
     for (args, 0..) |a, i| {
-        if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) port = std.fmt.parseInt(u16, args[i + 1], 10) catch port;
+        if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) port = std.fmt.parseInt(u16, args[i + 1], 10) catch port else if (std.mem.startsWith(u8, a, "-")) return @import("cli_io.zig").badFlag(out, "setup --web", a, "usage: zn setup --web [--port N]\n");
     }
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data_dir = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });

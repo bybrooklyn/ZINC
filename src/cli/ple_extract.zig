@@ -48,9 +48,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             hot_max = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--format") or std.mem.eql(u8, a, "--codec")) {
             codec = if (std.mem.eql(u8, v, "bf16")) null else rowq.Codec.parse(v) orelse return bad(out);
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
-    if (i != args.len) return bad(out);
+    if (i != args.len) return badFlagFromArgs(out, args);
 
     // the checkpoint's own table: not load.model, which would point it at an extract
     var ckpt = load.open(io, gpa, dir) catch |e| blk: {
@@ -185,6 +185,14 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "ple-extract", flag, usage);
+}
+
+fn badFlagFromArgs(out: *std.Io.Writer, args: []const []const u8) !u8 {
+    return @import("cli_io.zig").badFlagFromArgs(out, "ple-extract", args, usage);
 }
 
 test {

@@ -40,7 +40,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         } else if (std.mem.eql(u8, s, "--from") and more) {
             i += 1;
             from = args[i];
-        } else if (std.mem.startsWith(u8, s, "--")) return usage(out) else try files.append(a, s);
+        } else if (std.mem.startsWith(u8, s, "--")) return badFlag(out, s) else try files.append(a, s);
     }
     switch (mode) {
         .none => return usage(out),
@@ -83,6 +83,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         },
     }
     return 0;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "bench xhot", flag, "usage: zn bench xhot --out P.zxh TRACE... | --check A B [--window N] | --gain B (--from A | --profile P)\n");
 }
 
 fn usage(out: *std.Io.Writer) !u8 {

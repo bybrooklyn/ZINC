@@ -76,11 +76,7 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
 }
 
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const o = parse(a, args) orelse {
-        try out.writeAll(usage);
-        try out.flush();
-        return 1;
-    };
+    const o = parse(a, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "eval", args, usage, &.{ "--suite", "--key", "--local", "--serve", "--only", "--data", "--baseline", "--save-baseline", "--json", "--port", "--limit", "--ruler", "--think", "--no-think" });
     const dir = try ev.evalsDir(io, a);
     const src = ev.findData(io, a, o.data);
     const m = man.load(io, a, try std.fs.path.join(a, &.{ src, "manifest.json" })) catch |e| {
@@ -182,4 +178,13 @@ test "eval bench: options" {
     try std.testing.expectEqual(@as(usize, 2), parse(a, &.{ "--suite", "dry" }).?.b.limit);
     try std.testing.expect(parse(a, &.{ "--suite", "huge" }) == null);
     try std.testing.expect(parse(a, &.{"--port"}) == null);
+}
+
+test "eval --suite: an unknown flag names the flag, shows usage, exits nonzero" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, &.{ "--suite", "dry", "--bogus" }, &out.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn eval: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn eval --suite ") != null);
 }

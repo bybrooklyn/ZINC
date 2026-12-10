@@ -14,6 +14,8 @@ const shutdown = @import("../sys/shutdown.zig");
 const think_level = @import("../tok/think_level.zig");
 const think_budget = @import("../engine/think_budget.zig");
 
+const usage = "usage: zn gen --model DIR --prompt TEXT [--max-tokens N] [--spec N] [--mtp FILE]\n";
+
 fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     return @as(f64, @floatFromInt(ns)) / 1e9;
@@ -78,8 +80,8 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             i += 1;
             continue;
         }
-        if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--drafter")) drafter_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(args[i + 1]) orelse return 1 else return 1;
+        if (i + 1 >= args.len) return @import("cli_io.zig").badFlag(out, "gen", args[i], usage);
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--drafter")) drafter_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else return @import("cli_io.zig").badFlag(out, "gen", args[i], usage);
         i += 2;
     }
     if (spec_n == 0) {
@@ -88,8 +90,8 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         drafter_path = null;
     }
     const mix_on = dflash_dir != null and std.c.getenv("ZINC_DFLASH_MIX") != null;
-    if (mtp_path != null and dflash_dir != null and !mix_on) return 1;
-    if (drafter_path != null and (mtp_path != null or dflash_dir != null)) return 1;
+    if (mtp_path != null and dflash_dir != null and !mix_on) return @import("cli_io.zig").badFlag(out, "gen", "--mtp", usage);
+    if (drafter_path != null and (mtp_path != null or dflash_dir != null)) return @import("cli_io.zig").badFlag(out, "gen", "--drafter", usage);
     const lookup_depth = spec_n orelse if (mix_on or (mtp_path == null and dflash_dir == null and drafter_path == null)) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
@@ -537,6 +539,16 @@ const c_env = struct { // namespaced: another test in this file declares its own
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 };
+
+test "gen: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const code = try run(testing.io, testing.allocator, &.{ "--model", "x", "--prompt", "hi", "-n", "160" }, &out.writer);
+    try testing.expectEqual(@as(u8, 1), code);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "zn gen: unknown flag '-n'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn gen ") != null);
+}
 
 test "gen: the tiny fixture dir generates tokens (tokenizer.json ships with it)" {
     const testing = std.testing;

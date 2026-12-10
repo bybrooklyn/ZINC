@@ -122,8 +122,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// restored when a prompt extends one (engine/conv_store.zig).
 /// A flag zn serve does not know, or one without its value or with a bad one: say which.
 fn badFlag(err: *std.Io.Writer, flag: []const u8, code: u8) u8 {
-    err.print("zn serve: unknown flag, or a missing or bad value: {s} (docs/16-cli-and-config.md)\n", .{flag}) catch {};
-    err.flush() catch {};
+    _ = @import("cli_io.zig").badFlag(err, "serve", flag, "usage: zn serve --model DIR [--port 8080] [--spec N] [--mtp FILE]\n") catch {};
     return code;
 }
 
@@ -740,4 +739,17 @@ test "the default UI directory follows the data directory" {
     try std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/.q4z/ui"));
     try tmp.dir.createDirPath(io, ".zinc");
     try std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/.zinc/ui"));
+}
+
+test "serve: an unknown flag names the flag, shows usage, exits nonzero" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var out: std.Io.Writer.Allocating = .init(ar.allocator());
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(ar.allocator());
+    defer err.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, ar.allocator(), &.{"--bogus"}, &out.writer, &err.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "zn serve: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "usage: zn serve ") != null);
 }

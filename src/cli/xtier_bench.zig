@@ -42,7 +42,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, a, "--trace")) trace_path = v else if (std.mem.eql(u8, a, "--tokens")) tokens = std.fmt.parseInt(usize, v, 10) catch return usage(out) else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) else if (std.mem.eql(u8, a, "--ram-free")) ram_free = placement.parseSize(v) else if (std.mem.eql(u8, a, "--ram")) {
             budget = rb.parse(v) orelse return usage(out);
             use_budget = true;
-        } else if (std.mem.eql(u8, a, "--recall")) recall = std.fmt.parseFloat(f64, v) catch return usage(out) else if (std.mem.eql(u8, a, "--seed")) seed = std.fmt.parseInt(u64, v, 10) catch return usage(out) else if (std.mem.eql(u8, a, "--xbytes")) xbytes = std.fmt.parseInt(u64, v, 10) catch return usage(out) else return usage(out);
+        } else if (std.mem.eql(u8, a, "--recall")) recall = std.fmt.parseFloat(f64, v) catch return usage(out) else if (std.mem.eql(u8, a, "--seed")) seed = std.fmt.parseInt(u64, v, 10) catch return usage(out) else if (std.mem.eql(u8, a, "--xbytes")) xbytes = std.fmt.parseInt(u64, v, 10) catch return usage(out) else return badFlag(out, a);
         if (std.mem.eql(u8, a, "--vram-free") and vram == null) return usage(out);
         if (std.mem.eql(u8, a, "--ram-free") and ram_free == null) return usage(out);
     }
@@ -75,6 +75,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 fn usage(out: *std.Io.Writer) !u8 {
     try out.writeAll("usage: zn bench xtier [--trace FILE | --gen [--tokens N]] [--vram-free 8G --ram-free 13G | --ram GB | --ram-auto] [--recall 0.72 --seed N --xbytes N]\n");
     return 2;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "bench xtier", flag, "usage: zn bench xtier [--trace FILE | --gen [--tokens N]] [--vram-free 8G --ram-free 13G | --ram GB | --ram-auto] [--recall 0.72 --seed N --xbytes N]\n");
 }
 
 test {

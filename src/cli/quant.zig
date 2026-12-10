@@ -54,7 +54,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             imatrix = v;
         } else if (std.mem.eql(u8, a, "--alloc")) {
             alloc = v;
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     if (i != argv.len or dir == null or (path == null) == (measure == null) or (alloc != null and !bitplane)) return bad(out);
 
@@ -135,6 +135,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "quant", flag, usage);
 }
 
 fn measureLayer(gpa: std.mem.Allocator, pool: *engine.Pool, model: *const engine.Model, li: usize, out: *std.Io.Writer) !u8 {

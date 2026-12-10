@@ -42,7 +42,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage(err));
         } else if (eq(u8, f, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return usage(err);
-        } else return usage(err);
+        } else return badFlag(err, f);
     }
     if (i != args.len or depth == 0 or depth > max_depth or limit < 3) return usage(err);
     const model_dir = dir orelse return usage(err);
@@ -141,6 +141,10 @@ fn usage(err: *std.Io.Writer) !u8 {
     try err.writeAll(usage_text);
     try err.flush();
     return 1;
+}
+
+fn badFlag(err: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(err, "mtp-accept", flag, usage_text);
 }
 
 test "mtp-accept on the tiny model: per-position rates" {

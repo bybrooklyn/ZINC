@@ -361,7 +361,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             var it = std.mem.splitScalar(u8, v, '-');
             xlayers[0] = std.fmt.parseInt(usize, it.first(), 10) catch return bad(out);
             xlayers[1] = 1 + (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     const topk_save = o.texts != null and o.save_topk != null;
     const topk_cmp = o.ref_topk != null;
@@ -370,8 +370,9 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const comparing = (o.ref != null and o.text == null and o.save == null and !topk_save and !topk_cmp) or (topk_cmp and !plain and !topk_save);
     if (tokens_given) dom.tokens = tokens;
     dom.batch = batch;
+    if (i != args.len) return badFlagFromArgs(out, args);
     if (dom.k == 0 or dom.window < 2) return bad(out);
-    if (i != args.len or o.model == null or saving == comparing or tokens < 2 + skip or batch == 0 or batch > 256) return bad(out);
+    if (o.model == null or saving == comparing or tokens < 2 + skip or batch == 0 or batch > 256) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
     load.ple_exact = saving; // a reference reads the exact PLE rows
@@ -515,6 +516,14 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "kld", flag, usage);
+}
+
+fn badFlagFromArgs(out: *std.Io.Writer, args: []const []const u8) !u8 {
+    return @import("cli_io.zig").badFlagFromArgs(out, "kld", args, usage);
 }
 
 fn fail(out: *std.Io.Writer) !u8 {

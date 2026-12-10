@@ -72,9 +72,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
             i += 1;
             experts = args[i];
         } else {
-            try out.writeAll("usage: zn doctor [--model DIR] [--experts FILE] [--deep]\n  --deep also loads the model to check the experts file was made from it\n");
-            try out.flush();
-            return @backingInt(config.ExitCode.usage);
+            return @import("cli_io.zig").badFlag(out, "doctor", args[i], "usage: zn doctor [--model DIR] [--experts FILE] [--deep]\n  --deep also loads the model to check the experts file was made from it\n");
         }
     }
     var r: Report = .{ .out = out, .color = libc.isatty(1) != 0 };

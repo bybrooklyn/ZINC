@@ -93,11 +93,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const o = parse(args) orelse {
-        try out.writeAll(usage);
-        try out.flush();
-        return 1;
-    };
+    const o = parse(args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "bench model", args, usage, &.{ "--compare", "--no-save", "--force", "--dry", "--model", "--experts", "--mtp", "--ref", "--history", "--json", "--gpu", "--max-load", "--threads", "--spec", "--repeats", "--long", "--decode", "--max-majflt", "--max-swap" });
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/perf/{s}.jsonl", .{ data, if (o.dry) "dry" else "history" });
@@ -239,4 +235,13 @@ test "arguments" {
     const o = parse(&.{ "--dry", "--compare", "--spec", "4" }).?;
     try std.testing.expect(o.dry and o.compare and o.gpu.mode == .off and o.long == 256 and o.spec == 4);
     try std.testing.expectEqual(@as(usize, 8192), parse(&.{}).?.long);
+}
+
+test "bench model: an unknown flag names the flag, shows usage, exits nonzero" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn bench model: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn bench model ") != null);
 }

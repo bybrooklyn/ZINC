@@ -356,11 +356,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const o = parse(args) orelse {
-        try err.writeAll(usage);
-        try err.flush();
-        return @backingInt(config.ExitCode.usage);
-    };
+    const o = parse(args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(err, "bench --share", args, usage, &.{ "--dry", "--model", "--experts", "--mtp", "--gpu", "--threads", "--spec" });
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const model_dir = try modelDirOf(io, a, home, &o);
     if (!dirExists(io, model_dir)) {
@@ -615,4 +611,16 @@ test "share median and isa labels" {
     try testing.expectEqualStrings("scalar/other", isaLabel(.{ .avx512 = false, .avx2 = false }));
     try testing.expect(parse(&.{"--bogus"}) == null);
     try testing.expect(parse(&.{ "--model", "/x", "--spec", "0" }).?.spec.? == 0);
+}
+
+test "bench --share: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const code = try run(testing.io, testing.allocator, &.{"--bogus"}, &out.writer, &err.writer);
+    try testing.expectEqual(@as(u8, 1), code);
+    try testing.expect(std.mem.indexOf(u8, err.written(), "zn bench --share: unknown flag '--bogus'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, err.written(), "usage: zn bench --share ") != null);
 }

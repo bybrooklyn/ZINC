@@ -48,7 +48,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         } else if (std.mem.eql(u8, a, "--down")) {
             o.down = kinds(arena, v) catch return bad(out);
             o.cacheable_only = false;
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     if (errors == null or budget == null or (sens_path != null and base_kl != null)) return bad(out);
     // a usize of bytes: not negative, NaN, infinite or past 2^64
@@ -176,6 +176,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     return 1;
 }
 
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "alloc", flag, usage);
+}
+
 fn fail(out: *std.Io.Writer) !u8 {
     try out.flush();
     return 4;
@@ -183,4 +187,16 @@ fn fail(out: *std.Io.Writer) !u8 {
 
 test {
     _ = @import("alloc_test.zig");
+}
+
+test "alloc: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var out: std.Io.Writer.Allocating = .init(ar.allocator());
+    defer out.deinit();
+    const code = try run(testing.io, testing.allocator, ar.allocator(), &.{ "--bogus", "1" }, &out.writer);
+    try testing.expectEqual(@as(u8, 1), code);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "zn alloc: unknown flag '--bogus'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn alloc ") != null);
 }

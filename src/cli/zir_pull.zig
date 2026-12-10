@@ -72,12 +72,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--no-vision")) o.no_vision = true else if (std.mem.eql(u8, a, "--no-mtp")) o.no_mtp = true else if (std.mem.eql(u8, a, "--allow-unsigned")) o.allow_unsigned = true else if (!std.mem.startsWith(u8, a, "--")) repo = a else {
-            if (i + 1 >= args.len) return bad(out);
+            if (i + 1 >= args.len) return badFlag(out, a);
             i += 1;
             const v = args[i];
             if (std.mem.eql(u8, a, "--revision")) rev = v else if (std.mem.eql(u8, a, "--from")) from = v else if (std.mem.eql(u8, a, "--out")) o.dest = v else if (std.mem.eql(u8, a, "--variant")) o.variant = v else if (std.mem.eql(u8, a, "--jobs")) {
                 o.jobs = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return bad(out), 1, 16);
-            } else return bad(out);
+            } else return badFlag(out, a);
         }
     }
     if (from) |d| o.source = .{ .dir = d } else {
@@ -106,6 +106,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return @backingInt(config.ExitCode.usage);
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "pull", flag, usage);
 }
 
 test "pull arguments: package or raw checkpoint" {

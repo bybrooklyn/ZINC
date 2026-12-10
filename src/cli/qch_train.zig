@@ -82,7 +82,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             if (std.mem.eql(u8, v, "silu")) o.act = true else if (std.mem.eql(u8, v, "linear")) o.act = false else return bad(out);
         } else if (std.mem.eql(u8, a, "--gpu")) {
             o.gpu = gpu_opt.Spec.parse(v) orelse return bad(out);
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     if (i != args.len or o.model == null or o.experts == null or o.teacher == null or o.rank == 0 or o.k == 0 or o.k > 256 or o.f.epochs == 0 or o.f.epochs > 64) return bad(out);
     const dst = o.out orelse try std.fmt.allocPrint(arena, "{s}.qch", .{o.experts.?});
@@ -267,6 +267,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "qch-train", flag, usage);
 }
 
 fn fail(out: *std.Io.Writer) !u8 {
