@@ -20,6 +20,8 @@ pub const Remote = struct {
     model_path: []const u8 = "",
     slots: usize = 0,
     last: turn.Stats = .{},
+    /// Opt in to Zinc's tools (zinc_tools); off once the server's context proved too small for them.
+    tools: bool = true,
     /// the server's message for the last failed reply
     err_buf: [256]u8 = undefined,
     err_msg: []const u8 = "",
@@ -73,13 +75,24 @@ pub const Remote = struct {
         // max_tokens counts the thinking too: the answer's budget plus the thinking's
         const last = convo.last();
         const think = think_level.budget(convo.think, if (last) |m| m.content else "") orelse 0;
-        try w.print("{{\"stream\":true,\"zinc_tools\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.answer() + think });
+        try w.print("{{\"stream\":true,{s}\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.answer() + think });
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
         try w.writeAll(std.mem.trimStart(u8, c[1..], " \n"));
         return out.toOwnedSlice();
     }
 
+    /// One turn. A server whose context cannot hold Zinc's tool prompt refuses the opt-in
+    /// turn with the context-limit error: say so once and chat without the tools.
     pub fn reply(r: *Remote, convo: *const Convo, sink: turn.Sink) !turn.Reply {
+        return r.replyOnce(convo, sink) catch |e| {
+            if (e != error.Server or !r.tools or std.mem.indexOf(u8, r.err_msg, "context limit") == null) return e;
+            r.tools = false;
+            std.debug.print("zn: this server's context ({d} tokens) cannot hold Zinc's tool prompt: chatting without tools (start the server with a larger --ctx, 16384 or more, to use them)\n", .{r.n_ctx});
+            return r.replyOnce(convo, sink);
+        };
+    }
+
+    fn replyOnce(r: *Remote, convo: *const Convo, sink: turn.Sink) !turn.Reply {
         var arena_state = std.heap.ArenaAllocator.init(r.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -241,6 +254,12 @@ test "the request carries the settings and the conversation" {
     try std.testing.expectEqual(@as(i64, 5), v.object.get("top_k").?.integer);
     try std.testing.expectEqualStrings("hi", v.object.get("messages").?.array.items[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("Bad", errorText(a, "{\"error\":{\"message\":\"Bad\"}}").?);
+    // the opt-in is on by default and off once the context proved too small for it
+    try std.testing.expect(v.object.get("zinc_tools").?.bool);
+    r.tools = false;
+    const b3 = try r.body(a, &c);
+    const v3 = try std.json.parseFromSliceLeaky(std.json.Value, a, b3, .{});
+    try std.testing.expect(v3.object.get("zinc_tools") == null and v3.object.get("stream").?.bool);
 }
 
 test "a stream that drops before [DONE] is an error" {

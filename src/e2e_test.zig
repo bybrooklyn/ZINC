@@ -51,6 +51,10 @@ fn modelDir(io: std.Io, a: std.mem.Allocator, root: []const u8) ![]const u8 {
 
 /// `zn serve` on the tiny model, up and answering /health.
 fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
+    return startCtx(io, a, root, "16384");
+}
+
+fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: []const u8) !Server {
     const dir = try modelDir(io, a, root);
     const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
     try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zinc", .{home}));
@@ -63,7 +67,7 @@ fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
     const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
     defer log.close(io);
     const child = try std.process.spawn(io, .{
-        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "16384", "--sessions", "2" },
+        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", ctx, "--sessions", "2" },
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .{ .file = log },
@@ -306,4 +310,30 @@ test "POST /zinc/admin/restart stops gracefully and comes back in the same proce
     }
     const h = zinc.running.probe(a, s.port).?;
     try t.expectEqual(s.child.id.?, @as(std.c.pid_t, @intCast(h.get("pid").?.integer)));
+}
+
+test "zn chat on a small-context server: the tool prompt does not fit, it chats without tools and says so" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var s = try startCtx(io, a, root, "2048"); // Zinc's prompt and tools are far over 2048 byte tokens
+    defer s.child.kill(io);
+    var r = try zinc.chat_remote.Remote.init(t.allocator, a, s.port, null);
+    try t.expectEqual(@as(usize, 2048), r.n_ctx);
+    r.max_tokens = 6;
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var c = zinc.chat_repl.Chat.init(t.allocator, io, .{ .remote = &r }, &out.writer, false);
+    defer c.deinit();
+    try t.expect(try c.line("/think off"));
+    try t.expect(try c.line("/temp 0"));
+    try t.expect(try c.line("hello there"));
+    try t.expect(!r.tools); // fell back
+    try t.expect(r.last.tokens > 0 and r.last.prompt > 0);
+    try t.expect(std.mem.indexOf(u8, out.written(), "error") == null);
 }
