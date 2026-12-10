@@ -1,4 +1,5 @@
 pub const config = @import("config.zig");
+pub const build_info = @import("build_info"); // version and commit, set by build.zig
 pub const shutdown = @import("sys/shutdown.zig");
 pub const child = @import("sys/child.zig");
 pub const cgroup = @import("sys/cgroup.zig");

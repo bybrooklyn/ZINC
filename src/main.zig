@@ -35,6 +35,11 @@ fn run(init: std.process.Init) !u8 {
         try zinc.ctl.commands(io, arena, home, stdout);
         return 0;
     }
+    if (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "-V") or std.mem.eql(u8, args[1], "version")) {
+        try stdout.print("zn {s} ({s})\n", .{ zinc.build_info.version, zinc.build_info.commit });
+        try stdout.flush();
+        return 0;
+    }
     if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "help")) {
         try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | expert-ladder | alloc | sensitivity | gate | calib | calib-gen | compile | mtp-accept | mtp-tune | qch-train | claude | codex | pi [--persist] | hermes | opencode | status | stop | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf | eval [--quick] | metal-check [--bench]>\n", .{});
         try stderr.writeAll("gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.\n");

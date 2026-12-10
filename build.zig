@@ -28,6 +28,7 @@ pub fn build(b: *std.Build) void {
         else => "unknown",
     };
     opts.addOption([]const u8, "commit", commit);
+    opts.addOption([]const u8, "version", @import("build.zig.zon").version); // `zn --version`
     lib.addOptions("build_info", opts);
     lib.addIncludePath(b.path("src"));
     if (target.result.os.tag == .windows) {
