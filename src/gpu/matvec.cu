@@ -332,6 +332,21 @@ extern "C" __global__ void k_group_rms(const float *x, const float *w, float *ou
     for (unsigned i = threadIdx.x; i < group; i += blockDim.x) out[(size_t)blockIdx.x * group + i] = g[i] * inv * ww[i];
 }
 
+// out = x * w / rms(x) for the whole of x: the MTP head's chained draft norm. The sum of
+// squares is one thread's in index order, and every operation is rounded, as Zig's
+// math.rmsNorm (Zig does not fuse; the intrinsics keep nvcc from contracting).
+extern "C" __global__ void k_rms_w(const float *x, const float *w, float *out, unsigned n, float eps) {
+    __shared__ float inv;
+    if (threadIdx.x == 0) {
+        float ss = 0.f;
+        for (unsigned i = 0; i < n; i++) ss = __fadd_rn(ss, __fmul_rn(x[i], x[i]));
+        inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(ss, (float)n), eps)));
+    }
+    __syncthreads();
+    const float iv = inv;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) out[i] = __fmul_rn(__fmul_rn(x[i], iv), w[i]);
+}
+
 extern "C" __global__ void k_rank_act(float *r, unsigned n, float inv_hc) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) r[i] = siluf(r[i] * inv_hc);
