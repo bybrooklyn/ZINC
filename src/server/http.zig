@@ -762,6 +762,15 @@ fn paramError(root: ?std.json.ObjectMap) ?anyerror {
     return null;
 }
 
+/// Sampling for one request by turn mode (turn_mode.zig): harness turns fill
+/// unset fields from generation_config over the Qwen mode defaults; API turns
+/// keep the client's fields over the neutral base (effectiveClient), and only a
+/// client that sent nothing gets default_sample over the mode defaults.
+pub fn applySample(p: sampler.SampleParams, default_sample: sampler.SampleParams, thinking: bool, tools_present: bool, feats: turn_mode.Features) sampler.SampleParams {
+    const mode_defaults = sampler.modelDefaults(thinking, tools_present);
+    return if (feats.zinc_defaults) sampler.effectiveOver(p, sampler.effectiveOver(default_sample, mode_defaults)) else sampler.effectiveClient(p, sampler.effectiveOver(default_sample, mode_defaults));
+}
+
 pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
     // fields a client sends win verbatim; the rest start from the server defaults.
     // Given-tracking (SamplerParams.given) records only what THIS client sent (the
@@ -1341,6 +1350,9 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
 }
 
 fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t) !Response {
+    var t_arena = std.heap.ArenaAllocator.init(alloc);
+    defer t_arena.deinit();
+    const feats = turn_mode.features(turn_mode.classify(t_arena.allocator(), req));
     switch (verdict(cfg, req, fd)) {
         .ok => {},
         .forbidden => return .{
@@ -1499,7 +1511,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             thinking = prompt.thinking;
             // /v1: a client sending any sampling field gets no injected defaults;
             // one sending none gets default_sample over the mode defaults
-            gp.sample = sampler.effectiveClient(gp.sample, sampler.effectiveOver(cfg.default_sample, sampler.modelDefaults(prompt.thinking, request_tools != null)));
+            gp.sample = applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats);
             var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
             if (try ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
@@ -2385,6 +2397,10 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     // The plain /v1 path renders the client's body as sent: no Zinc prompt, no runtime block.
     const api = chatApi(req_in);
     const req = req_in;
+    var t_arena = std.heap.ArenaAllocator.init(alloc);
+    defer t_arena.deinit();
+    const turn = turn_mode.classify(t_arena.allocator(), req);
+    const feats = turn_mode.features(turn);
     if (api == .openai) if (badParams(alloc, req)) |e| return reportChatFailure(fd, .openai, e, false, null);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wants(alloc, cfg, req, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
@@ -2447,7 +2463,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         }
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-        gp.sample = sampler.effectiveClient(gp.sample, sampler.effectiveOver(cfg.default_sample, sampler.modelDefaults(prompt.thinking, request_tools != null)));
+        gp.sample = applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats);
         if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
@@ -3221,16 +3237,24 @@ test "sampling settings do not carry over between requests" {
     try std.testing.expectEqual(@as(usize, 32000), c.max_tokens);
     try std.testing.expectEqual(@as(f32, 0.7), c.sample.temperature);
     try std.testing.expectEqual(@as(u32, 0), c.sample.given);
-    // /v1 rule: any sampling field sent -> no injected penalties/mode defaults
+    // /v1 rule through the real call site (applySample): any sampling field sent
+    // -> no injected penalties/mode defaults; none sent -> default_sample over modes
     const d0 = parseGenParams(alloc, "{\"temperature\":0.3}", 256, defaults);
-    const d = sampler.effectiveClient(d0.sample, sampler.effectiveOver(defaults, sampler.modelDefaults(true, false)));
+    const d = applySample(d0.sample, defaults, true, false, turn_mode.features(.{ .mode = .api }));
     try std.testing.expectEqual(@as(f32, 0.3), d.temperature);
+    try std.testing.expectEqual(@as(f32, 1.0), d.top_p); // neutral base, not injected 0.95
     try std.testing.expectEqual(@as(f32, 0), d.presence_penalty);
-    // none sent -> default_sample over the mode defaults
     const e0 = parseGenParams(alloc, "{}", 256, defaults);
-    const e = sampler.effectiveClient(e0.sample, sampler.effectiveOver(defaults, sampler.modelDefaults(true, false)));
+    const e = applySample(e0.sample, defaults, true, false, turn_mode.features(.{ .mode = .api }));
     try std.testing.expectEqual(@as(f32, 0.7), e.temperature); // default_sample wins
     try std.testing.expectEqual(@as(f32, 1.5), e.presence_penalty); // mode default
+    // harness turn through the same call site: unset fields fill from generation_config
+    // over the mode defaults, presence 0 with tools — even though the client sent a field
+    const h0 = parseGenParams(alloc, "{\"temperature\":0.3}", 256, defaults);
+    const h = applySample(h0.sample, defaults, false, true, turn_mode.features(.{ .mode = .harness }));
+    try std.testing.expectEqual(@as(f32, 0.3), h.temperature);
+    try std.testing.expectEqual(@as(f32, 0), h.presence_penalty);
+    try std.testing.expectEqual(@as(u32, 20), h.top_k);
 }
 
 test "--api-key: a remote peer needs the key as Bearer or x-api-key, on every route" {

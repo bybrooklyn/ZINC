@@ -477,8 +477,13 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             try steps.append(a, step);
             try sink.send(.{ .step = step });
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
-            const doom = !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
-            if (doom) doom_streak += 1 else {
+            // answer-now cancels must not count toward the doom streak (they never ran)
+            const doom = !finishing and !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
+            if (finishing) {
+                doom_name = p.name;
+                doom_args = p.arguments;
+                doom_streak = 0;
+            } else if (doom) doom_streak += 1 else {
                 doom_name = p.name;
                 doom_args = p.arguments;
                 doom_streak = @intFromBool(!s.step.ok);

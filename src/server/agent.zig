@@ -75,6 +75,13 @@ pub fn thinkOptIn(alloc: std.mem.Allocator, req: []const u8) bool {
     return turn_mode.classify(arena.allocator(), req).think_auto;
 }
 
+/// This request's turn mode (turn_mode.zig), for chatTurn's gating.
+pub fn modeOf(alloc: std.mem.Allocator, req: []const u8) turn_mode.Mode {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    return turn_mode.classify(arena.allocator(), req).mode;
+}
+
 /// Built-ins a `search_only` opt-in may add: web search and fetch only.
 fn webOnlyTool(name: []const u8) bool {
     return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "fetch_url");
@@ -109,7 +116,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     if (root_v != .object) return error.InvalidRequest;
     var root = root_v.object;
     const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
-    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness, .doom_guard = true };
+    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness, .doom_guard = turn_mode.features(.{ .mode = req.mode }).repeat_guard };
     var list: []Value = undefined;
     if (req.api == .openai) {
         // harness only: an API turn renders exactly what the client sent (no prefetch)
@@ -150,13 +157,14 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var vis = try http.withImages(alloc, cfg, tok, &prompt);
     defer if (vis) |*v| v.deinit(alloc);
     var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
-    // agent turns (harness): model defaults with presence 0 (tools present), under
-    // the server's generation_config defaults; a client field still wins via given
-    gp.sample = sampler.effectiveOver(gp.sample, sampler.effectiveOver(cfg.default_sample, sampler.modelDefaults(prompt.thinking, true)));
+    // sampling by turn mode: harness fills unset fields from generation_config over
+    // the Qwen defaults (presence 0 with tools); an API turn keeps the client's own.
+    const feats = turn_mode.features(.{ .mode = req.mode, .tools = req.tools_opt });
+    gp.sample = http.applySample(gp.sample, cfg.default_sample, prompt.thinking, true, feats);
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
-    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto } };
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto }, .harness = feats.repeat_guard };
     defer gen.releaseHeld();
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
@@ -233,6 +241,7 @@ const Gen = struct {
     head_tools: usize = 0,
     thinking: bool,
     seed: u64,
+    harness: bool = false,
     n: u64 = 0,
     fit: ?usize = null, // the fit count of a refused step (Session.last_fit)
     // streaming prefill (loop.Prefiller, harness turns only): serial mode
@@ -523,6 +532,9 @@ const Gen = struct {
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
+        // harness turns only (turn_mode): the repeat guard may end a looping reply
+        lm.guard_repeat = g.harness;
+        defer lm.guard_repeat = false;
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| {
             g.fit = lm.last_fit;
             http.noteFrontFit(lm.last_fit);
@@ -598,9 +610,10 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     // streamed turn must show tool_approval events, else a manual-mode call can never
     // be approved (Out.sink can_ask checks the same flag).
     const opt = optIn(alloc, req);
+    const mode = modeOf(alloc, req);
     var out: Out = .{ .zinc_events = opt == .all, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
     // headers go out with the first event: a request refused before that gets its 4xx
-    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = opt, .think_auto = thinkOptIn(alloc, req) }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers, http.frontFit());
+    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = opt, .mode = mode, .think_auto = thinkOptIn(alloc, req) }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers, http.frontFit());
     defer o.deinit();
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
 }

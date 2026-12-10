@@ -30,9 +30,14 @@ pub fn writeAll(fd: libc.fd_t, bytes: []const u8) !void {
 
 /// Send one request; the reply is read from fd.
 pub fn send(a: std.mem.Allocator, fd: libc.fd_t, method: []const u8, port: u16, path: []const u8, key: ?[]const u8, body: []const u8) !void {
+    try sendHead(a, fd, method, port, path, key, "", body);
+}
+
+/// Send one request with extra headers (e.g. `X-Zinc-Mode: harness`); reply read from fd.
+pub fn sendHead(a: std.mem.Allocator, fd: libc.fd_t, method: []const u8, port: u16, path: []const u8, key: ?[]const u8, extra: []const u8, body: []const u8) !void {
     var auth_buf: [600]u8 = undefined;
     const auth = if (key) |k| std.fmt.bufPrint(&auth_buf, "Authorization: Bearer {s}\r\n", .{k}) catch "" else "";
-    const head = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ method, path, port, auth, body.len });
+    const head = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ method, path, port, auth, extra, body.len });
     defer a.free(head);
     try writeAll(fd, head);
     try writeAll(fd, body);

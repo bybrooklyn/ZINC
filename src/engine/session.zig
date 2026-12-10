@@ -621,15 +621,17 @@ pub const Session = struct {
                 return n;
             }
         }
-        // Outer call: a fresh Counts for this reply, restored to the previous value
-        // (think_budget's second leg sees the first leg's through self.counts, by
-        // pointer — never copied, never deinit'd here). The guard-owned nested call
-        // re-enters with self.counts still null and installs its own fresh map.
-        const prev_counts = self.counts;
-        defer self.counts = prev_counts;
+        // Outer call: counts carry across think_budget's two legs by pointer: if a
+        // previous map is held (the first leg), keep using it; else install a fresh
+        // one for this reply and restore the previous value (null) on the way out.
+        // The guard-owned nested call re-enters with self.counts still null.
         var fresh: sampler.Counts = .{};
-        defer fresh.deinit(self.gpa);
-        self.counts = &fresh;
+        const install = self.counts == null;
+        if (install) self.counts = &fresh;
+        defer if (install) {
+            self.counts = null;
+            fresh.deinit(self.gpa);
+        };
         return try self.streamGenerate(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
     }
 
@@ -731,7 +733,7 @@ pub const Session = struct {
         };
         if (options) |o| {
             if (self.st.trace == null and self.st.calib == null and budget > 1) {
-                const n = try self.generateSpeculative(alloc, logits, budget, stop_id, params, o, ctx, on_token);
+                const n = try self.generateSpeculative(alloc, @constCast(logits), budget, stop_id, params, o, ctx, on_token);
                 self.truncated = n >= budget and !self.looping;
                 return n;
             }
@@ -747,10 +749,14 @@ pub const Session = struct {
         while (produced < budget) {
             const sample_start = self.st.decodeNow();
             const index = if (next_id) |id| id else blk: {
+                // greedy with penalties: argmaxPenalised over the row (never the
+                // raw argmax, and never a device argmax that ignores penalties)
+                if (params.temperature <= 0 and params.hasPenalties()) break :blk sampler.argmaxPenalised(logits, params, self.counts);
                 // save only the touched ids: no full-row copy per token
-                const saved = try sampler.penaliseRow(alloc, @constCast(logits), params, self.counts);
+                const mut: []f32 = @constCast(logits);
+                const saved = try sampler.penaliseRow(alloc, mut, params, self.counts);
                 const picked = try sampler.samplePenalised(alloc, logits, params, self.prng.random());
-                sampler.restoreRow(@constCast(logits), saved);
+                sampler.restoreRow(mut, saved);
                 if (saved.len > 0) alloc.free(saved);
                 break :blk picked;
             };
@@ -819,15 +825,12 @@ pub const Session = struct {
         return token == self.model.cfg.eos_token_id or token == stop_id;
     }
 
-    /// The first sample after the prompt, masked by the constraint if any.
-    fn sampleFirst(self: *Session, alloc: std.mem.Allocator, logits: []const f32, params: sampler.SampleParams, stop_id: ?u32) !u32 {
+    /// The first sample after the prompt, masked by the constraint if any. Takes a
+    /// mutable row: penalties apply in place and are restored by sampleC; without
+    /// penalties nothing is written (sampleC is a pass-through).
+    fn sampleFirst(self: *Session, alloc: std.mem.Allocator, logits: []f32, params: sampler.SampleParams, stop_id: ?u32) !u32 {
         const c = self.constraint orelse {
-            const saved = try sampler.penaliseRow(alloc, @constCast(logits), params, self.counts);
-            defer {
-                sampler.restoreRow(@constCast(logits), saved);
-                if (saved.len > 0) alloc.free(saved);
-            }
-            const index = try sampler.samplePenalised(alloc, logits, params, self.prng.random());
+            const index = try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
             const id = if (self.output) |o| o.ids[index] else index;
             if (self.counts) |ct| try ct.add(self.gpa, id);
             return id;
@@ -843,7 +846,7 @@ pub const Session = struct {
         return id;
     }
 
-    fn sampleVerified(self: *Session, alloc: std.mem.Allocator, full: []const f32, params: sampler.SampleParams, draft: ?u32) !u32 {
+    fn sampleVerified(self: *Session, alloc: std.mem.Allocator, full: []f32, params: sampler.SampleParams, draft: ?u32) !u32 {
         if (self.output) |o| {
             for (o.ids, o.logits) |id, *logit| logit.* = full[id];
             const index = if (draft) |id| std.sort.binarySearch(u32, o.ids, id, struct {
@@ -855,18 +858,13 @@ pub const Session = struct {
             return o.ids[try sampler.verifyIds(alloc, o.logits, o.ids, params, self.counts, compact_draft, self.prng.random())];
         }
         // speculative rows live in a scratch buffer the caller owns: penalise in place
-        const saved = try sampler.penaliseRow(alloc, @constCast(full), params, self.counts);
-        defer {
-            sampler.restoreRow(@constCast(full), saved);
-            if (saved.len > 0) alloc.free(saved);
-        }
-        return sampler.verifyPenalised(alloc, full, params, draft, self.prng.random());
+        return sampler.verifyC(alloc, full, params, self.counts, draft, self.prng.random());
     }
 
     fn generateSpeculative(
         self: *Session,
         alloc: std.mem.Allocator,
-        first_logits: []const f32,
+        first_logits: []f32,
         budget: usize,
         stop_id: ?u32,
         params: sampler.SampleParams,
@@ -1128,7 +1126,7 @@ pub const Session = struct {
     /// by nobody once the conditions below hold. ZINC_HOST_ARGMAX=1, and a logit
     /// dump, keep the full row. Read once per generation, as ZINC_HOST_VERIFY is.
     fn greedyStep(self: *const Session, params: sampler.SampleParams) bool {
-        return params.temperature <= 0 and self.constraint == null and self.output == null and self.st.trace == null and self.st.calib == null and std.c.getenv("ZINC_HOST_ARGMAX") == null and std.c.getenv("ZINC_LOGITS_OUT") == null;
+        return params.temperature <= 0 and !params.hasPenalties() and self.constraint == null and self.output == null and self.st.trace == null and self.st.calib == null and std.c.getenv("ZINC_HOST_ARGMAX") == null and std.c.getenv("ZINC_LOGITS_OUT") == null;
     }
 
     /// walk, where ids (if set) are the rows' argmaxes (what greedy sampling picks).
@@ -1530,9 +1528,9 @@ test "Session: a strong presence penalty changes greedy output; off matches argm
     const on = try penalised.generate(gpa, &prompt, 24, null, .{ .temperature = 0, .presence_penalty = 100 });
     defer gpa.free(on);
     try testing.expect(!std.mem.eql(u32, off, on));
-    // first token identical (no counts yet); from the second token a seen token is penalised
+    // first token identical (no counts yet); penalised tokens never repeat that one
     try testing.expectEqual(off[0], on[0]);
-    for (on[1..]) |t| try testing.expect(t != off[0]);
+    try std.testing.expect(std.mem.indexOfScalar(u32, on[1..], off[0]) == null);
 }
 
 test "Session: greedy output is the argmax chain, and an extended prompt reuses state" {

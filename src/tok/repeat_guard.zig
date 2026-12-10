@@ -36,10 +36,13 @@ pub const Guard = struct {
         const h = hash(g.span.items[g.span.items.len - g.n ..]);
         if (g.grams.get(h)) |_| {
             // count occurrences of this gram in the recent span
+            const tail = g.span.items[g.span.items.len - g.n ..];
             var seen: usize = 0;
             var i: usize = 0;
             while (i + g.n <= g.span.items.len) : (i += 1) {
-                if (hash(g.span.items[i..][0..g.n]) == h) seen += 1;
+                // compare the token windows themselves, not only hashes: a hash
+                // collision must not cut repetitive-but-distinct code/JSON
+                if (std.mem.eql(u32, g.span.items[i..][0..g.n], tail)) seen += 1;
             }
             if (seen >= 3) return true;
         } else try g.grams.put(alloc, h, {});
@@ -49,7 +52,7 @@ pub const Guard = struct {
     fn hash(gram: []const u32) u64 {
         var h: u64 = 0x9e3779b97f4a7c15;
         for (gram) |t| {
-            h ^= @as(u64, t) +% 0x9e3779b97f4a7c15 +% (h <<| 6) +% (h >> 2);
+            h ^= @as(u64, t) +% 0x9e3779b97f4a7c15 +% (h << 6) +% (h >> 2);
         }
         return h;
     }
@@ -101,6 +104,18 @@ test "span repeats three times trip the guard; ordinary text does not" {
     hit = false;
     for ([_]u32{ 5, 6, 7, 8, 9, 10, 11, 12, 5, 6, 7, 13 }) |t| hit = try g2.feed(a, t);
     try std.testing.expect(!hit);
+}
+
+test "hash is wrapping shift, not saturating: same windows still match, distinct windows do not collide by saturation" {
+    // a saturating <<| would collapse large hashes; the guard must still find the
+    // true token-window repeats (compared as tokens, not hashes) and skip others
+    const a = std.testing.allocator;
+    var g = try Guard.init(a, 4);
+    defer g.deinit(a);
+    const seq = [_]u32{ 0xffffffff, 0xfffffffe, 0xfffffffd, 0x12345678, 0xffffffff, 0xfffffffe, 0xfffffffd, 0x12345678, 0xffffffff, 0xfffffffe, 0xfffffffd, 0x12345678 };
+    var hit = false;
+    for (seq) |t| hit = try g.feed(a, t);
+    try std.testing.expect(hit);
 }
 
 test "a paragraph restated three times is caught; distinct text is not" {

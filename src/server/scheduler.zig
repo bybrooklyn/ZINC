@@ -10,6 +10,7 @@ const batch = @import("../engine/batch.zig");
 const BatchDev = @import("../engine/batch_dev.zig").BatchDev;
 const PrefixCache = @import("../engine/prefix_cache.zig").Cache;
 const sampler = @import("../tok/sampler.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const ttft = @import("../engine/ttft.zig");
 const Slots = @import("slots.zig").Slots;
 const lane = @import("lane.zig");
@@ -572,7 +573,18 @@ pub const Scheduler = struct {
 
     /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
     /// history is what the client was given and its next turn reuses it.
+    /// Harness turns (t.guard_repeat): the repeat guard is installed here, since the
+    /// scheduler path hands off before Session.installs its own (lane.zig).
     pub fn emitWatched(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) return s.emit(t, tok);
+        if (t.guard_repeat) {
+            if (t.guard == null) t.guard = repeat_guard.Guard.init(s.gpa, 0) catch null;
+            if (t.guard) |*g| if (g.feed(s.gpa, tok) catch false) {
+                t.looping = true;
+                s.finish(t);
+                return false; // the looping token is not handed over
+            };
+        }
         if (!s.emit(t, tok)) return false;
         const hit = t.watch.hit(s.gpa, tok) catch |e| {
             s.fail(t, e);
@@ -800,6 +812,7 @@ pub const Scheduler = struct {
         pd.dropSel(&s.sessionOf(t.slot).st);
         pd.releaseLong(&s.sessionOf(t.slot).st);
         t.counts.deinit(s.gpa);
+        if (t.guard) |*g| g.deinit(s.gpa);
         for (s.active.items, 0..) |x, i| if (x == t) {
             _ = s.active.orderedRemove(i);
             break;

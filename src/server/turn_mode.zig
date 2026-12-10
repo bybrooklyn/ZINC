@@ -29,11 +29,15 @@ pub const Features = struct {
     read_ahead_drafts: bool,
     auto_compaction: bool,
     auto_thinking: bool,
+    /// Repetition doom guard (failure loop) and looping-reply guard.
+    repeat_guard: bool,
+    /// Zinc's Qwen sampling defaults fill unset fields.
+    zinc_defaults: bool,
 };
 
 pub fn features(t: Turn) Features {
     return switch (t.mode) {
-        .harness => .{ .zinc_prompt = true, .runtime_block = true, .builtin_tools = true, .tool_guard = true, .prefetch_urls = true, .read_ahead_drafts = true, .auto_compaction = true, .auto_thinking = true },
+        .harness => .{ .zinc_prompt = true, .runtime_block = true, .builtin_tools = true, .tool_guard = true, .prefetch_urls = true, .read_ahead_drafts = true, .auto_compaction = true, .auto_thinking = true, .repeat_guard = true, .zinc_defaults = true },
         .api => .{
             .zinc_prompt = false,
             .runtime_block = false,
@@ -43,6 +47,8 @@ pub fn features(t: Turn) Features {
             .read_ahead_drafts = false,
             .auto_compaction = false,
             .auto_thinking = t.think_auto,
+            .repeat_guard = false,
+            .zinc_defaults = false,
         },
     };
 }
@@ -67,6 +73,7 @@ pub fn classify(a: std.mem.Allocator, req: []const u8) Turn {
         break :blk null;
     };
     if (api == null) return .{};
+    if (headerMode(req)) return .{ .mode = .harness, .tools = apiTools(a, req), .api = api, .think_auto = thinkAuto(req) };
     return .{ .mode = .api, .tools = apiTools(a, req), .api = api, .think_auto = thinkAuto(req) };
 }
 
@@ -99,17 +106,28 @@ pub fn wantsAll(a: std.mem.Allocator, req: []const u8) bool {
     return v == .bool and v.bool;
 }
 
-fn headerOptIn(req: []const u8) bool {
+fn headerValue(req: []const u8, name: []const u8) ?[]const u8 {
     const head = std.mem.sliceTo(req, '\r');
     var it = std.mem.splitSequence(u8, req[0 .. std.mem.indexOf(u8, req, "\r\n\r\n") orelse head.len], "\r\n");
     _ = it.next();
     while (it.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "x-zinc-tools")) continue;
-        const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        return std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1");
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), name)) continue;
+        return std.mem.trim(u8, line[colon + 1 ..], " \t");
     }
-    return false;
+    return null;
+}
+
+fn headerOptIn(req: []const u8) bool {
+    const v = headerValue(req, "x-zinc-tools") orelse return false;
+    return std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1");
+}
+
+/// `X-Zinc-Mode: harness`: remote zn chat marks its /v1 requests as harness turns
+/// (docs/29), so Zinc's guards and defaults apply; a plain /v1 client stays an API turn.
+fn headerMode(req: []const u8) bool {
+    const v = headerValue(req, "x-zinc-mode") orelse return false;
+    return std.ascii.eqlIgnoreCase(v, "harness");
 }
 
 /// A standard server-tool entry (web search/fetch) in `tools`: search and fetch only.
@@ -156,6 +174,10 @@ test "classify: conversations are harness, /v1 is API, opt-in is explicit only" 
         .{ .req = "POST /v1/messages HTTP/1.1\r\n\r\n{\"system\":\"mine\",\"messages\":[]}", .mode = .api, .tools = .none },
         .{ .req = "POST /v1/responses HTTP/1.1\r\n\r\n{\"tools\":[{\"type\":\"web_search\"}]}", .mode = .api, .tools = .search_only },
         .{ .req = "POST /v1/responses HTTP/1.1\r\n\r\n{\"zinc_tools\":true,\"input\":\"hi\"}", .mode = .api, .tools = .all },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Mode: harness\r\n\r\n{\"messages\":[]}", .mode = .harness, .tools = .none },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Mode: harness\r\n\r\n{\"zinc_tools\":true,\"messages\":[]}", .mode = .harness, .tools = .all },
+        .{ .req = "POST /v1/messages HTTP/1.1\r\nx-zinc-mode: Harness\r\n\r\n{}", .mode = .harness, .tools = .none },
+        .{ .req = "POST /v1/chat/completions HTTP/1.1\r\nX-Zinc-Mode: api\r\n\r\n{}", .mode = .api, .tools = .none },
         .{ .req = "GET /v1/models HTTP/1.1\r\n\r\n", .mode = .api, .tools = .none },
     };
     for (cases) |c| {
@@ -166,11 +188,11 @@ test "classify: conversations are harness, /v1 is API, opt-in is explicit only" 
     // a plain API turn adds nothing; an opt-in adds only the tools (and their guard);
     // a harness turn gets everything
     const plain = features(.{ .mode = .api });
-    try std.testing.expectEqual(Features{ .zinc_prompt = false, .runtime_block = false, .builtin_tools = false, .tool_guard = false, .prefetch_urls = false, .read_ahead_drafts = false, .auto_compaction = false, .auto_thinking = false }, plain);
+    try std.testing.expectEqual(Features{ .zinc_prompt = false, .runtime_block = false, .builtin_tools = false, .tool_guard = false, .prefetch_urls = false, .read_ahead_drafts = false, .auto_compaction = false, .auto_thinking = false, .repeat_guard = false, .zinc_defaults = false }, plain);
     const opt = features(.{ .mode = .api, .tools = .all });
-    try std.testing.expect(opt.builtin_tools and opt.tool_guard and !opt.zinc_prompt and !opt.runtime_block and !opt.prefetch_urls);
+    try std.testing.expect(opt.builtin_tools and opt.tool_guard and !opt.zinc_prompt and !opt.runtime_block and !opt.prefetch_urls and !opt.repeat_guard and !opt.zinc_defaults);
     const har = features(.{ .mode = .harness });
-    try std.testing.expect(har.zinc_prompt and har.runtime_block and har.builtin_tools and har.prefetch_urls and har.read_ahead_drafts and har.auto_compaction and har.auto_thinking);
+    try std.testing.expect(har.zinc_prompt and har.runtime_block and har.builtin_tools and har.prefetch_urls and har.read_ahead_drafts and har.auto_compaction and har.auto_thinking and har.repeat_guard and har.zinc_defaults);
     // X-Zinc-Think: auto opts an API turn in to Zinc Auto; absent, never
     const th = classify(a, "POST /v1/messages HTTP/1.1\r\nX-Zinc-Think: auto\r\n\r\n{}");
     try std.testing.expect(th.think_auto and features(th).auto_thinking);

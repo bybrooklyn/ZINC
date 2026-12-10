@@ -75,8 +75,8 @@ pub fn effectiveClient(p: SampleParams, defaults: SampleParams) SampleParams {
     if (p.given != 0) {
         // neutral base for the fields the client did not send
         var out = p;
-        if (p.given & SampleParams.given_temperature == 0) out.temperature = 0;
-        if (p.given & SampleParams.given_top_p == 0) out.top_p = 0.95;
+        if (p.given & SampleParams.given_temperature == 0) out.temperature = 1.0;
+        if (p.given & SampleParams.given_top_p == 0) out.top_p = 1.0;
         if (p.given & SampleParams.given_top_k == 0) out.top_k = 0;
         if (p.given & SampleParams.given_min_p == 0) out.min_p = 0;
         if (p.given & SampleParams.given_presence == 0) out.presence_penalty = 0;
@@ -164,6 +164,23 @@ pub fn applyPenaltyIds(logits: []f32, ids: []const u32, p: SampleParams, counts:
     }
 }
 
+/// Argmax over a penalised/masked row.
+pub fn argmaxPenalised(logits: []const f32, params: SampleParams, counts: ?*const Counts) u32 {
+    if (counts == null or !params.hasPenalties()) return argmax(logits);
+    var best: u32 = 0;
+    var best_v: f32 = -std.math.inf(f32);
+    for (logits, 0..) |v, i| {
+        const id: u32 = @intCast(i);
+        var x = v;
+        if (counts.?.map.get(id)) |n| x = penalise(v, n, params);
+        if (x > best_v) {
+            best_v = x;
+            best = id;
+        }
+    }
+    return best;
+}
+
 /// Structural greedy argmax (zero expf/softmax/sort overhead). NaN never wins; the first
 /// of equal maxima does; all -inf/NaN gives 0.
 pub fn argmax(logits: []const f32) u32 {
@@ -173,15 +190,14 @@ pub fn argmax(logits: []const f32) u32 {
 }
 
 pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
-    return sampleC(alloc, logits, params, null, rnd);
+    return sampleInnerAlloc(alloc, logits, params, rnd);
 }
 
 /// sample with the reply's token counts: penalties applied to a copy, only when set.
-pub fn sampleC(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, counts: ?*const Counts, rnd: std.Random) !u32 {
-    const mut: []f32 = @constCast(logits);
-    const saved = try penaliseRow(alloc, mut, params, counts);
+pub fn sampleC(alloc: std.mem.Allocator, logits: []f32, params: SampleParams, counts: ?*const Counts, rnd: std.Random) !u32 {
+    const saved = try penaliseRow(alloc, logits, params, counts);
     defer {
-        restoreRow(mut, saved);
+        restoreRow(logits, saved);
         if (saved.len > 0) alloc.free(saved);
     }
     return sampleInnerAlloc(alloc, logits, params, rnd);
@@ -345,15 +361,14 @@ fn insert(cands: *std.ArrayList(Candidate), k: u32, min_logit: f32, v: f32, i: u
 /// Verify a point-mass proposal. Partition the target distribution into the
 /// proposed token and its complement, using a single uniform draw.
 pub fn verify(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, rnd: std.Random) !u32 {
-    return verifyC(alloc, logits, params, null, proposal, rnd);
+    return verifyInner(alloc, logits, params, proposal, rnd);
 }
 
 /// verify with the reply's token counts: penalties in place (touched ids saved/restored).
-pub fn verifyC(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, counts: ?*const Counts, proposal: ?u32, rnd: std.Random) !u32 {
-    const mut: []f32 = @constCast(logits);
-    const saved = try penaliseRow(alloc, mut, params, counts);
+pub fn verifyC(alloc: std.mem.Allocator, logits: []f32, params: SampleParams, counts: ?*const Counts, proposal: ?u32, rnd: std.Random) !u32 {
+    const saved = try penaliseRow(alloc, logits, params, counts);
     defer {
-        restoreRow(mut, saved);
+        restoreRow(logits, saved);
         if (saved.len > 0) alloc.free(saved);
     }
     return verifyInner(alloc, logits, params, proposal, rnd);
@@ -420,7 +435,10 @@ test "penalties: presence once, frequency per count, repetition multiplicative" 
     var counts: Counts = .{};
     defer counts.deinit(a);
     try counts.add(a, 0);
-    try std.testing.expectEqual(@as(u32, 1), try sampleC(a, &.{ 5, 1 }, .{ .presence_penalty = 10 }, &counts, prng.random()));
+    var lg3 = [_]f32{ 5, 1 };
+    try std.testing.expectEqual(@as(u32, 1), try sampleC(a, &lg3, .{ .presence_penalty = 10 }, &counts, prng.random()));
+    try std.testing.expectEqualSlices(f32, &.{ 5, 1 }, &lg3); // restored
+    try std.testing.expectEqual(@as(u32, 1), argmaxPenalised(&.{ 5, 1 }, .{ .presence_penalty = 10 }, &counts));
     // compact rows: ids map to full token ids
     var compact = [_]f32{ 5, 1 };
     applyPenaltyIds(&compact, &.{ 7, 9 }, .{ .presence_penalty = 2 }, &counts);
@@ -460,6 +478,7 @@ test "generation_config under mode defaults; any client field disables injection
     const sent: SampleParams = .{ .temperature = 0.3, .given = SampleParams.given_temperature };
     const got = effectiveClient(sent, modelDefaults(true, false));
     try std.testing.expectEqual(@as(f32, 0.3), got.temperature);
+    try std.testing.expectEqual(@as(f32, 1.0), got.top_p); // neutral, not injected 0.95
     try std.testing.expectEqual(@as(f32, 0), got.presence_penalty);
     try std.testing.expectEqual(@as(f32, 1.0), got.repetition_penalty);
     // sending none -> the defaults verbatim

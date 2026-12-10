@@ -20,6 +20,12 @@ pub const Ticket = struct {
     prng: std.Random.DefaultPrng,
     /// Token counts of this reply (sampler penalties), the scheduler's until done.
     counts: sampler.Counts = .{},
+    /// Harness turn (Session.guard_repeat at submit): the scheduler installs the
+    /// repeat guard itself, since the handoff to lane.run never reaches Session's.
+    guard_repeat: bool = false,
+    /// Reply was cut for repetition (harness only); read back by lane.run.
+    looping: bool = false,
+    guard: ?@import("../tok/repeat_guard.zig").Guard = null,
     /// The request's grammar (Session.constraint): only the scheduler touches it until done.
     constraint: ?*Constraint = null,
     /// Its stop strings (Session.stops): the scheduler's until done, freed at retire.
@@ -106,7 +112,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     if (prompt.len == 0) return error.EmptyPrompt;
     if (prompt.len >= s.max_context) return error.ContextTooLong;
     const hook = s.st.chunk_hook;
-    var t: Ticket = .{ .prompt = prompt, .images = s.images, .max_tokens = max_tokens, .stop_id = stop_id, .params = params, .prng = s.prng, .constraint = s.constraint, .watch = .{ .tok = s.stops.tok, .filt = .{ .stops = s.stops.list } } };
+    var t: Ticket = .{ .prompt = prompt, .images = s.images, .max_tokens = max_tokens, .stop_id = stop_id, .params = params, .prng = s.prng, .constraint = s.constraint, .watch = .{ .tok = s.stops.tok, .filt = .{ .stops = s.stops.list } }, .guard_repeat = s.guard_repeat };
     defer t.out.deinit(q.gpa);
     q.submit(q.ctx, &t);
     var got: std.ArrayList(u32) = .empty;
@@ -167,6 +173,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
         return produced;
     }
     if (t.err) |e| return e;
+    s.looping = t.looping;
     s.truncated = t.truncated;
     return produced;
 }

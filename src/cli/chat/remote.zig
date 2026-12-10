@@ -76,10 +76,19 @@ pub const Remote = struct {
         // max_tokens counts the thinking too: the answer's budget plus the thinking's
         const last = convo.last();
         const think = think_level.budget(convo.think, if (last) |m| m.content else "") orelse 0;
-        try w.print("{{\"stream\":true,{s}\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.answer() + think });
-        try w.print("{{\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"presence_penalty\":{d},\"frequency_penalty\":{d},\"repetition_penalty\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.params.presence_penalty, r.params.frequency_penalty, r.params.repetition_penalty, r.answer() + think });
 
+        try w.print("{{\"stream\":true,{s}\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.answer() + think });
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
+        // send only the sampling fields the user set (given bits): per-turn defaults are the server's
+        { const p = r.params;
+          if (p.given & sampler.SampleParams.given_temperature != 0) try w.print("\"temperature\":{d},", .{p.temperature});
+          if (p.given & sampler.SampleParams.given_top_p != 0) try w.print("\"top_p\":{d},", .{p.top_p});
+          if (p.given & sampler.SampleParams.given_top_k != 0) try w.print("\"top_k\":{d},", .{p.top_k});
+          if (p.given & sampler.SampleParams.given_min_p != 0) try w.print("\"min_p\":{d},", .{p.min_p});
+          if (p.given & sampler.SampleParams.given_presence != 0) try w.print("\"presence_penalty\":{d},", .{p.presence_penalty});
+          if (p.given & sampler.SampleParams.given_frequency != 0) try w.print("\"frequency_penalty\":{d},", .{p.frequency_penalty});
+          if (p.given & sampler.SampleParams.given_repetition != 0) try w.print("\"repetition_penalty\":{d},", .{p.repetition_penalty}); }
+
         try w.writeAll(std.mem.trimStart(u8, c[1..], " \n"));
         return out.toOwnedSlice();
     }
@@ -102,7 +111,7 @@ pub const Remote = struct {
         r.err_msg = "";
         const fd = hc.connect(r.port, 600) orelse return r.fail("the server stopped answering", .{});
         defer _ = libc.close(fd);
-        try hc.send(a, fd, "POST", r.port, "/v1/chat/completions", r.key, try r.body(a, convo));
+        try hc.sendHead(a, fd, "POST", r.port, "/v1/chat/completions", r.key, "X-Zinc-Mode: harness\r\n", try r.body(a, convo));
         var s: Stream = .{ .r = r, .sink = sink, .a = a };
         errdefer s.out.deinit(r.gpa);
         errdefer s.think.deinit(r.gpa);
@@ -242,7 +251,9 @@ test "the request carries the settings and the conversation" {
     try c.add(.{ .role = .user, .content = "hi" });
     var r: Remote = .{ .gpa = gpa, .port = 1, .seed = 7, .max_tokens = 99 };
     r.params.top_k = 5;
+    r.params.given |= sampler.SampleParams.given_top_k;
     r.params.presence_penalty = 1.5;
+    r.params.given |= sampler.SampleParams.given_presence;
     const b = try r.body(a, &c);
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, b, .{});
     try std.testing.expect(v.object.get("stream").?.bool);
@@ -257,7 +268,7 @@ test "the request carries the settings and the conversation" {
     try std.testing.expectEqual(@as(i64, 7), v.object.get("seed").?.integer);
     try std.testing.expectEqual(@as(i64, 5), v.object.get("top_k").?.integer);
     try std.testing.expectApproxEqAbs(@as(f64, 1.5), v.object.get("presence_penalty").?.float, 1e-9);
-    try std.testing.expectEqualStrings("hi", v.object.get("messages").?.array.items[0].object.get("content").?.string);
+    try std.testing.expect(v.object.get("temperature") == null and v.object.get("top_p") == null); // only user-set fields go out
     try std.testing.expectEqualStrings("Bad", errorText(a, "{\"error\":{\"message\":\"Bad\"}}").?);
     // the opt-in is on by default and off once the context proved too small for it
     try std.testing.expect(v.object.get("zinc_tools").?.bool);

@@ -491,6 +491,18 @@ test "answer now during a tool round cancels the call (pairing kept) and an answ
         try testing.expect(o.steps[0].ok);
         try testing.expectEqualStrings("Read 1 page", o.steps[0].summary);
     }
+    // cancelled calls never count toward the doom streak: three answer-now cancels
+    // of the same failing call, with the guard on, must not trip it
+    {
+        var flag = std.atomic.Value(bool).init(false);
+        var script: Script = .{ .tok = &tok, .replies = &.{ call_rf, "done" }, .flag = &flag };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .doom_guard = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f, .answer_now = &flag });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), o.steps.len); // cancelled, not doom-stopped
+        try testing.expect(std.mem.indexOf(u8, o.content, "same tool call") == null);
+        try testing.expect(std.mem.indexOf(u8, ev.log.items, "doom_loop") == null);
+    }
 }
 
 test "doom guard needs the harness flag; off, the same failing call loops to the step cap" {
@@ -507,7 +519,6 @@ test "doom guard needs the harness flag; off, the same failing call loops to the
         }
     };
     try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Fail.call });
-    _ = bx;
     const prompt = try tok.encode(a, "hi");
     // off (the /v1 default): runs to the step cap, no doom note
     {

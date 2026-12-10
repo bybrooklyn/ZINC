@@ -440,6 +440,12 @@ bound by that entry's `max_uses`/domains. Opting in to Zinc Auto thinking (API t
 budget/effort exactly (no ask: `high`); with it, Zinc Auto judges the user's typed words.
 `zn claude` sends it (via `ANTHROPIC_CUSTOM_HEADERS` in the environment it sets). `zn chat` (remote) and the web UI are harness clients;
 nothing in settings turns these features on for an API client.
+
+Remote `zn chat` marks its `/v1/chat/completions` requests with `X-Zinc-Mode: harness`
+(read in `turn_mode.classify` where the mode is decided): the server treats that turn as a
+harness turn — Zinc's repeat/doom guards and Qwen sampling defaults apply, and the tools
+opt-in below is implied. A plain `/v1` client without the header stays an API turn: no
+guards, no injected defaults (only fields it sent, over the neutral base).
 - Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
   when it has nothing else to run, the tokens every new chat starts with (the template's first
   turn with the tool schemas, then the stable turn) and keeps the state as the shared prefix
