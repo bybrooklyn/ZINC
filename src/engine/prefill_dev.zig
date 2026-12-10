@@ -250,7 +250,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer if (ahead == 0 or pfa == null) dropKept(st);
     errdefer dropKept(st);
     // the context's K/V does not fit (or is NVFP4): each layer gathers what its groups need
-    const pfg = if (pfa == null and pfs != null) PfAttn.initGather(st.allocator, gpu, c, total, @min(tokens.len, per)) catch null else null;
+    // (gathered K/V reads BF16 or NVFP4 rows: an int8 or f32 KV takes the CPU's attend)
+    const gather_ok = !st.kv_f32 and (st.kv_codec == .bf16 or st.kv_codec == .nvfp4);
+    const pfg = if (pfa == null and pfs != null and gather_ok) PfAttn.initGather(st.allocator, gpu, c, total, @min(tokens.len, per)) catch null else null;
     defer if (pfg) |x| x.deinit();
     const kb = c.idx_budget / @max(1, c.idx_group);
     const stage = if (pfa) |x| x.staged() else null; // pinned: attention in two parts (attnParts)
