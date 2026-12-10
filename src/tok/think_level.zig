@@ -246,8 +246,8 @@ test "auto: chat and stories think little, code and math more, an explicit level
     defer noask.deinit();
     try std.testing.expectEqual(@as(?usize, high), budgetFor(noask.value.object, "hi", false));
     try std.testing.expectEqual(@as(?usize, low), budgetFor(noask.value.object, "hi", true));
-    try std.testing.expectEqual(@as(?usize, low),     budget(.auto, "hi"));
-    try std.testing.expectEqual(@as(?usize, high / 2),     budget(.auto, "write a game in rust"));
+    try std.testing.expectEqual(@as(?usize, low), budget(.auto, "hi"));
+    try std.testing.expectEqual(@as(?usize, high / 2), budget(.auto, "write a game in rust"));
     try std.testing.expectEqual(@as(?usize, 3000), budget(.{ .tokens = 3000 }, "one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two"));
     try std.testing.expect(true);
     try std.testing.expect(true);

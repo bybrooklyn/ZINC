@@ -3869,7 +3869,14 @@ test "prompt and grammar agree on every entry: toolsValue passes all, prompt ren
     const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\"}},\"required\":[\"k\"]}},{\"type\":\"memory_20250818\",\"name\":\"memory\"},{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}";
     const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
     const tv = toolsValue(a, .anthropic, root).?;
-    const names = blk: { var ns: std.ArrayList([]const u8) = .empty; for (tv.array.items) |t| { const n = t.object.get("name").?.string; try ns.append(a, n); } break :blk ns.items; };
+    const names = blk: {
+        var ns: std.ArrayList([]const u8) = .empty;
+        for (tv.array.items) |t| {
+            const n = t.object.get("name").?.string;
+            try ns.append(a, n);
+        }
+        break :blk ns.items;
+    };
     try std.testing.expectEqualStrings("lookup", names[0]);
     try std.testing.expectEqualStrings("memory", names[1]);
     try std.testing.expectEqual(@as(usize, 3), names.len); // web_search entry passes through too
