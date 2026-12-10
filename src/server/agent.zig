@@ -254,7 +254,8 @@ const Gen = struct {
     stream_fixed: [3]usize = .{ 0, 0, 0 },
     stream_fed: usize = 0,
     grow_t: ?*@import("lane.zig").Ticket = null,
-    grow_released: bool = false,
+    grow_released: bool = false, // parked while the tool runs; pfFinish/step take it back
+    grow_park_pending: bool = false, // release_for_tool fired before any ticket existed
 
     fn releaseHeld(g: *Gen) void {
         if (g.grow_t != null) {
@@ -378,6 +379,13 @@ const Gen = struct {
             owned0_owned = false;
             ga.free(owned0);
             t_owned = false;
+            // the tool is already running (release_for_tool fired before this
+            // ticket existed): park at once, so the slot is not held for the run
+            if (g.grow_park_pending) {
+                g.grow_park_pending = false;
+                s.releaseGrow(t);
+                g.grow_released = true;
+            }
             g.stream_fed += prompt.len -| started;
             return;
         }
@@ -419,8 +427,9 @@ const Gen = struct {
         const g: *Gen = @ptrCast(@alignCast(ctx));
         g.stream_fed += ids.len;
         if (g.grow_t) |t| {
+            // grow appends are buffered while parked (the tool runs); the
+            // slot comes back at pfFinish, not per feed
             const ga = g.schedGpa();
-            if (g.grow_released) try g.reacquire();
             t.take();
             defer t.lock.unlock();
             try t.grow.appendSlice(ga, ids);
@@ -447,8 +456,14 @@ const Gen = struct {
 
     fn pfReleaseForTool(ctx: *anyopaque) void {
         const g: *Gen = @ptrCast(@alignCast(ctx));
-        const t = g.grow_t orelse return;
         const s = g.cfg.scheduler orelse return;
+        // No ticket yet (the streamer begins lazily at the first emitted byte,
+        // after this fires): arm the park for pfTryBegin, which creates the
+        // ticket and parks it before feeding anything.
+        const t = g.grow_t orelse {
+            g.grow_park_pending = true;
+            return;
+        };
         if (g.grow_released) return;
         s.releaseGrow(t);
         g.grow_released = true;
@@ -491,6 +506,7 @@ const Gen = struct {
     fn pfRollback(ctx: *anyopaque) void {
         const g: *Gen = @ptrCast(@alignCast(ctx));
         g.stream_fed = 0;
+        g.grow_park_pending = false;
         if (g.grow_t != null) {
             g.cancelGrow();
             return;

@@ -672,44 +672,34 @@ pub const Scheduler = struct {
     // item 6: park a grow ticket while its tool runs. The scheduler thread
     // keeps fed prompt state consistent (history to t.fed) before releasing
     // the slot; the streamer keeps appending to t.grow meanwhile.
+    // Non-blocking: callers include the streamer worker (mid-tool) and the
+    // prefiller's begin, neither of which may stall the tool; the flag is
+    // picked up on the scheduler's next tick (and prefillChunk skips a
+    // parked ticket as soon as the flag is set).
     pub fn releaseGrow(s: *Scheduler, t: *Ticket) void {
-        t.take();
-        if (t.parked) {
-            t.lock.unlock();
-            return;
-        }
-        t.parked = true;
-        t.lock.unlock();
-        // park on the scheduler thread's next pass: wait until tick parked it
-        // (it is quick), so the slot is free before the tool even starts.
-        const io = s.io;
-        var spins: u32 = 0;
-        while (!s.isParked(t)) {
-            if (t.done) return;
-            spins += 1;
-            if (spins > 5000) return; // ~2.5 s: fall back to holding the slot
-            std.Io.sleep(io, .fromMicroseconds(500), .awake) catch return;
-        }
-    }
-
-    fn isParked(s: *Scheduler, t: *Ticket) bool {
         _ = s;
         t.take();
         defer t.lock.unlock();
-        return t.parked and t.slot_released;
+        t.parked = true;
     }
 
     /// Re-admit a parked grow ticket (its fed prefix is preserved); blocks
-    /// until a slot is free, as admission normally would.
+    /// until a slot is free, as admission normally would. A ticket that was
+    /// never parked (parkGrows has not run, or it finished admitting after
+    /// the park was armed) is already back: `back` reads parked-and-not-
+    /// released, which also covers beginParked clearing both flags.
     pub fn reacquireGrow(s: *Scheduler, t: *Ticket) !void {
         t.take();
         t.want_back = true;
+        const was_parked = t.parked;
+        const was_released = t.slot_released;
         t.lock.unlock();
+        if (!was_parked or !was_released) return; // never parked, or already back
         const io = s.io;
         while (true) {
             t.take();
             const is_done = t.done;
-            const back = t.parked and !t.slot_released;
+            const back = !t.parked and !t.slot_released;
             const err = t.err;
             t.lock.unlock();
             if (is_done) return err orelse error.StreamRefused;

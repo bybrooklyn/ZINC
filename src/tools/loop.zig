@@ -1071,10 +1071,10 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
         ctx.progress_ctx = &prog;
     }
     // Streaming (serial path only, caller-gated): created here, begun lazily
-    // on the worker at the first emitted byte. A warm-shell run_code emits
-    // nothing, so it never starts a stream; ctx.warm also forbids one.
+    // on the worker at the first emitted byte. run_code emits its result's
+    // prefix live on both paths (one-shot and warm shells).
     var streamer: ?*Streamer = null;
-    if (env.prefill != null and stream != null and !ctx.warm) {
+    if (env.prefill != null and stream != null) {
         const sc = stream.?;
         const pp: *?*Streamer = sc.pending;
         const first = pp.* == null;
