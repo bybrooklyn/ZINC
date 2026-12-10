@@ -102,12 +102,14 @@ zn status     # or zn stop
 
 `zn` alone lists the main commands. From a checkout: `just build && just serve`. `just` lists every task.
 
-**Needs:** Linux, macOS (Apple Silicon) or Windows (see the Windows CUDA note
-above), an x86-64 CPU with AVX2 (AVX-512 with VNNI/GFNI, Zen 4+ / Ice Lake+,
-runs the experts faster; the aarch64 builds need no such flags), an NVIDIA GPU
-(compute 6.1+, GTX 10-series or newer, 8 GB+), ~30 GB RAM, ~150 GB disk. No root
-needed: `zn doctor` says how the experts are kept in RAM on your machine and
-lists the optional root-only changes.
+**Needs:** Linux or Windows (see the Windows CUDA note above) with an x86-64 CPU with AVX2
+(AVX-512 with VNNI/GFNI, Zen 4+ / Ice Lake+, runs the experts faster), an NVIDIA GPU (compute
+6.1+, GTX 10-series or newer, 8 GB+), ~30 GB RAM and ~150 GB disk. No root needed: `zn doctor`
+says how the experts are kept in RAM on your machine and lists the optional root-only changes.
+
+**macOS (Apple Silicon) is a preview:** the experts run on the CPU (NEON/i8mm kernels), the Metal
+GPU backend is experimental and off by default (`zn metal-check` tests it), and a 16 GB Mac needs
+a smaller experts file built on a Linux box ([docs/32](docs/32-apple-silicon.md)).
 
 ## What it does
 

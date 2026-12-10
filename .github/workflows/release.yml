@@ -6,7 +6,8 @@
 # glibc symbols pinned to 2.28 so the binaries run on older distributions too.
 # zn-aarch64-linux          generic ARM64 Linux (glibc 2.28), the Metal-free build.
 # zn-aarch64-macos          Apple Silicon, with the Metal GPU backend.
-# zn-x86_64-windows-{avx512,v3}.exe: the same two levels, with the chat UI built in.
+# zn-x86_64-windows-{avx512,v3}.exe: the same two levels.
+# Every binary embeds the chat UI (built once into build/ui) when its build succeeded.
 # The x86_64 Linux binaries are must-pass; every other target is continue-on-error
 # so one failing cross build cannot hold back the release. A target lands in dist/
 # only when its whole step succeeds (built into a staging dir first, copied after).
@@ -37,6 +38,11 @@ jobs:
           echo "$sum  $f" | sha256sum -c -
           tar -xJf "$f"
           echo "$PWD/zig-x86_64-linux-$ZIG_VER" >> "$GITHUB_PATH"
+      - uses: oven-sh/setup-bun@v2 # the chat UI
+        continue-on-error: true
+      - name: Chat UI (build/ui, embedded by every build below when present)
+        run: bash scripts/get-ui.sh build/ui
+        continue-on-error: true # without it zn serves its small built-in page
       - name: Build
         run: |
           mkdir -p dist
@@ -45,8 +51,6 @@ jobs:
             zig build --release=fast -Dtarget=x86_64-linux-gnu.2.28 -Dcpu="$2" --prefix "out-$1"
             cp "out-$1/bin/zn" "dist/zn-x86_64-linux-$1"
           done
-      - uses: oven-sh/setup-bun@v2 # only the Windows build (-Dui=on) needs it
-        continue-on-error: true
       - name: Windows
         run: |
           mkdir -p stage-win

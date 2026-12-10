@@ -28,6 +28,7 @@ ZIG_MIN="0.17.0" # build.zig.zon minimum_zig_version
 BUN_VER="1.4.2"
 BUN_SHA_x64="36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913"
 BUN_SHA_aarch64="54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7"
+BUN_SHA_darwin_aarch64="90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f"
 MODEL_REPO="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -53,7 +54,7 @@ if [ "$OS" = "darwin" ] && [ "$ZIG_ARCH" = "x86_64" ]; then
 zn: Intel Macs are not supported (there is no Intel macOS release binary).
 Build from source on this machine instead:
   git clone https://github.com/bybrooklyn/Zinc.git
-  cd Zinc && bash install.sh        # or: just build
+  cd Zinc && zig build -Dcpu=native --release=fast   # Zig 0.17.1; then copy zig-out/bin/zn onto your PATH
 EOF
   exit 1
 fi
@@ -139,7 +140,8 @@ build_ui() {
     if [ ! -x "$BUN_DIR/bun" ]; then
       case "$(uname -m)" in
         x86_64) BUN_ARCH=x64; BUN_SHA="$BUN_SHA_x64" ;;
-        aarch64|arm64) BUN_ARCH=aarch64; BUN_SHA="$BUN_SHA_aarch64" ;;
+        aarch64|arm64) BUN_ARCH=aarch64; BUN_SHA="$BUN_SHA_aarch64"
+          [ "$OS" = "darwin" ] && BUN_SHA="$BUN_SHA_darwin_aarch64" ;;
         *) echo "no bun for $(uname -m): skipping the chat UI"; return 0 ;;
       esac
       (command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1) ||
@@ -173,16 +175,18 @@ build_source() {
     ZIG_BIN=""
   fi
   if [ -z "$ZIG_BIN" ]; then
-    ZIG_DIR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-${OS}-${ZIG_VER}"
+    ZIG_OS="$OS"; [ "$OS" = "darwin" ] && ZIG_OS="macos" # ziglang.org spells it macos
+    ZIG_DIR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VER}"
     if [ ! -x "$ZIG_DIR/zig" ]; then
-      ZIG_TAR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-${OS}-${ZIG_VER}.tar.xz"
-      ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-${OS}-${ZIG_VER}.tar.xz"
+      ZIG_TAR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VER}.tar.xz"
+      ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VER}.tar.xz"
       echo "Downloading Zig $ZIG_VER to $DATA_DIR/toolchain ..."
-      command -v xz >/dev/null 2>&1 ||
+      # GNU tar needs xz for -J; macOS tar (bsdtar) unpacks .tar.xz by itself
+      [ "$OS" = "darwin" ] || command -v xz >/dev/null 2>&1 ||
         die "xz is required to unpack Zig but is not installed; install xz (and git) and re-run, or use a released binary"
       curl -fsSL "$ZIG_URL" -o "$ZIG_TAR" || die "cannot download Zig from $ZIG_URL"
       if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
-        EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-${OS}-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
+        EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
         if [ -n "$EXPECTED_SHA" ]; then
           sha256_ok "$ZIG_TAR" "$EXPECTED_SHA" || die "the Zig download's checksum is wrong: not using it"
         fi
