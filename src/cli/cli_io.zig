@@ -33,6 +33,43 @@ pub fn badFlagFromArgsKnown(out: *std.Io.Writer, cmd: []const u8, args: []const 
     return @backingInt(config.ExitCode.usage);
 }
 
+/// For a command that takes no args (or an exhausted flag list): name the first extra arg.
+pub fn badIfAny(out: *std.Io.Writer, cmd: []const u8, args: []const []const u8, usage: []const u8) !?u8 {
+    if (args.len == 0) return null;
+    return @as(?u8, try badFlag(out, cmd, args[0], usage));
+}
+
+/// For a command whose only args are `known` flags: name the first other arg.
+pub fn badIfUnknown(out: *std.Io.Writer, cmd: []const u8, args: []const []const u8, usage: []const u8, known: []const []const u8) !?u8 {
+    for (args) |a| {
+        var ok = false;
+        for (known) |k| if (std.mem.eql(u8, a, k)) {
+            ok = true;
+            break;
+        };
+        if (!ok) return @as(?u8, try badFlag(out, cmd, a, usage));
+    }
+    return null;
+}
+
+/// `zn bench <sub> <extra...>`: <sub> takes no arguments. Empty sub is bare `zn bench <extra...>`.
+pub fn badBenchNoArgs(sub: []const u8, args: []const []const u8, out: *std.Io.Writer) !?u8 {
+    if (args.len == 0) return null;
+    var cb: [64]u8 = undefined;
+    var ub: [128]u8 = undefined;
+    const cmd = if (sub.len == 0) "bench" else try std.fmt.bufPrint(&cb, "bench {s}", .{sub});
+    const usage = if (sub.len == 0) "usage: zn bench (no arguments)\n" else try std.fmt.bufPrint(&ub, "usage: zn bench {s} (no arguments)\n", .{sub});
+    return @as(?u8, try badFlag(out, cmd, args[0], usage));
+}
+
+/// `zn bench experts`: no arguments, or exactly `--prefill-gpu`.
+pub fn badBenchExperts(args: []const []const u8, out: *std.Io.Writer) !?u8 {
+    if (args.len == 0) return null;
+    if (args.len == 1 and std.mem.eql(u8, args[0], "--prefill-gpu")) return null;
+    const bad = if (std.mem.eql(u8, args[0], "--prefill-gpu")) args[1] else args[0];
+    return @as(?u8, try badFlag(out, "bench experts", bad, "usage: zn bench experts [--prefill-gpu]\n"));
+}
+
 /// stdout/stderr as streaming writers. The default File.Writer is positional:
 /// it pwrites at its own offset 0, so with `> log 2>&1` (one shared file
 /// offset) stdout overwrites stderr's earlier lines. Streaming appends at the
@@ -82,4 +119,28 @@ test "streaming stdout and stderr sharing one file keep every line, in order" {
     const got = try tmp.dir.readFileAlloc(io, "merged.log", testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("stderr first\nstdout second\nstderr third\n", got);
+}
+
+test "bench subcommands: extra args name the flag, show usage, exit nonzero" {
+    const testing = std.testing;
+    for ([_][]const u8{ "gpu", "round", "rows", "mix", "prefill", "long", "mtp", "vram", "xtier-kl" }) |sub| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        const code = try badBenchNoArgs(sub, &.{"--bogus"}, &out.writer);
+        try testing.expectEqual(@as(u8, @backingInt(config.ExitCode.usage)), code.?);
+        var cb: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&cb, "zn bench {s}: unknown flag '--bogus'\n", .{sub});
+        try testing.expect(std.mem.indexOf(u8, out.written(), want) != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn bench ") != null);
+    }
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const code = try badBenchExperts(&.{"--bogus"}, &out.writer);
+    try testing.expectEqual(@as(u8, @backingInt(config.ExitCode.usage)), code.?);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "zn bench experts: unknown flag '--bogus'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn bench experts") != null);
+    var ok: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer ok.deinit();
+    try testing.expect(try badBenchExperts(&.{"--prefill-gpu"}, &ok.writer) == null);
+    try testing.expect(try badBenchExperts(&.{}, &ok.writer) == null);
 }

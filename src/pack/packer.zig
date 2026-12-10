@@ -31,6 +31,17 @@ pub const TensorClass = enum {
     high_prec_fp16,
 };
 
+pub const pack_usage = "usage: zn pack <out.qpk> <shard1.safetensors> [shard2...] [--delete-shards]   (experimental: the engine cannot load .qpk yet; --delete-shards is accepted and ignored)\n";
+
+/// `zn pack` args after `pack`: reject a leading `-` anywhere except accepted `--delete-shards`.
+pub fn packBadFlag(args: []const []const u8, out: *std.Io.Writer) !?u8 {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--delete-shards")) continue;
+        if (std.mem.startsWith(u8, a, "-") and a.len > 1) return @as(?u8, try @import("../cli/cli_io.zig").badFlag(out, "pack", a, pack_usage));
+    }
+    return null;
+}
+
 fn parseExpertIndex(name: []const u8) ?usize {
     const marker = ".experts.";
     const pos = std.mem.indexOf(u8, name, marker) orelse return null;
@@ -446,4 +457,18 @@ test "packer: a tensor with a zero dimension is refused, not divided by" {
     defer sw.deinit();
     var stats: PackStats = .{};
     try std.testing.expectError(error.InvalidSafetensors, packSingleShard(io, std.testing.allocator, &sw, sp, planBudget(32.0), &stats, false));
+}
+
+test "pack: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const code = try packBadFlag(&.{ "out.qpk", "--bogus" }, &out.writer);
+    try testing.expectEqual(@as(u8, @backingInt(@import("../config.zig").ExitCode.usage)), code.?);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "zn pack: unknown flag '--bogus'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn pack ") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "--delete-shards") != null);
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    try testing.expect(try packBadFlag(&.{ "out.qpk", "a.safetensors", "--delete-shards" }, &out2.writer) == null);
 }

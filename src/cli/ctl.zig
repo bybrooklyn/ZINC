@@ -4,6 +4,33 @@ const libc = @import("../sys/pc.zig").c;
 const running = @import("running.zig");
 const hc = @import("hclient.zig");
 const rate = @import("chat/remote_info.zig").rate;
+const cli_io = @import("cli_io.zig");
+
+pub const no_args_usage = "usage: zn {s} (no arguments)\n";
+
+/// `zn status|stop|pause|resume --bogus`: message + usage + usage status, else null.
+pub fn badExtra(cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !?u8 {
+    if (args.len == 0) return null;
+    var u: [64]u8 = undefined;
+    const usage = try std.fmt.bufPrint(&u, no_args_usage, .{cmd});
+    return @as(?u8, try cli_io.badFlag(out, cmd, args[0], usage));
+}
+
+/// status/stop/power with the no-args check first; the valid path is unchanged.
+pub fn runStatus(io: std.Io, a: std.mem.Allocator, t: running.Target, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    if (try badExtra("status", args, out)) |c| return c;
+    return status(io, a, t, out);
+}
+
+pub fn runStop(io: std.Io, a: std.mem.Allocator, t: running.Target, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    if (try badExtra("stop", args, out)) |c| return c;
+    return stop(io, a, t, 60, out);
+}
+
+pub fn runPower(a: std.mem.Allocator, t: running.Target, pause: bool, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    if (try badExtra(if (pause) "pause" else "resume", args, out)) |c| return c;
+    return power(a, t, pause, out);
+}
 
 pub fn commands(io: std.Io, a: std.mem.Allocator, home: []const u8, out: *std.Io.Writer) !void {
     const t = running.target(io, a, home);
@@ -166,4 +193,25 @@ pub fn stop(io: std.Io, a: std.mem.Allocator, t: running.Target, wait_s: u32, ou
     try out.print(" stopped in {d:.1}s\n", .{@as(f64, @floatFromInt(ms)) / 1000});
     try out.flush();
     return 0;
+}
+
+test "ctl: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    for ([_][]const u8{ "status", "stop", "pause", "resume" }) |cmd| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        const code = if (std.mem.eql(u8, cmd, "status"))
+            try runStatus(testing.io, testing.allocator, .{ .data = "", .unit = "" }, &.{"--bogus"}, &out.writer)
+        else if (std.mem.eql(u8, cmd, "stop"))
+            try runStop(testing.io, testing.allocator, .{ .data = "", .unit = "" }, &.{"--bogus"}, &out.writer)
+        else if (std.mem.eql(u8, cmd, "pause"))
+            try runPower(testing.allocator, .{ .data = "", .unit = "" }, true, &.{"--bogus"}, &out.writer)
+        else
+            try runPower(testing.allocator, .{ .data = "", .unit = "" }, false, &.{"--bogus"}, &out.writer);
+        try testing.expectEqual(@as(u8, @backingInt(@import("../config.zig").ExitCode.usage)), code);
+        var mb: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&mb, "zn {s}: unknown flag '--bogus'\n", .{cmd});
+        try testing.expect(std.mem.indexOf(u8, out.written(), want) != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn ") != null);
+    }
 }

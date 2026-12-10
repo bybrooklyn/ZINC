@@ -219,6 +219,23 @@ pub fn parseChoice(raw: []const u8, n_gpus: usize) ?SavedConfig {
     return cfg;
 }
 
+/// `zn setup|wizard|devices`: only --yes/--list/--web/--port N; the first other arg errors.
+pub fn badSetupArg(cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !?u8 {
+    var u: [128]u8 = undefined;
+    const usage = try std.fmt.bufPrint(&u, "usage: zn {s} [--yes] [--list] [--web [--port N]]\n", .{cmd});
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--port")) {
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--yes") or std.mem.eql(u8, a, "--list") or std.mem.eql(u8, a, "--web")) continue;
+        return @as(?u8, try @import("cli_io.zig").badFlag(out, cmd, a, usage));
+    }
+    return null;
+}
+
 /// Interactive (or --list non-interactive) device wizard for choosing single GPU,
 /// multi-GPU pool (e.g. GTX 1080 + 1070), or CPU-only mode.
 /// `auto` (--yes): every default, downloads and the experts build included.
@@ -406,4 +423,22 @@ test "config: bad files and answers" {
     try std.testing.expect(parseChoice("0,0", 2) == null);
     try std.testing.expect(parseChoice("1\"}", 2) == null);
     try std.testing.expectEqual(@as(c_int, 1), parseChoice("1", 2).?.gpu_ordinal);
+}
+
+test "setup/wizard/devices: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    for ([_][]const u8{ "setup", "wizard", "devices" }) |cmd| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        const code = try badSetupArg(cmd, &.{"--bogus"}, &out.writer);
+        try testing.expectEqual(@as(usize, @backingInt(@import("../config.zig").ExitCode.usage)), code.?);
+        var mb: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&mb, "zn {s}: unknown flag '--bogus'\n", .{cmd});
+        try testing.expect(std.mem.indexOf(u8, out.written(), want) != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn ") != null);
+    }
+    // known flags still pass (including the internal --web handover)
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expect(try badSetupArg("setup", &.{ "--yes", "--web", "--port", "9090" }, &out.writer) == null);
 }
