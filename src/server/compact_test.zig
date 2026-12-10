@@ -610,6 +610,68 @@ test "counting: no tokenizer pass far below the trigger; the stats bound never u
     }
 }
 
+test "idle at the trigger: an abort set mid-prime stops the prime early and idle still reports the swap" {
+    var r: Rig = undefined;
+    try r.init(16384, .{ .at = 3000, .tail = 150, .keep_turns = 2 });
+    defer r.deinit();
+    try r.fill(30);
+    var c = try r.load();
+    defer c.deinit();
+    const a = r.alloc();
+    var stub: Stub = .{ .s = good };
+    var env = r.env(stub.writer());
+    // Prime hook: abort only after the compaction finished (stub.attempts > 0 AND an
+    // explicit arm flag — set by the stub's writer poll count would be fragile, so the
+    // flag is armed here via the poll threshold: allow the first 8 post-writer polls
+    // (the apply-time checks), abort after. The prime then sees the abort mid-flight.
+    // Before the fix, idle's prime never polls this hook, so seen stays at the
+    // apply-time count (1) and this test fails.
+    // The prime's generate reuses the session state left by the apply checks only if
+    // the prompt matches; when it reuses everything, no chunk hook fires — so forget
+    // the session first to force a fresh prefill the hook can interrupt. The stub
+    // snapshots the session pointer at init time, so this must happen before idle()
+    // runs (the apply checks' liveIds don't prefill, they only tokenize).
+    r.session.forget();
+    const Flag = struct {
+        stub: *Stub,
+        seen: *std.atomic.Value(u32),
+        fn f(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.stub.attempts == 0) return false;
+            return self.seen.fetchAdd(1, .monotonic) >= 8;
+        }
+    };
+    var seen = std.atomic.Value(u32).init(0);
+    var flag: Flag = .{ .stub = &stub, .seen = &seen };
+    env.abort = .{ .ctx = &flag, .f = Flag.f };
+    // small chunks so the prime's hook fires many times mid-prefill
+    r.session.st.prefill_chunk = 8;
+    try std.testing.expect(cr.idle(a, &env, &c));
+    try std.testing.expect(seen.load(.monotonic) > 8); // the prime kept polling the abort hook after the apply-time polls
+    try std.testing.expectEqual(@as(usize, 1), c.compactions.items.len);
+}
+
+test "a conversation starting with a system message compacts at the trigger and keeps the system message" {
+    var r: Rig = undefined;
+    try r.init(16384, .{ .at = 3000, .tail = 150, .keep_turns = 2 });
+    defer r.deinit();
+    const a = r.alloc();
+    // imported-style leading system message, stored first
+    try r.store.putMsg(a, r.id, try cs.message(a, "sys0", "system", "You are a helpful imported assistant."));
+    try r.fill(30);
+    var c = try r.load();
+    defer c.deinit();
+    var stub: Stub = .{ .s = good };
+    var env = r.env(stub.writer());
+    const out = cr.swapIfNeeded(a, &env, &c, false);
+    try std.testing.expect(out == .compacted);
+    try std.testing.expectEqual(@as(usize, 1), c.compactions.items.len);
+    const view = try compact.view(a, c.msgs.items, c.compactions.items);
+    const sys_seen = std.mem.indexOf(u8, cs.str(view[0].object, "content") orelse "", "You are a helpful imported assistant.") != null;
+    try std.testing.expect(sys_seen); // the leading system message stayed in the view, word for word
+    try std.testing.expectEqualStrings("system", cs.str(view[0].object, "role") orelse "");
+}
+
 test "documents-first: a swap with an attachment in the covered span keeps the head and names the file" {
     var r: Rig = undefined;
     try r.init(16384, .{ .tail = 150, .keep_turns = 2 });

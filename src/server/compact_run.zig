@@ -497,18 +497,18 @@ pub fn primeWithAbort(a: Alloc, cfg: http.ServerConfig, msgs: []const Value, s: 
     const lm = try http.sessionFor(cfg, ids, &.{});
     defer http.doneWith(cfg);
     if (ids.len >= lm.max_context) return;
-    if (ab) |x| {
-        const Gate = struct {
-            ab: Abort,
-            fn hook(p: *anyopaque) anyerror!void {
-                const g: *@This() = @ptrCast(@alignCast(p));
-                if (g.ab.f(g.ab.ctx)) return error.Aborted;
-            }
-        };
-        var gate: Gate = .{ .ab = x };
-        lm.st.chunk_hook = .{ .ctx = &gate, .f = Gate.hook };
-        defer lm.st.chunk_hook = null;
-    }
+    const Gate = struct {
+        ab: Abort,
+        fn hook(p: *anyopaque) anyerror!void {
+            const g: *@This() = @ptrCast(@alignCast(p));
+            if (g.ab.f(g.ab.ctx)) return error.Aborted;
+        }
+    };
+    var gate: ?Gate = if (ab) |x| .{ .ab = x } else null;
+    // function-scope defer: a defer inside the if-block would clear the hook before generate runs
+    const prev_hook = lm.st.chunk_hook;
+    defer lm.st.chunk_hook = prev_hook;
+    if (gate) |*g| lm.st.chunk_hook = .{ .ctx = g, .f = Gate.hook };
     _ = try lm.generate(a, ids, 0, null, .{ .temperature = 0 });
 }
 
@@ -694,7 +694,8 @@ pub fn idle(a: Alloc, env: *Env, conv: *cs.Conv) bool {
         const r = swapIfNeeded(a, env, conv, false);
         if (r != .compacted) return false;
         const view = compact.view(a, conv.msgs.items, conv.compactions.items) catch return true;
-        ct.primePrefix(a, env.cfg, view, env.s, env.conv_id) catch {};
+        // abortable: a request arriving mid-prime ends the prime instead of waiting out the prefill
+        primeWithAbort(a, env.cfg, view, env.s, env.conv_id, env.abort) catch {};
         return true;
     }
     if (n < trig / 10 * 6 or hasPending(conv.id) or n < retryAt(conv.id) or userWaiting()) return false;

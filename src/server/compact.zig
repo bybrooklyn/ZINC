@@ -72,6 +72,9 @@ pub fn active(msgs: []const Value, comps: []const Value) ?struct { rec: Value, t
 pub fn view(a: std.mem.Allocator, msgs: []const Value, comps: []const Value) ![]const Value {
     const act = active(msgs, comps) orelse return msgs;
     var out: std.ArrayList(Value) = .empty;
+    // leading system messages (e.g. an imported chat's) stay at the head, before the summary
+    const sys_end = leadingSystems(msgs);
+    try out.appendSlice(a, msgs[0..sys_end]);
     var m = try cs.message(a, cs.str(act.rec.object, "id") orelse "c", "user", cs.str(act.rec.object, "summary") orelse "");
     try m.object.put(a, "compaction", .{ .bool = true });
     try out.append(a, m);
@@ -79,9 +82,16 @@ pub fn view(a: std.mem.Allocator, msgs: []const Value, comps: []const Value) ![]
     return out.items;
 }
 
+/// How many leading messages are system-role (an imported chat's leading system message).
+pub fn leadingSystems(msgs: []const Value) usize {
+    var n: usize = 0;
+    while (n < msgs.len and std.mem.eql(u8, cs.str(msgs[n].object, "role") orelse "", "system")) n += 1;
+    return n;
+}
+
 /// Where the view starts in `msgs`: 0, or just after the covered message.
 pub fn viewStart(msgs: []const Value, comps: []const Value) usize {
-    return if (active(msgs, comps)) |x| x.through + 1 else 0;
+    return if (active(msgs, comps)) |x| x.through + 1 else leadingSystems(msgs);
 }
 
 /// A single message's size in tokens, estimated from its bytes (3 a token: a safe over-estimate).
@@ -129,7 +139,9 @@ fn isUser(m: Value) bool {
 /// is nothing worth covering. `from`: where the current view starts. Cuts only before a user
 /// message, so an assistant message and its tool steps (call and result) never part. The
 /// newest `keep_turns` user messages and what follows them are always kept.
-pub fn chooseCut(msgs: []const Value, from: usize, tail_tokens: usize, keep_turns: usize) ?usize {
+pub fn chooseCut(msgs: []const Value, from_in: usize, tail_tokens: usize, keep_turns: usize) ?usize {
+    // leading system messages are never cut away: they stay at the head (see view)
+    const from = @max(from_in, leadingSystems(msgs));
     // the latest allowed cut: the keep_turns-th user message from the end
     var users: usize = 0;
     var latest: ?usize = null;
