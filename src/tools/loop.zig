@@ -146,10 +146,13 @@ pub const Step = struct {
     round: usize = 0,
 };
 
-/// One round's timings (docs/29): decode (the reply's calls parsed), execute (the
-/// built-ins ran), prefill (the results encoded for the next step), next-token (the
-/// next generation's first token). Each phase summed over the round (the first step's
+/// One round's timings (docs/29), each phase summed over the round (the first step's
 /// prefill and last step's next-token are 0). Accumulates into Outcome.round.
+/// decode = parsing the reply's calls; execute = the built-ins ran; prefill = the
+/// ENCODING of the tool results (the session's prompt processing of them is the next
+/// step's prompt_ns, NOT counted here); next-token = the next step's ttft_ns (its
+/// prefill + first token), measured inside the session, not wall time in the loop.
+/// The step's own prompt_ns/work_ns are carried in gens[] for the reqlog totals.
 pub const Round = struct {
     decode_ms: f64 = 0,
     execute_ms: f64 = 0,

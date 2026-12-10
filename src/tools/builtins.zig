@@ -84,7 +84,9 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const temp = c.conversation.len == 0;
     const work = if (temp) try tempDir(a, io) else try store.workspace(a, c.conversation);
     defer if (temp) std.Io.Dir.cwd().deleteTree(io, work) catch {};
-    var r = (if (c.env.warm) |pool| pool.run(a, c.conversation, work, lang, try need(args, "code"), .{}) else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") })) catch |e| switch (e) {
+    // temp runs (no conversation) skip the warm pool: a shell bound to a temp dir
+    // deleted after the call would be useless and could be reused with a stale bind
+    var r = (if (!temp) if (c.env.warm) |pool| pool.run(a, c.conversation, work, lang, try need(args, "code"), .{}) else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") }) else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") })) catch |e| switch (e) {
         error.BwrapMissing => return .{ .ok = false, .text = sandbox.missing_hint, .summary = "No sandbox" },
         else => return e,
     };

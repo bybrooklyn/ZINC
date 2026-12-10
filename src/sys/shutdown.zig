@@ -231,10 +231,29 @@ pub fn force() noreturn {
 }
 
 /// Exit with `code` the same way: terminal back, partial file gone, nothing else.
+/// Registered exit hooks (the warm pool's scopes) run first, in registration order.
 pub fn exit(code: u8) noreturn {
+    for (exit_hooks[0..exit_hooks_n]) |h| h();
     restoreTerm();
     if (temp_len > 0) _ = c.unlink(@ptrCast(&temp_buf));
     c._exit(code);
+}
+
+// cleanups run by exit() (and before reexec, via runExitHooks): the warm pool stops
+// its scopes so no zinc-warm-* unit outlives zn. Hooks must be quick and lock-free-ish
+// (they run on the exiting thread); the watchdog's forced exit reaches them too.
+var exit_hooks: [4]*const fn () void = undefined;
+var exit_hooks_n: usize = 0;
+
+pub fn onExit(f: *const fn () void) void {
+    if (exit_hooks_n >= exit_hooks.len) return;
+    exit_hooks[exit_hooks_n] = f;
+    exit_hooks_n += 1;
+}
+
+/// Run the exit hooks without exiting (reexec: the new image must not inherit scopes).
+pub fn runExitHooks() void {
+    for (exit_hooks[0..exit_hooks_n]) |h| h();
 }
 
 // a partial output removed on a forced exit

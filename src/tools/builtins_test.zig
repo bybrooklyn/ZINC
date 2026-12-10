@@ -2,6 +2,7 @@
 //! also asks DuckDuckGo itself.
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
+const builtin = @import("builtin");
 const testing = std.testing;
 const tool = @import("tool.zig");
 const builtins = @import("builtins.zig");
@@ -125,6 +126,17 @@ test "run_code: real code in the sandbox, files back as workspace links" {
     const e = try t.call(t, &c, v.object);
     try testing.expect(e.ok and e.files.len == 0);
     try testing.expect(std.mem.startsWith(u8, e.text, "exit code 0\nstdout:\n\nstderr:\n"));
+    // with a warm pool present, a no-conversation run must still skip it (audit #4):
+    // the pool would bind a shell to the temp dir that is deleted right after
+    if (builtin.os.tag == .linux) {
+        var pool = builtins.warm.Pool.init(testing.allocator, testing.io);
+        defer pool.deinit();
+        const env2: tool.Env = .{ .io = testing.io, .store = &store, .warm = &pool };
+        var c2: tool.Ctx = .{ .arena = a, .env = &env2, .conversation = "", .first_source = 1 };
+        const e2 = try t.call(t, &c2, v.object);
+        try testing.expect(e2.ok);
+        try testing.expectEqual(@as(usize, 0), pool.stats().spawns);
+    }
 }
 
 test "addMcp: a fake server's tools registered, called and restarted through the manager" {

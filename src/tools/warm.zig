@@ -3,12 +3,17 @@
 //! a pipe round-trip, not a fresh scope+bwrap+interpreter. Each command ends with a
 //! random sentinel line carrying its exit code. One spare bash is kept ready (bound to a
 //! workspace at launch, so prepare() during a turn's generation is what hides the spawn).
-//! All shells share one pool scope (`systemd-run --user --scope`, a slept-in cgroup they
-//! join) when a user manager answers; per-shell limits are the one-shot ones (prlimit
-//! rlimits, seccomp, no network, workspace bind), a per-command CPU charge from /proc and
-//! a workspace-quota check while a command runs. A command that times out, blows its
-//! charge or kills its shell: the shell dies whole (its namespace goes with bwrap) and is
-//! replaced. Shells idle 10 min, and shells past the cap (4 live + 1 spare), are closed.
+//! Every shell gets its own scope (`systemd-run --user --scope` with the one-shot limits:
+//! the leader is `tail --pid=<zn>`, so the scope dies with zn; bwrap joins the cgroup after
+//! spawn), per-shell prlimit rlimits, seccomp, no network and a workspace bind. CPU is
+//! charged per command from the cgroup's cpu.stat; leftover children are killed after each
+//! command. A command that times out, blows its charge or kills its shell: the shell dies
+//! whole (its namespace goes with bwrap) and is replaced. Shells idle 10 min, and shells
+//! past the cap (4 live + 1 spare), are closed.
+//!
+//! bwrap's --die-with-parent fires when the spawning THREAD dies, and turns run on
+//! detached connection threads, so every shell is spawned by one long-lived pool thread:
+//! requesters queue a spawn there instead of holding the pool lock across it.
 const std = @import("std");
 const builtin = @import("builtin");
 const sb = @import("sandbox.zig");
@@ -35,40 +40,144 @@ const Shell = struct {
     work: []u8,
     kind: Kind,
     child: std.process.Child,
+    /// Waste-pipe: prlimit pid (between bwrap and the interpreter), kept so leftover
+    /// killing never mistakes the chain bwrap→prlimit→interpreter for leftovers.
+    mid_pid: i32 = -1,
     inner_pid: i32 = -1,
     driver: ?[]u8 = null,
+    /// This shell's own scope: unit name (for `systemctl stop`), cgroup path, leader pid.
+    unit: ?[]u8 = null,
+    cg: ?[]u8 = null,
+    scope_pid: i32 = -1,
     busy: bool = false,
     reaped: bool = false,
     last_used_ms: i64 = 0,
+};
+
+/// One spawn queued on the pool's spawner thread. `key`/`work` are the pool's dupes;
+/// ownership: a sync waiter frees the whole request after `done`, the spawner frees
+/// everything for an async one.
+const Mode = enum { sync_live, async_live, async_spare };
+const SpawnReq = struct {
+    mode: Mode,
+    key: []u8,
+    work: []u8,
+    kind: Kind,
+    limits: Limits,
+    done: bool = false,
 };
 
 pub const Pool = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
     shells: std.ArrayList(*Shell) = .empty,
     spare: ?*Shell = null,
-    scope_child: ?std.process.Child = null,
-    scope_unit: ?[]u8 = null,
-    scope_cg: ?[]u8 = null,
-    scope_tried: bool = false,
+    scopes_tried: bool = false,
     spawns: u64 = 0,
     runs: u64 = 0,
     hits: u64 = 0,
+    // the spawner thread (spawns every shell; see the header)
+    spawn_thread: ?std.Thread = null,
+    spawn_queue: std.ArrayList(*SpawnReq) = .empty,
+    spawner_stop: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) Pool {
         return .{ .gpa = gpa, .io = io };
     }
 
+    fn ensureSpawner(p: *Pool) bool {
+        if (builtin.os.tag != .linux) return false;
+        if (p.spawn_thread != null) return true;
+        p.spawn_thread = std.Thread.spawn(.{}, spawnerMain, .{p}) catch return false;
+        return true;
+    }
+
+    fn spawnerMain(p: *Pool) void {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        while (true) {
+            while (p.spawn_queue.items.len == 0 and !p.spawner_stop)
+                p.cond.waitUncancelable(p.io, &p.mutex);
+            if (p.spawn_queue.items.len == 0) break; // stop requested
+            const req = p.spawn_queue.swapRemove(0);
+            p.mutex.unlock(p.io);
+            if (p.doSpawn(req)) |s| {
+                p.mutex.lockUncancelable(p.io);
+                if (req.mode == .async_spare) {
+                    if (p.spare == null) p.spare = s else destroyShell(p, s);
+                } else p.shells.append(p.gpa, s) catch destroyShell(p, s);
+                req.done = true;
+                p.cond.broadcast(p.io);
+            } else |_| {
+                p.mutex.lockUncancelable(p.io);
+                req.done = true;
+                p.cond.broadcast(p.io);
+            }
+            if (req.mode != .sync_live) freeSpawnReq(p, req);
+        }
+        // stop: fail anything still queued without spawning it
+        for (p.spawn_queue.items) |req| {
+            req.done = true;
+            if (req.mode != .sync_live) freeSpawnReq(p, req);
+        }
+        p.spawn_queue.clearRetainingCapacity();
+        p.cond.broadcast(p.io);
+    }
+
+    fn freeSpawnReq(p: *Pool, req: *SpawnReq) void {
+        p.gpa.free(req.key);
+        p.gpa.free(req.work);
+        p.gpa.destroy(req);
+    }
+
+    /// Queue a spawn on the spawner thread. Sync: waits for it (still queueing our own
+    /// run_code). Async (the spare): returns at once.
+    fn requestSpawn(p: *Pool, mode: Mode, key: []const u8, work: []const u8, kind: Kind, limits: Limits) ?*SpawnReq {
+        if (!p.ensureSpawner()) return null;
+        const req = p.gpa.create(SpawnReq) catch return null;
+        req.* = .{ .mode = mode, .key = p.gpa.dupe(u8, key) catch {
+            p.gpa.destroy(req);
+            return null;
+        }, .work = p.gpa.dupe(u8, work) catch {
+            p.gpa.free(req.key);
+            p.gpa.destroy(req);
+            return null;
+        }, .kind = kind, .limits = limits };
+        p.spawn_queue.append(p.gpa, req) catch {
+            freeSpawnReq(p, req);
+            return null;
+        };
+        p.cond.signal(p.io);
+        if (mode != .sync_live) return req;
+        while (!req.done) p.cond.waitUncancelable(p.io, &p.mutex);
+        return req;
+    }
+
     pub fn deinit(p: *Pool) void {
+        p.mutex.lockUncancelable(p.io);
+        p.spawner_stop = true;
+        p.cond.broadcast(p.io);
+        p.mutex.unlock(p.io);
+        if (p.spawn_thread) |t| t.join();
+        p.spawn_thread = null;
         p.mutex.lockUncancelable(p.io);
         for (p.shells.items) |s| destroyShell(p, s);
         p.shells.deinit(p.gpa);
         if (p.spare) |s| destroyShell(p, s);
-        killScope(p);
-        if (p.scope_unit) |u| p.gpa.free(u);
-        if (p.scope_cg) |cg| p.gpa.free(cg);
+        p.spawn_queue.deinit(p.gpa);
         p.mutex.unlock(p.io);
+    }
+
+    /// Stop every live scope (reexec, shutdown.exit, pool teardown): each shell's cgroup
+    /// goes with its unit. Async-signal-safe enough not to matter here, but it takes the
+    /// pool lock, so call it from a normal thread before exiting.
+    pub fn stopScopes(p: *Pool) void {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        for (p.shells.items) |s| stopShellScope(p, s);
+        if (p.spare) |s| stopShellScope(p, s);
     }
 
     pub fn stats(p: *Pool) Stats {
@@ -86,6 +195,56 @@ pub const Pool = struct {
         return null;
     }
 
+    /// A shell whose bwrap is dead (pidfd readable): the connection thread that spawned
+    /// it died, it was killed, or it exited. Such a shell must never be written to.
+    fn shellAlive(p: *Pool, s: *Shell) bool {
+        if (s.reaped) return false;
+        const pid = s.child.id orelse return false;
+        return !childExited(p.io, pid);
+    }
+
+    /// Drop dead shells from the live list (lock held). Returns count dropped.
+    fn dropDeadLocked(p: *Pool) usize {
+        var dropped: usize = 0;
+        var i: usize = 0;
+        while (i < p.shells.items.len) {
+            const s = p.shells.items[i];
+            if (!s.busy and !p.shellAlive(s)) {
+                _ = p.shells.swapRemove(i);
+                destroyShell(p, s);
+                dropped += 1;
+                continue;
+            }
+            i += 1;
+        }
+        if (p.spare) |s| if (!p.shellAlive(s)) {
+            destroyShell(p, s);
+            p.spare = null;
+            dropped += 1;
+        };
+        return dropped;
+    }
+
+    /// Whether a shell for `key`+`kind` exists at all, live or dead-but-listed.
+    fn shellListedOld(p: *Pool, key: []const u8, kind: Kind) bool {
+        return p.find(key, kind) != null;
+    }
+
+    /// Sync spawn through the spawner thread (lock held; cond waits release it).
+    /// Returns the new shell already appended to `shells`, or null.
+    fn spawnSyncLocked(p: *Pool, key: []const u8, work: []const u8, kind: Kind, limits: Limits) ?*Shell {
+        const req = p.requestSpawn(.sync_live, key, work, kind, limits) orelse return null;
+        defer freeSpawnReq(p, req);
+        for (p.shells.items) |s| if (std.mem.eql(u8, s.key, key) and s.kind == kind) return s;
+        return null;
+    }
+
+    /// Async spare (lock held): queue it; the spawner fills `spare` when done. Unguarded:
+    /// the caller checks the caps first.
+    fn refillSpareLocked(p: *Pool, key: []const u8, work: []const u8, limits: Limits) void {
+        _ = p.requestSpawn(.async_spare, key, work, .bash, limits);
+    }
+
     /// The shell's stored workspace is its realpath (bound at launch); compare likewise.
     fn sameWork(p: *Pool, work: []const u8, stored: []const u8) bool {
         if (std.mem.eql(u8, work, stored)) return true;
@@ -99,10 +258,11 @@ pub const Pool = struct {
         return p.shells.items.len + @intFromBool(p.spare != null);
     }
 
-    /// Close shells idle past `idle_ms` as of `now` (the spare too).
+    /// Close shells idle past `idle_ms` as of `now` (the spare too) and dead shells.
     pub fn reapIdleAt(p: *Pool, now: i64) void {
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
+        _ = p.dropDeadLocked();
         var i: usize = 0;
         while (i < p.shells.items.len) {
             const s = p.shells.items[i];
@@ -119,20 +279,20 @@ pub const Pool = struct {
         };
     }
 
-    fn refillSpare(p: *Pool, key: []const u8, work: []const u8, limits: Limits) void {
-        if (p.spare != null or p.liveCount() >= max_live + 1) return;
-        if (p.spawnLocked(key, work, .bash, limits)) |s| p.spare = s else |_| {}
-    }
-
     /// Make a bash shell for `key` at `work` ready ahead of its first run_code (a
     /// tool-capable turn calls this at its start). Best effort.
     pub fn prepare(p: *Pool, key: []const u8, work: []const u8, limits: Limits) void {
         if (builtin.os.tag != .linux) return;
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
+        _ = p.dropDeadLocked();
+        if (p.find(key, .bash) != null) {
+            p.refillSpareLocked(key, work, limits);
+            return;
+        }
         var promoted = false;
-        if (p.find(key, .bash) == null and p.shells.items.len < max_live) {
-            if (p.spare) |sp| if (p.sameWork(work, sp.work)) {
+        if (p.shells.items.len < max_live) {
+            if (p.spare) |sp| if (p.shellAlive(sp) and p.sameWork(work, sp.work)) {
                 p.spare = null;
                 p.shells.append(p.gpa, sp) catch {
                     p.spare = sp;
@@ -140,28 +300,49 @@ pub const Pool = struct {
                 };
                 promoted = true;
             };
-            if (!promoted) if (p.spawnLocked(key, work, .bash, limits)) |s| {
-                p.shells.append(p.gpa, s) catch destroyShell(p, s);
-            } else |_| {};
+            if (!promoted) _ = p.requestSpawn(.async_live, key, work, .bash, limits);
         }
-        if (promoted or p.find(key, .bash) != null) p.refillSpare(key, work, limits);
+        p.refillSpareLocked(key, work, limits);
     }
 
     /// Run `code` in `key`'s warm shell at `work`; falls back to a one-shot sandbox run
-    /// when the pool is full or every matching shell is busy.
+    /// when the pool is full or every matching shell is busy. A shell found dead at
+    /// entry is dropped, and a command that dies with its shell before producing any
+    /// output is retried once on a fresh shell (never a bare 127 from a dead pipe).
     pub fn run(p: *Pool, a: std.mem.Allocator, key: []const u8, work: []const u8, lang: sb.Language, code: []const u8, limits: Limits) !Result {
         if (builtin.os.tag != .linux) return error.BwrapMissing;
         const kind: Kind = if (lang == .python) .python else .bash;
+        var attempt: usize = 0;
+        while (attempt < 2) : (attempt += 1) {
+            const out = p.runOnce(a, key, work, kind, code, limits) orelse break;
+            if (out.died_before_output and attempt == 0) {
+                var r = out.result;
+                r.deinit(a);
+                continue;
+            }
+            return out.result;
+        }
+        return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits });
+    }
+
+    /// One warm attempt. Null: no shell could serve (pool full, matching shell busy).
+    fn runOnce(p: *Pool, a: std.mem.Allocator, key: []const u8, work: []const u8, kind: Kind, code: []const u8, limits: Limits) ?ExecOut {
         p.reapIdleAt(p.nowMs());
         var sh: ?*Shell = null;
         var promoted = false;
         p.mutex.lockUncancelable(p.io);
+        _ = p.dropDeadLocked();
+        const listed = p.find(key, kind) != null;
         if (p.find(key, kind)) |s| if (!s.busy) {
             sh = s;
         };
-        if (sh == null and kind == .bash and p.spare != null and p.find(key, kind) == null and p.shells.items.len < max_live) {
+        if (sh == null and listed) {
+            p.mutex.unlock(p.io);
+            return null;
+        }
+        if (sh == null and kind == .bash and p.spare != null and p.shells.items.len < max_live) {
             const sp = p.spare.?;
-            if (p.sameWork(work, sp.work)) {
+            if (p.shellAlive(sp) and p.sameWork(work, sp.work)) {
                 p.spare = null;
                 p.shells.append(p.gpa, sp) catch {
                     p.spare = sp;
@@ -172,38 +353,43 @@ pub const Pool = struct {
                 }
             }
         }
-        if (sh == null and p.find(key, kind) == null and p.shells.items.len < max_live) {
-            if (p.spawnLocked(key, work, kind, limits)) |s| {
-                p.shells.append(p.gpa, s) catch destroyShell(p, s);
-                if (p.shells.items.len > 0 and p.shells.items[p.shells.items.len - 1] == s) sh = s;
-            } else |_| {}
+        if (sh == null and p.shells.items.len < max_live) {
+            sh = p.spawnSyncLocked(key, work, kind, limits);
+            if (sh == null) {
+                p.mutex.unlock(p.io);
+                return null;
+            }
         }
-        if (sh) |s| {
-            s.busy = true;
-            p.runs += 1;
-            p.hits += 1;
-        }
-        p.mutex.unlock(p.io);
-        if (promoted) {
-            p.mutex.lockUncancelable(p.io);
-            p.refillSpare(key, work, limits);
+        const shell = sh orelse {
             p.mutex.unlock(p.io);
-        }
-        const shell = sh orelse return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits });
-        const out = execShell(p, shell, a, code, limits);
+            return null;
+        };
+        shell.busy = true;
+        p.runs += 1;
+        p.hits += 1;
+        if (promoted) p.refillSpareLocked(key, work, limits);
+        p.mutex.unlock(p.io);
+        const alive = p.shellAlive(shell);
+        const out = if (alive) execShell(p, shell, a, code, limits) else failed(a);
         p.mutex.lockUncancelable(p.io);
         shell.busy = false;
         shell.last_used_ms = p.nowMs();
         if (out.died and removeShellLocked(p, shell)) {
-            const key_c = shell.key;
-            const work_c = shell.work;
+            const key_c = p.gpa.dupe(u8, shell.key) catch {
+                p.mutex.unlock(p.io);
+                return out;
+            };
+            defer p.gpa.free(key_c);
+            const work_c = p.gpa.dupe(u8, shell.work) catch {
+                p.mutex.unlock(p.io);
+                return out;
+            };
+            defer p.gpa.free(work_c);
             destroyShell(p, shell);
-            if (p.spawnLocked(key_c, work_c, kind, limits)) |ns| {
-                p.shells.append(p.gpa, ns) catch destroyShell(p, ns);
-            } else |_| {}
+            _ = p.requestSpawn(.async_live, key_c, work_c, kind, limits);
         }
         p.mutex.unlock(p.io);
-        return out.result;
+        return out;
     }
 
     fn removeShellLocked(p: *Pool, s: *Shell) bool {
@@ -221,36 +407,48 @@ pub const Pool = struct {
             ch.stdin = null;
             s.child.stdin = null;
         }
-        if (!s.reaped and ch.id != null and !childExited(p.io, ch.id.?)) {
-            ch.kill(p.io);
+        // reap (kill/wait close stdout/stderr themselves). Closing stdin first is the
+        // old shutdown order for a live shell; the reaped flag avoids a double close.
+        if (!s.reaped and ch.id != null) {
+            if (!childExited(p.io, ch.id.?)) ch.kill(p.io) else _ = ch.wait(p.io) catch {};
         }
+        stopShellScope(p, s);
         if (s.driver) |d| {
             std.Io.Dir.cwd().deleteFile(p.io, d) catch {};
             p.gpa.free(d);
         }
+        if (s.unit) |u| p.gpa.free(u);
+        if (s.cg) |cg| p.gpa.free(cg);
         p.gpa.free(s.key);
         p.gpa.free(s.work);
         p.gpa.destroy(s);
     }
 
-    fn ensureScope(p: *Pool, limits: Limits) void {
-        if (p.scope_tried) return;
-        p.scope_tried = true;
+    /// Start this shell's own scope (once the spawner thread asks): the leader is
+    /// `tail --pid=<zn>`, so the unit dies with zn however zn exits. One-shot limits,
+    /// no 5x sharing. Sets s.unit/s.cg/s.scope_pid on success; null (prlimit-only)
+    /// when no user manager answers. Runs only on the spawner thread.
+    fn startScope(p: *Pool, s: *Shell, limits: Limits) void {
+        if (!p.scopes_tried) {
+            p.scopes_tried = true;
+            if (!sb.scoped(p.gpa, p.io)) return;
+        }
         if (!sb.scoped(p.gpa, p.io)) return;
         var arena = std.heap.ArenaAllocator.init(p.gpa);
         defer arena.deinit();
         const ar = arena.allocator();
         const run_ = sb.which(ar, p.io, "systemd-run") orelse return;
-        const sleep = sb.which(ar, p.io, "sleep") orelse return;
+        const tail = sb.which(ar, p.io, "tail") orelse return;
         var rnd: [8]u8 = undefined;
         p.io.random(&rnd);
         const unit = std.fmt.allocPrint(ar, "zinc-warm-{x}", .{rnd}) catch return;
-        const slots: u64 = max_live + 1;
+        var zn_buf: [24]u8 = undefined;
+        const zn = std.fmt.bufPrint(&zn_buf, "{d}", .{std.c.getpid()}) catch return;
         var argv: std.ArrayList([]const u8) = .empty;
         argv.appendSlice(ar, &.{
-            run_,                                                                                                      "--user",                                                                                "--scope", "--quiet",         "--collect", "--unit",                                                                                               unit,
-            "-p",                                                                                                      std.fmt.allocPrint(ar, "MemoryMax={d}", .{limits.scope_mem_bytes * slots}) catch return, "-p",      "MemorySwapMax=0", "-p",        std.fmt.allocPrint(ar, "TasksMax={d}", .{limits.scope_tasks * @as(u32, @intCast(slots))}) catch return, "-p",
-            std.fmt.allocPrint(ar, "CPUQuota={d}%", .{limits.scope_cpu_pct * @as(u32, @intCast(slots))}) catch return, "--",                                                                                    sleep,     "infinity",
+            run_,                                                                          "--user",                                                                        "--scope", "--quiet",                                               "--collect", "--unit",                                                                   unit,
+            "-p",                                                                          std.fmt.allocPrint(ar, "MemoryMax={d}", .{limits.scope_mem_bytes}) catch return, "-p",      "MemorySwapMax=0",                                       "-p",        std.fmt.allocPrint(ar, "TasksMax={d}", .{limits.scope_tasks}) catch return, "-p",
+            std.fmt.allocPrint(ar, "CPUQuota={d}%", .{limits.scope_cpu_pct}) catch return, "--",                                                                            tail,      std.fmt.allocPrint(ar, "--pid={s}", .{zn}) catch return, "-f",        "/dev/null",
         }) catch return;
         var env = std.process.Environ.Map.init(ar);
         defer env.deinit();
@@ -259,33 +457,31 @@ pub const Pool = struct {
             if (std.c.getenv(ar.dupeSentinel(u8, k, 0) catch continue)) |v| env.put(k, std.mem.span(v)) catch {};
         var child = std.process.spawn(p.io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
         const ctl = sb.which(ar, p.io, "systemctl") orelse "";
-        if (ctl.len > 0) for (0..20) |_| {
+        var cg: ?[]u8 = null;
+        if (ctl.len > 0) for (0..40) |_| {
             if (childExited(p.io, child.id.?)) break;
-            const r = std.process.run(ar, p.io, .{ .argv = &.{ ctl, "--user", "show", "-p", "ControlGroup", "--value", unit } }) catch null;
+            const scoped_unit = std.fmt.allocPrint(ar, "{s}.scope", .{unit}) catch break;
+            const r = std.process.run(ar, p.io, .{ .argv = &.{ ctl, "--user", "show", "-p", "ControlGroup", "--value", scoped_unit } }) catch null;
             if (r) |rr| if (rr.term == .exited and rr.term.exited == 0) {
-                const cg = std.mem.trim(u8, rr.stdout, " \t\r\n");
-                if (cg.len > 0 and cg[0] == '/') {
-                    p.scope_cg = std.fmt.allocPrint(p.gpa, "/sys/fs/cgroup{s}", .{cg}) catch null;
+                const c = std.mem.trim(u8, rr.stdout, " \t\r\n");
+                if (c.len > 0 and c[0] == '/') {
+                    cg = std.fmt.allocPrint(p.gpa, "/sys/fs/cgroup{s}", .{c}) catch null;
                     break;
                 }
             };
             std.Io.sleep(p.io, .fromMilliseconds(10), .awake) catch {};
         };
         if (childExited(p.io, child.id.?)) {
-            // the scope never came up: prlimit only, as without a user manager
-            if (p.scope_cg) |cg| {
-                p.gpa.free(cg);
-                p.scope_cg = null;
-            }
+            if (cg) |c| p.gpa.free(c);
             if (child.id != null) _ = child.wait(p.io) catch {};
             return;
         }
-        p.scope_unit = p.gpa.dupe(u8, unit) catch null;
-        p.scope_child = child;
+        s.unit = p.gpa.dupe(u8, unit) catch null;
+        s.cg = cg;
+        s.scope_pid = child.id.?;
     }
 
-    fn joinScope(p: *Pool, pid: i32) void {
-        const cg = p.scope_cg orelse return;
+    fn joinScopePid(cg: []const u8, pid: i32) void {
         var path_buf: [512]u8 = undefined;
         const path = bufPrintZ(&path_buf, "{s}/cgroup.procs", .{cg}) orelse return;
         const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
@@ -296,17 +492,113 @@ pub const Pool = struct {
         _ = std.c.write(fd, line.ptr, line.len);
     }
 
-    /// Spawn under the lock (short: bwrap launches, then `true` must answer).
-    fn spawnLocked(p: *Pool, key: []const u8, work: []const u8, kind: Kind, limits: Limits) !*Shell {
+    /// Stop one shell's scope unit (its whole cgroup goes) and reap its leader.
+    fn stopShellScope(p: *Pool, s: *Shell) void {
+        if (s.unit) |u| {
+            const scoped_unit = std.fmt.allocPrint(p.gpa, "{s}.scope", .{u}) catch u;
+            defer if (scoped_unit.ptr != u.ptr) p.gpa.free(scoped_unit);
+            if (sb.which(p.gpa, p.io, "systemctl")) |ctl| {
+                if (std.process.run(p.gpa, p.io, .{ .argv = &.{ ctl, "--user", "stop", scoped_unit } })) |r| {
+                    p.gpa.free(r.stdout);
+                    p.gpa.free(r.stderr);
+                } else |_| {}
+                p.gpa.free(ctl);
+            }
+        }
+        if (s.scope_pid > 0 and !childExited(p.io, s.scope_pid)) {
+            _ = std.c.kill(s.scope_pid, std.posix.SIG.TERM);
+            var status: i32 = 0;
+            var tries: usize = 0;
+            while (tries < 100) : (tries += 1) {
+                if (std.c.waitpid(s.scope_pid, &status, std.c.W.NOHANG) != 0) break;
+                std.Io.sleep(p.io, .fromMilliseconds(10), .awake) catch {};
+            }
+            _ = std.c.kill(s.scope_pid, std.posix.SIG.KILL);
+            _ = std.c.waitpid(s.scope_pid, &status, 0);
+        }
+        s.scope_pid = -1;
+    }
+
+    /// Kill leftover children of a command (everything in the shell cgroup except
+    /// bwrap and its interpreter): background jobs must not survive their command
+    /// and escape its wall/CPU limits. NEVER cgroup.kill: the shell lives in the
+    ///_same cgroup and would die with them. No cgroup: inner pid's children.
+    fn killLeftovers(p: *Pool, s: *Shell) void {
+        _ = p;
+        if (s.cg) |cg| {
+            var path_buf: [512]u8 = undefined;
+            const path = bufPrintZ(&path_buf, "{s}/cgroup.procs", .{cg}) orelse return;
+            const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            if (fd < 0) return;
+            defer _ = std.c.close(fd);
+            var buf: [4096]u8 = undefined;
+            const n = std.c.read(fd, &buf, buf.len);
+            if (n <= 0) return;
+            var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
+            while (it.next()) |t| {
+                const c = std.fmt.parseInt(i32, std.mem.trim(u8, t, " \t\r"), 10) catch continue;
+                if (c == s.child.id orelse -1) continue;
+                if (c == s.mid_pid) continue;
+                if (c == s.inner_pid) continue;
+                if (c == s.scope_pid) continue;
+                _ = std.c.kill(c, std.posix.SIG.KILL);
+            }
+        }
+        // always also reap the interpreter's own children: a job whose cgroup join
+        // failed (or which reparented) still dies with its command
+        if (s.inner_pid > 0) killChildrenOf(s.inner_pid);
+    }
+
+    fn killChildrenOf(pid: i32) void {
+        if (pid <= 0 or builtin.os.tag != .linux) return;
+        var path_buf: [64]u8 = undefined;
+        const path = bufPrintZ(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) orelse return;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        var buf: [256]u8 = undefined;
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n <= 0) return;
+        var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
+        while (it.next()) |t| {
+            const c = std.fmt.parseInt(i32, t, 10) catch continue;
+            killChildrenOf(c);
+            _ = std.c.kill(c, std.posix.SIG.KILL);
+        }
+    }
+
+    /// CPU charge (usec) of the shell's cgroup from cpu.stat; null without one.
+    fn cgCpuUsec(cg: []const u8) ?u64 {
+        var path_buf: [512]u8 = undefined;
+        const path = bufPrintZ(&path_buf, "{s}/cpu.stat", .{cg}) orelse return null;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return null;
+        defer _ = std.c.close(fd);
+        var buf: [512]u8 = undefined;
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n <= 0) return null;
+        var it = std.mem.tokenizeAny(u8, buf[0..@intCast(n)], " \n");
+        while (it.next()) |tok| {
+            if (!std.mem.eql(u8, tok, "usage_usec")) continue;
+            const v = it.next() orelse return null;
+            return std.fmt.parseInt(u64, v, 10) catch null;
+        }
+        return null;
+    }
+
+    /// Spawn one shell. Runs ONLY on the spawner thread (bwrap's PDEATHSIG parent is
+    /// that thread, which outlives every connection thread).
+    fn doSpawn(p: *Pool, req: *SpawnReq) !*Shell {
         const io = p.io;
+        const kind = req.kind;
+        const limits = req.limits;
         var handed = false;
         var arena = std.heap.ArenaAllocator.init(p.gpa);
         defer arena.deinit();
         const ar = arena.allocator();
         const bwrap = sb.which(ar, io, "bwrap") orelse return error.BwrapMissing;
         const prlimit = sb.which(ar, io, "prlimit") orelse return error.BwrapMissing;
-        const work_real = try std.Io.Dir.cwd().realPathFileAlloc(io, work, ar);
-        p.ensureScope(limits);
+        const work_real = try std.Io.Dir.cwd().realPathFileAlloc(io, req.work, ar);
         var driver: ?[]u8 = null;
         errdefer if (!handed) if (driver) |d| {
             std.Io.Dir.cwd().deleteFile(io, d) catch {};
@@ -331,14 +623,15 @@ pub const Pool = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(ar, try sb.bwrapArgv(ar, bwrap, work_real, if (filter >= 0) filter else -1, limits, script));
         // no --cpu: it would charge the shell's whole lifetime. execShell charges
-        // each command instead (from /proc).
+        // each command instead (from the shell cgroup's cpu.stat).
         try argv.appendSlice(ar, &.{
             prlimit, try std.fmt.allocPrint(ar, "--as={d}", .{limits.mem_bytes}), try std.fmt.allocPrint(ar, "--fsize={d}", .{limits.file_bytes}), try std.fmt.allocPrint(ar, "--nproc={d}", .{limits.procs}), "--core=0", "--nofile=1024", "--",
         });
         if (kind == .bash) try argv.appendSlice(ar, &.{ "bash", "--noprofile", "--norc" }) else try argv.appendSlice(ar, &.{ "python3", "-u", "/code/driver.py" });
         var env = std.process.Environ.Map.init(ar);
         try env.put("PATH", "/usr/bin:/bin");
-        if (p.scope_child != null) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
+        const scoped = sb.scoped(p.gpa, io);
+        if (scoped) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
             if (std.c.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
         const pass: []const std.Io.File = if (filter >= 0) &.{.{ .handle = filter, .flags = .{ .nonblocking = false } }} else &.{};
         var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe, .inherit_files = pass });
@@ -346,7 +639,7 @@ pub const Pool = struct {
             child.kill(io);
             _ = child.wait(io) catch {};
         };
-        const key_c = try p.gpa.dupe(u8, key);
+        const key_c = try p.gpa.dupe(u8, req.key);
         errdefer if (!handed) p.gpa.free(key_c);
         const work_c = try p.gpa.dupe(u8, work_real);
         errdefer if (!handed) p.gpa.free(work_c);
@@ -354,12 +647,17 @@ pub const Pool = struct {
         errdefer if (!handed) p.gpa.destroy(s);
         s.* = .{ .key = key_c, .work = work_c, .kind = kind, .child = child, .driver = driver, .last_used_ms = p.nowMs() };
         handed = true;
-        s.inner_pid = innerPid(child.id.?);
-        if (p.scope_child != null) {
-            p.joinScope(child.id.?);
-            if (s.inner_pid > 0) p.joinScope(s.inner_pid);
+        s.inner_pid = innerPidRetry(child.id.?, io, &s.mid_pid);
+        if (scoped) {
+            p.startScope(s, limits);
+            if (s.cg) |cg| {
+                joinScopePid(cg, child.id.?);
+                if (s.inner_pid > 0) joinScopePid(cg, s.inner_pid);
+            }
         }
+        p.mutex.lockUncancelable(io);
         p.spawns += 1;
+        p.mutex.unlock(io);
         var pl = limits;
         pl.wall_ms = 10_000;
         pl.cpu_s = 10;
@@ -387,31 +685,21 @@ fn childExited(io: std.Io, pid: i32) bool {
     const fd: i32 = @intCast(rc);
     defer _ = std.c.close(fd);
     var pf = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-    return std.c.poll(&pf, 1, 20) > 0;
+    return std.c.poll(&pf, 1, 0) > 0;
 }
 
-/// Kills the scope's sleeper (its cgroup, with any shells joined) when the pool dies.
-fn killScope(p: *Pool) void {
-    // stop the unit (its whole cgroup goes), then reap the sleeper by raw pid
-    if (p.scope_unit) |u| if (sb.which(p.gpa, p.io, "systemctl")) |ctl| {
-        if (std.process.run(p.gpa, p.io, .{ .argv = &.{ ctl, "--user", "stop", u } })) |r| {
-            p.gpa.free(r.stdout);
-            p.gpa.free(r.stderr);
-        } else |_| {}
-        p.gpa.free(ctl);
-    };
-    if (p.scope_child) |c| if (c.id) |pid| {
-        _ = std.c.kill(pid, std.posix.SIG.TERM);
-        var status: i32 = 0;
-        var tries: usize = 0;
-        while (tries < 200) : (tries += 1) {
-            const r = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-            if (r != 0) break;
-            std.Io.sleep(p.io, .fromMilliseconds(10), .awake) catch {};
-        }
-        _ = std.c.kill(pid, std.posix.SIG.KILL);
-        _ = std.c.waitpid(pid, &status, 0);
-    };
+/// childExited with a grace period: a shell that just exited (EOF on its pipes)
+/// needs a moment before pidfd reports it; without the grace we SIGKILL a corpse
+/// and report 137 instead of its real exit code.
+fn childExitedWait(io: std.Io, pid: i32, grace_ms: i32) bool {
+    _ = io;
+    if (builtin.os.tag != .linux) return false;
+    const rc = std.os.linux.pidfd_open(pid, 0);
+    if (std.os.linux.errno(rc) != .SUCCESS) return false;
+    const fd: i32 = @intCast(rc);
+    defer _ = std.c.close(fd);
+    var pf = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+    return std.c.poll(&pf, 1, grace_ms) > 0;
 }
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
@@ -419,6 +707,23 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
     if (s.len >= buf.len) return null;
     buf[s.len] = 0;
     return buf[0..s.len :0];
+}
+
+/// Host pid of the interpreter inside bwrap, or -1. bwrap runs prlimit, prlimit runs
+/// the interpreter, so walk two levels (the leaf's children are the command's jobs).
+/// bwrap forks right after exec; retry briefly so a slow fork does not lose it.
+fn innerPidRetry(bwrap_pid: i32, io: std.Io, mid_out: *i32) i32 {
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const mid = innerPid(bwrap_pid);
+        if (mid > 0) {
+            mid_out.* = mid;
+            const leaf = innerPid(mid);
+            if (leaf > 0) return leaf;
+        }
+        std.Io.sleep(io, .fromMilliseconds(2), .awake) catch {};
+    }
+    return -1;
 }
 
 /// Host pid of the interpreter inside bwrap (bwrap's direct child), or -1.
@@ -468,14 +773,20 @@ fn ticksPerSec() f64 {
     return if (n > 0) @floatFromInt(n) else 100;
 }
 
-const ExecOut = struct { result: Result, died: bool };
+const ExecOut = struct {
+    result: Result,
+    died: bool,
+    /// Died before a single byte of output: a dead pipe, not the command's fault.
+    /// run() retries once on a fresh shell.
+    died_before_output: bool = false,
+};
 
 fn owned(a: std.mem.Allocator, items: []const u8) []u8 {
     return a.dupe(u8, items) catch @constCast(&[_]u8{});
 }
 
 fn failed(a: std.mem.Allocator) ExecOut {
-    return .{ .died = true, .result = .{
+    return .{ .died = true, .died_before_output = true, .result = .{
         .stdout = owned(a, ""),
         .stderr = owned(a, ""),
         .exit_code = 127,
@@ -523,6 +834,9 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
         framed.print(a, "#@ {d} {d} {s}\n{s}\n", .{ code.len, fsize, marker, code }) catch return failed(a);
     }
 
+    // charge CPU from the shell cgroup's cpu.stat (all processes incl. children),
+    // falling back to the inner pid's /proc ticks when there is no cgroup
+    const cg_cpu0: ?u64 = if (s.cg) |cg| Pool.cgCpuUsec(cg) else null;
     const cpu0 = cpuTicks(s.inner_pid);
     const sent = sendAll(p, &s.child, framed.items, deadline);
     var out: std.ArrayList(u8) = .empty;
@@ -575,7 +889,12 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
             if (now >= next_check) {
                 next_check = now + 50;
                 if (cpu_hit) break :pump;
-                if (cpu0) |c0| if (cpuTicks(s.inner_pid)) |c1| {
+                if (cg_cpu0) |c0| {
+                    if (s.cg) |cg| if (Pool.cgCpuUsec(cg)) |c1| {
+                        const used_s = @as(f64, @floatFromInt(c1 -| c0)) / 1e6;
+                        if (used_s >= @as(f64, @floatFromInt(limits.cpu_s))) cpu_hit = true;
+                    };
+                } else if (cpu0) |c0| if (cpuTicks(s.inner_pid)) |c1| {
                     const used_s = @as(f64, @floatFromInt(c1 -| c0)) / ticksPerSec();
                     if (used_s >= @as(f64, @floatFromInt(limits.cpu_s))) cpu_hit = true;
                 };
@@ -609,14 +928,18 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
         }
     }
     if (timed_out or quota_hit or cpu_hit or died) {
-        // the shell is suspect (or gone): kill it whole; run() replaces it
+        // the shell is suspect (or gone): kill it whole; run() replaces it. Give a
+        // just-exited shell a grace first so its real exit code survives (137 otherwise).
         var ch = s.child;
-        if (ch.id != null and !childExited(io, ch.id.?)) ch.kill(io);
+        if (ch.id != null and !childExitedWait(io, ch.id.?, 200)) ch.kill(io);
         s.child = ch;
         if (ch.id == null) s.reaped = true;
         died = true;
     }
     if (have_rc and !died) {
+        // healthy shell, but background jobs belong to this command: kill leftovers
+        // now so they cannot eat the next call or escape the charge (see Pool.killLeftovers).
+        Pool.killLeftovers(p, s);
         // a healthy shell: give stderr a brief grace to land, then we are done
         var grace = p.nowMs() + 2;
         while (p.nowMs() < grace) {
@@ -659,6 +982,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
     const full = quota_hit or (limits.quota_bytes > 0 and (used >= limits.quota_bytes or ws.usage(after, cut2) >= limits.quota_bytes));
     return .{
         .died = died,
+        .died_before_output = died and !have_rc and out.items.len == 0 and err.items.len == 0 and !timed_out and !cpu_hit and !quota_hit,
         .result = .{
             .stdout = owned(a, out.items),
             .stderr = owned(a, err.items),
@@ -669,7 +993,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
             .killed_oom = oom,
             .truncated = truncated,
             .quota_full = full,
-            .scoped = p.scope_child != null,
+            .scoped = s.cg != null,
         },
     };
 }
@@ -727,6 +1051,11 @@ const py_driver =
     \\            return None
     \\        data += chunk
     \\    return data
+    \\marker = None
+    \\def _exec(code, gg):
+    \\    # marker lives only in the driver frame; user code gets gg as both
+    \\    # globals and locals, so it cannot reach the marker via locals()
+    \\    exec(code, gg, gg)
     \\while True:
     \\    hdr = b""
     \\    while not hdr.endswith(b"\n"):
@@ -742,6 +1071,7 @@ const py_driver =
     \\        resource.setrlimit(resource.RLIMIT_FSIZE, (int(parts[2]), int(parts[2])))
     \\    except (ValueError, OSError):
     \\        pass
+    \\    # marker lives only in this frame (never in g); user locals is its own dict
     \\    marker = parts[3].decode()
     \\    data = readn(n)
     \\    if data is None:
@@ -753,7 +1083,7 @@ const py_driver =
     \\    sys.stdout, sys.stderr = out_buf, err_buf
     \\    rc = 0
     \\    try:
-    \\        exec(compile(data.decode(), "<run_code>", "exec"), g)
+    \\        _exec(compile(data.decode(), "<run_code>", "exec"), g)
     \\    except SystemExit as e:
     \\        rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     \\    except BaseException:

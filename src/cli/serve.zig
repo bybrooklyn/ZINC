@@ -371,6 +371,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var search = tools.engines.load(arena, io, try std.fmt.allocPrint(arena, "{s}/search.json", .{data}));
     search.cache = try std.fmt.allocPrint(arena, "{s}/cache/searx-public.json", .{data});
     if (tools_on and search.backend != .ddg) try out.print("zn serve: web search through {s} (search.json)\n", .{tools.engines.name(search.backend)});
+    var favicons_cache: tools.favicons.Cache = .{ .dir = try std.fmt.allocPrint(arena, "{s}/favicons", .{data}), .io = io };
+    var prefetch_wire: ?tools.prefetch.Prefetch = if (search_prefetch_on) .{} else null;
+    defer if (prefetch_wire) |*p| p.join();
     var warm_pool: tools.warm.Pool = .init(gpa, io);
     defer warm_pool.deinit();
     var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search, .favicons = &favicons_cache, .search_off = !search_prefetch_on, .prefetch = if (prefetch_wire) |*p| p else null, .warm = if (tools_on) &warm_pool else null } };
@@ -476,6 +479,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
         try out.writeAll("zn serve: restarting\n");
         try out.flush();
+        shutdown.runExitHooks(); // stop the warm scopes: exec would inherit them
         reexec();
         try out.writeAll("zn serve: restart failed (exec)\n");
     }
