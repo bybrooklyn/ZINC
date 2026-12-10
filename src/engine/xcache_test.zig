@@ -251,6 +251,7 @@ test "two fills into a layer's only slot in one token leave one expert mapped" {
 test "cached experts in every format (BP2, BP3, Q4 gate_up and down) are the CPU's bit for bit" {
     try everyFormat(H, I);
     try everyFormat(640, 384); // terms a row not a power of two: 10 and 6
+    try everyFormat(128, 128); // the wide tiny shape: lanes 2, P 16
 }
 
 fn everyFormat(comptime hh: usize, comptime ii: usize) !void {

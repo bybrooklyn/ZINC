@@ -119,6 +119,7 @@ void main() {
         sq[t] = qv, sk[t] = kv;
     }
     barrier();
+    memoryBarrierBuffer();
     uint done = t == 0 ? atomicAdd(U32(p.cnt).v[kh], 1u) : 0;
     if (t < 128) {
         sq[t] *= p.qscale * inversesqrt(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
@@ -129,6 +130,7 @@ void main() {
     float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(b.v[h]);
     float o = head(S, decay, beta, sv[j], rg, j);
     if (t == 0) last = done == p.rep - 1 ? 1u : 0u;
+    memoryBarrierBuffer();
     barrier();
     if (last != 0 && t < 128) { // every workgroup of this key head has read its q/k history
         convPut(cq, hq, iq);

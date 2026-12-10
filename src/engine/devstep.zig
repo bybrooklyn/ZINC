@@ -37,7 +37,7 @@ pub var no_fuse = false;
 pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
 pub var gpu_attn = false;
-/// Decode's PLE core on the GPU (k_ple_core, CUDA only); ZINC_PLE_GPU=1 turns it on.
+/// Decode's PLE core on the GPU (k_ple_core); ZINC_PLE_GPU=1 turns it on.
 pub var ple_gpu = false;
 /// zn bench step: the router's logits replaced by these, [layers][experts] in VRAM.
 pub var bench_logits: ?hal.DevPtr = null;
@@ -281,7 +281,7 @@ pub const Dev = struct {
         if (libc.getenv("ZINC_GPU_ATTN")) |v| {
             gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         } else if (!@import("builtin").is_test) gpu_attn = true;
-        // the PLE core on the GPU (ZINC_PLE_GPU=1; k_ple_core is CUDA-only, checked per step)
+        // the PLE core on the GPU (ZINC_PLE_GPU=1)
         if (libc.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0");
         gpu.graphs_on = hal.Backend.graphsAvailable() and libc.getenv("ZINC_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
@@ -517,7 +517,7 @@ pub const Dev = struct {
     /// False (nothing touched) when this layer cannot run there: the caller takes the CPU path.
     fn pleStep(d: *Dev, c: anytype, st: *State, p: anytype, ps: *ple.PleState, token: u32, li: usize) !bool {
         const gpu = d.gpu;
-        if (d.ple_off or hal.metal or hal.vulkan() or hal.hip) return false; // (CUDA only)
+        if (d.ple_off or hal.metal or hal.hip) return false; // (no k_ple_core on Metal/HIP)
         if (gpu.find(p.key) == null or gpu.find(p.value) == null) return false;
         if (d.k_ple == null) d.k_ple = gpu.func("k_ple_core") catch {
             d.ple_off = true;
