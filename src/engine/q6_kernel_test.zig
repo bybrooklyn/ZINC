@@ -71,9 +71,10 @@ fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u16, rnd: std.Random) !vo
     try gpu.launch(try gpu.func(mvs8), sv.grid, sv.block, 0, &p0);
     var p1 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y1, &a_rows };
     try gpu.launch(try gpu.func(mvs6), sv.grid, sv.block, 0, &p1);
-    var p2 = [_]?*anyopaque{ &a_w8, &a_xq, &a_xs, &a_y2, &a_rows, &a_n };
+    // one matrix: every group member is the same y (Group.at's e0 = rows sends every row there)
+    var p2 = [_]?*anyopaque{ &a_w8, &a_xq, &a_xs, &a_y2, &a_y2, &a_y2, &a_y2, &a_rows, &a_rows, &a_rows, &a_rows, &a_n };
     try gpu.launch(try gpu.func(mms8), sm.grid, sm.block, 0, &p2);
-    var p3 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y3, &a_rows, &a_n };
+    var p3 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y3, &a_y3, &a_y3, &a_y3, &a_rows, &a_rows, &a_rows, &a_rows, &a_n };
     try gpu.launch(try gpu.func(mms6), sm.grid, sm.block, 0, &p3);
 
     const lens = [4]usize{ rows, rows, nx * rows, nx * rows };

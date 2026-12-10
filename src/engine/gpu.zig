@@ -1218,7 +1218,8 @@ pub const Gpu = struct {
         var cols: u32 = @intCast(cols_n);
         var nn: u32 = @intCast(n);
         var gl: u32 = w.gl;
-        const warp = @max(rows_n, w.group_rows) >= warp_rows_min;
+        const key = @max(rows_n, w.group_rows); // the step's shape
+        const warp = key >= warp_rows_min;
         const ggrid: [3]u32 = .{ if (warp) (rows + 7) / 8 else rows, (nn + 7) / 8, 1 };
         if (w.q6) { // mms_q6q8 at the T mms_q8q8 would take
             if (!self.act8 or cols_n % 64 != 0) return error.Q6NeedsAct8;
@@ -1227,7 +1228,8 @@ pub const Gpu = struct {
             var pq = self.bq;
             var ps = self.bs;
             if (prof.on) prof.shape(rows_n, cols_n);
-            var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &nn };
+            // one matrix: every group member is y0 (Group.at's e0 = rows sends every row there)
+            var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &py, &py, &py, &rows, &rows, &rows, &rows, &nn };
             const sh = spec.shapeMulti(.q6q8, rows_n, cols_n, k.t);
             return self.launch(k.f, sh.grid, sh.block, 0, &p);
         }
