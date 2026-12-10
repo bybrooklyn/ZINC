@@ -855,6 +855,8 @@ pub const Session = struct {
             // each drafter scored by how many of its own drafts lead what came out
             const emitted = tokens[1 .. round.consumed + 1];
             const own_accepted = leading(own, emitted);
+            // a plain argmax round's streams go to the drafter as one step's would;
+            // Depth times it as a plain (1-row) round in `timed` below
             if (alt_v > 0) {
                 const alt_accepted = leading(alt_out[0..alt_v], emitted);
                 if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, alt_accepted, alt_v);
@@ -917,7 +919,9 @@ pub const Session = struct {
         if (a == null and b == null or toks.len > top.len) return;
         const V = self.model.cfg.vocab_size;
         const ids = if (self.st.dev != null and round.verified_draft and self.greedyRounds(params)) verify_dev.ids(self.st.dev.?) else null;
-        for (top[0..toks.len], 0..) |*t, r| t.* = if (ids) |g| g[r] else sampler.argmax(logits[r * V ..][0..V]);
+        if (round.plain_id) |pid| { // a plain argmax round: only the last node's top is the id
+            for (top[0..toks.len], 0..) |*t, r| t.* = if (r == toks.len - 1) pid else sampler.argmax(logits[r * V ..][0..V]);
+        } else for (top[0..toks.len], 0..) |*t, r| t.* = if (ids) |g| g[r] else sampler.argmax(logits[r * V ..][0..V]);
         if (a) |f| f(options.drafter.ctx, toks, top[0..toks.len]);
         if (b) |f| f(options.alt.?.ctx, toks, top[0..toks.len]);
     }
@@ -951,7 +955,7 @@ pub const Session = struct {
         return self.st.decodeNow() - start;
     }
 
-    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool, tree: bool = false, alt_won: bool = false };
+    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool, tree: bool = false, alt_won: bool = false, plain_id: ?u32 = null };
 
     /// A path's verification: the drafts after its root accepted while they match the
     /// samples (or up to a stop); position is the row of the next sample.
@@ -1068,6 +1072,25 @@ pub const Session = struct {
         // no VRAM for a round's buffers: the drafts go unverified, a plain step instead
         const k = if (dev != null and k_in > 0 and !verify_dev.ready(self.model, &self.st, dev.?, k_in + 1)) 0 else k_in;
         const streams = if (rows.len > 0) rows[0 .. (k + 1) * W] else null;
+        // No draft, greedy, device trunk: plain greedy's own path (stepArgmax) -
+        // the id only comes down, no logits row, no host sample; the caller keeps
+        // the carried id in step with plain decode (next_id). A stream drafter
+        // (MTP head) still gets the step's streams, as one plain step feeds it.
+        if (dev != null and k == 0 and self.greedyStep(params) and alt.len == 0) {
+            const d = dev.?;
+            const start = self.st.decodeNow();
+            if (d.ad) |a| if (a.pos != self.st.pos) try a.sync(&self.st); // rows from rounds
+            d.want_streams = streams != null;
+            defer d.want_streams = false;
+            const id = try self.model.stepArgmax(&self.st, tokens[0]);
+            if (id) |x| {
+                if (streams) |out| @memcpy(out, self.st.streams);
+                self.spec_stats.plain_ns += self.decodeElapsed(start);
+                tokens[1] = x;
+                return .{ .consumed = 1, .accepted = 0, .sample_ns = 0, .verified_draft = false, .plain_id = x };
+            }
+            // no trunk after all: fall through to the full-logits step below
+        }
         if (dev) |d| { // on the GPU trunk: one device step, or a batched round
             if (k == 0) {
                 const start = self.st.decodeNow();

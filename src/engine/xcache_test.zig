@@ -363,17 +363,22 @@ test "the hits and the CPU's rows sum on the GPU in routing order, as the CPU su
     }
 }
 
-test "routeRows needs the round's rows reserved: it never writes past table" {
+test "routeRows: table/wts are sized at init and never move (plain graphs keep their signatures)" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     const x = (try xcache.XCache.init(gpa, gpu, 1, E, H, I, 0, 2, .{})).?;
     defer x.deinit();
+    const table0 = x.table;
+    const wts0 = x.wts;
     const lg = try gpu.allocF32(2 * E);
     defer gpu.freeDev(lg);
     try gpu.put(lg, &[_]f32{ 0.5, 1, 2, 3, 0.5, 1, 2, 3 });
-    try testing.expectError(error.RouteRowsUnreserved, x.routeRows(lg, E, 2, true, 2));
+    // rows are pre-reserved at init: no reserve needed, and none may move them
     try x.reserveRows(2);
+    try testing.expectEqual(table0, x.table);
+    try testing.expectEqual(wts0, x.wts);
+    try testing.expectError(error.RouteRowsUnreserved, x.reserveRows(xcache.max_route_rows + 1));
     try x.routeRows(lg, E, 2, true, 2);
     // row r's block: count, then the top 2 experts ascending: 2 (2.0), 3 (3.0)
     var tab: [2 * (1 + 2)]u32 = undefined;

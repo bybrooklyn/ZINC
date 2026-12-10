@@ -16,6 +16,10 @@ const xslab = @import("xslab.zig");
 
 const Ptr = hal.DevPtr;
 pub const max_hits = 8;
+/// Rows table/wts are sized for once, at init: a round's first reserveRows used to
+/// free and realloc them, moving the pointers every plain-step graph segment had
+/// hashed in - the next plain step re-recorded them all (80 on the 40-layer rig).
+pub const max_route_rows = 66; // the widest round (spec_sel.max_rows)
 /// Slab size of the slot pool (xslab.zig) and a slot stride other than slot_bytes (tests: a
 /// slab a rank of slots on the tiny model).
 pub var slab_bytes: usize = 64 << 20;
@@ -71,7 +75,7 @@ pub const XCache = struct {
     // per-layer work buffers in VRAM
     table: Ptr, // [count | slots..] u32; routeRows: [rows][1 + k]
     wts: Ptr, // [max_hits] f32; routeRows: [rows][k]
-    route_rows: usize = 1, // rows table/wts hold for routeRows (reserveRows grows them)
+    route_rows: usize = max_route_rows, // rows table/wts hold (sized once at init, never moved)
     gu: Ptr, // [max_hits][2I] f32
     aq: Ptr, // [max_hits][I] i8
     as: Ptr, // [max_hits][I/64] f32
@@ -169,8 +173,8 @@ pub const XCache = struct {
         x.phys = try gpa.alloc(u32, n);
         for (x.phys, 0..) |*v, i| v.* = @intCast(i);
         x.lbp = try gpa.alloc(bpx.Layer, layers);
-        x.table = try gpu.allocF32(1 + max_hits);
-        x.wts = try gpu.allocF32(max_hits);
+        x.table = try gpu.allocF32(max_route_rows * (1 + max_hits));
+        x.wts = try gpu.allocF32(max_route_rows * max_hits);
         x.gu = try gpu.allocF32(max_hits * 2 * inter);
         x.aq = try gpu.allocF32(max_hits * inter / 4);
         x.as = try gpu.allocF32(max_hits * inter / 64);
@@ -535,21 +539,12 @@ pub const XCache = struct {
         try x.gpu.launch(x.k[6], .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
     }
 
-    /// Before a round of n rows: table/wts hold n rows (a few KB), grown between rounds,
-    /// never inside one (a graph capture cannot allocate).
+    /// Before a round of n rows: table/wts hold n rows. They are sized once at init
+    /// (max_route_rows), so this only checks: reallocating would move the pointers
+    /// the plain step's recorded graphs hashed in, forcing their re-recording.
     pub fn reserveRows(x: *XCache, n: usize) !void {
         if (n <= x.route_rows) return;
-        try x.gpu.segEnd(); // nothing buffered may still read the old table
-        const want = @max(n, 2 * x.route_rows);
-        const table = try x.gpu.allocF32(want * (1 + max_hits));
-        errdefer x.gpu.freeDev(table);
-        const wts = try x.gpu.allocF32(want * max_hits);
-        errdefer x.gpu.freeDev(wts);
-        x.gpu.freeDev(x.table);
-        x.gpu.freeDev(x.wts);
-        x.table = table;
-        x.wts = wts;
-        x.route_rows = want;
+        return error.RouteRowsUnreserved;
     }
 
     fn putHits(x: *XCache, slots: []const u32, weights: []const f32) !void {

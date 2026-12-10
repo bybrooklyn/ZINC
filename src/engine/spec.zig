@@ -417,6 +417,36 @@ test "Depth: deep while drafts hold, plain once they miss, back after" {
     try std.testing.expect(e.usual(16) <= 1);
 }
 
+test "Depth: measured argmax-step costs gate drafting - misses back off, repeat prompts draft" {
+    // measured shape of the real-model run (n-lookup-2.out): a plain argmax step
+    // 15 ms, a round of 2 rows 35 ms. Expected accepted x plain ms must cover the
+    // round's extra ms for a draft to be worth it.
+    var d: Depth = .{};
+    for (0..2) |_| {
+        d.timed(1, 15 * std.time.ns_per_ms, 0, 0, null);
+        d.timed(2, 35 * std.time.ns_per_ms, 0, 0, null);
+    }
+    @memset(&d.p, 0.0); // drafts that never hold
+    for (0..64) |_| try std.testing.expectEqual(@as(usize, 0), d.usual(1));
+    // expected accepted 0.4 of the 1 extra row the 35 ms round buys over 15 ms:
+    // 0.4 * 15 = 6 < 35 ms: the regular pick stays plain (probes aside, <= 1 in 32)
+    @memset(&d.p, 0.4);
+    var probes: usize = 0;
+    for (0..64) |_| probes += @intFromBool(d.pick(8) > 0);
+    try std.testing.expect(probes * 16 <= 64); // at most 1 in 16 rounds is a probe
+    try std.testing.expectEqual(@as(usize, 0), d.usual(16));
+    // a repeat prompt: drafts hold (0.9): expected 0.9 * 15 > 35 - 15 pays
+    @memset(&d.p, 0.9);
+    var drafted: usize = 0;
+    for (0..64) |_| if (d.pick(8) > 0) { drafted += 1; };
+    try std.testing.expect(drafted > 0);
+    // cheap rounds (the tiny model): drafts pay at modest acceptance
+    var e: Depth = .{};
+    for (0..2) |_| for (1..10) |n| e.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0, null);
+    @memset(&e.p, 0.9);
+    try std.testing.expect(e.usual(64) >= 1);
+}
+
 pub const RoundTiming = struct {
     rounds: u64 = 0,
     total_ns: u64 = 0,
