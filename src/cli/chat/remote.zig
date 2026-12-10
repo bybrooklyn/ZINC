@@ -126,6 +126,20 @@ pub const Remote = struct {
         r.err_msg = std.fmt.bufPrint(&r.err_buf, fmt, args) catch "server error";
         return error.Server;
     }
+
+    /// POST /zinc/tools/approve {conversation,id,decision} (docs/29).
+    pub fn approve(r: *Remote, id: []const u8, conv: []const u8, decision: []const u8) !void {
+        var arena_state = std.heap.ArenaAllocator.init(r.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const payload = try std.fmt.allocPrint(a, "{{\"conversation\":\"{s}\",\"id\":\"{s}\",\"decision\":\"{s}\"}}", .{ conv, id, decision });
+        const fd = hc.connect(r.port, 10) orelse return error.Server;
+        defer _ = std.c.close(fd);
+        try hc.send(a, fd, "POST", r.port, "/zinc/tools/approve", r.key, payload);
+        var buf: [512]u8 = undefined;
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n < 12 or hc.status(buf[0..@intCast(n)]) != 200) return error.Server;
+    }
 };
 
 /// Reading the SSE reply: deltas to the sink, timings to the stats.
@@ -172,6 +186,11 @@ const Stream = struct {
 
     /// One SSE event; true at [DONE].
     fn event(s: *Stream, ev: []const u8) !bool {
+        if (std.mem.indexOf(u8, ev, "event: zinc") != null) {
+            var zl = std.mem.splitScalar(u8, ev, '\n');
+            while (zl.next()) |l| if (std.mem.startsWith(u8, l, "data: ")) try s.zincEvent(l[6..]);
+            return false;
+        }
         var lines = std.mem.splitScalar(u8, ev, '\n');
         while (lines.next()) |l| {
             if (!std.mem.startsWith(u8, l, "data: ")) continue; // keep-alives
@@ -199,6 +218,32 @@ const Stream = struct {
             }
         }
         return false;
+    }
+
+    /// A zinc tool event: tool_end -> one-line summary; tool_approval -> prompt + POST.
+    fn zincEvent(s: *Stream, json: []const u8) !void {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, s.a, json, .{}) catch return;
+        if (v != .object) return;
+        const o = v.object;
+        const typ = str(o.get("type")) orelse return;
+        if (std.mem.eql(u8, typ, "tool_end")) {
+            const ok = if (o.get("ok")) |b| b == .bool and b.bool else true;
+            const ms: i64 = if (o.get("ms")) |m| if (m == .integer) m.integer else 0 else 0;
+            if (s.sink.tool) |f| try f(s.sink.ctx, json, str(o.get("summary")) orelse "", str(o.get("preview")) orelse "", ok, ms);
+            return;
+        }
+        if (std.mem.eql(u8, typ, "tool_approval")) {
+            const id = str(o.get("id")) orelse return;
+            const conv = str(o.get("conversation")) orelse "";
+            const args = if (o.get("args")) |a2| std.json.Stringify.valueAlloc(s.a, a2, .{}) catch "{}" else "{}";
+            const decision: []const u8 = blk: {
+                if (s.sink.approve) |f| {
+                    if (try f(s.sink.ctx, str(o.get("name")) orelse "tool", args, conv)) break :blk "allow";
+                }
+                break :blk "deny";
+            };
+            try s.r.approve(id, conv, decision);
+        }
     }
 
     fn timings(s: *Stream, t: std.json.ObjectMap) void {

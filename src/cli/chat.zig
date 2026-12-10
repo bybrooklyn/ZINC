@@ -797,4 +797,7 @@ test {
     _ = @import("chat/instructions.zig");
     _ = @import("chat/headless.zig");
     _ = @import("chat/agent_turn.zig");
+    _ = @import("chat/tools.zig");
+    _ = @import("chat/files.zig");
+    _ = @import("chat/pty.zig");
 }

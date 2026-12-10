@@ -10,6 +10,7 @@ const term = @import("term.zig");
 const text = @import("text.zig");
 const wrap = @import("wrap.zig");
 const headline = @import("../../tok/headline.zig");
+const tools = @import("tools.zig");
 
 pub const Display = struct {
     out: *std.Io.Writer,
@@ -22,6 +23,15 @@ pub const Display = struct {
     /// polled once a token: the sink's stop (Ctrl+C) and answer-now (Ctrl+A)
     poll: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) bool } = null,
     poll_now: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) bool } = null,
+    ctx_used: usize = 0,
+    ctx_limit: usize = 0,
+    /// answer source for approvals: reads one line (raw stdin fd 0 in loop, tests inject)
+    ask: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) anyerror![]const u8 } = null,
+    ask_buf: [256]u8 = undefined,
+    /// last tool call in full (Ctrl+O shows it); owned copies, freed on the next
+    last_tool: ?[]u8 = null,
+    last_tool_out: ?[]u8 = null,
+    gpa: std.mem.Allocator = std.heap.page_allocator,
 
     md: Renderer = undefined,
     dim: Renderer = undefined,
@@ -44,8 +54,113 @@ pub const Display = struct {
     lock: std.Io.Mutex = .init,
     ticker: ?std.Thread = null,
 
+    /// Seed the live status meters (context %); called by repl before each reply.
+    pub fn seedMeters(d: *Display, used: usize, limit: usize) void {
+        d.ctx_used = used;
+        d.ctx_limit = limit;
+        d.lock.lockUncancelable(d.io);
+        defer d.lock.unlock(d.io);
+        d.st.ctx_used = used;
+        d.st.ctx_limit = limit;
+    }
+
     pub fn sink(d: *Display) Sink {
-        return .{ .ctx = d, .thinking = onThinking, .text = onText, .stop = onStop, .progress = onProgress, .answer_now = onNow };
+        return .{ .ctx = d, .thinking = onThinking, .text = onText, .stop = onStop, .progress = onProgress, .answer_now = onNow, .tool = onTool, .approve = if (d.ask != null) onApprove else null };
+    }
+
+    /// Ctrl+O: print the last tool call in full (args, then output/preview).
+    pub fn expandLast(d: *Display) !void {
+        const call = d.last_tool orelse {
+            try d.out.writeAll(if (d.color) "\x1b[2m(no tool call yet)\x1b[0m\n" else "(no tool call yet)\n");
+            return d.out.flush();
+        };
+        try d.out.writeAll(if (d.color) "\x1b[2m" else "");
+        try d.out.writeAll(call);
+        if (d.color) try d.out.writeAll("\x1b[0m");
+        try d.out.writeAll("\n");
+        if (d.last_tool_out) |o| {
+            try d.out.writeAll(o);
+            if (!std.mem.endsWith(u8, o, "\n")) try d.out.writeAll("\n");
+        }
+        try d.out.flush();
+    }
+
+    fn onTool(ctx: *anyopaque, call_json: []const u8, sum: []const u8, output: []const u8, ok: bool, ms: i64) !void {
+        const d = cast(ctx);
+        d.lock.lockUncancelable(d.io);
+        defer d.lock.unlock(d.io);
+        if (d.last_tool) |old| d.gpa.free(old);
+        d.last_tool = d.gpa.dupe(u8, call_json) catch null;
+        if (d.last_tool_out) |old| d.gpa.free(old);
+        d.last_tool_out = if (output.len > 0) d.gpa.dupe(u8, output) catch null else null;
+        // one-line summary, committed above the reply (scrollback, like Claude Code)
+        if (!d.started) {
+            d.stopLiveLocked();
+            d.started = true;
+        }
+        try d.closeThinkingLocked();
+        var buf: [384]u8 = undefined;
+        // local calls arrive as JSON {name,arguments}; remote summaries arrive ready
+        var name: []const u8 = "tool";
+        var args: []const u8 = call_json;
+        if (sum.len == 0) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, d.gpa, call_json, .{})) |v| {
+                if (v == .object) {
+                    if (v.object.get("name")) |n| if (n == .string) {
+                        name = n.string;
+                    };
+                    if (v.object.get("arguments")) |a2| {
+                        args = std.json.Stringify.valueAlloc(d.gpa, a2, .{}) catch call_json;
+                    }
+                }
+            } else |_| {}
+        }
+        const line = tools.oneLine(d.gpa, &buf, name, args, sum, ok, ms);
+        if (d.color) try d.out.print("\x1b[36m{s}\x1b[0m\n", .{line}) else try d.out.print("{s}\n", .{line});
+        if (!ok and output.len > 0) { // errors show their first lines
+            var cut: [200]u8 = undefined;
+            const first = firstLines(&cut, output, 3);
+            try d.out.writeAll(first);
+            if (!std.mem.endsWith(u8, first, "\n")) try d.out.writeAll("\n");
+        }
+        try d.out.flush();
+    }
+
+    fn firstLines(buf: []u8, s: []const u8, max: usize) []const u8 {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < s.len and n < max) {
+            if (s[i] == '\n') n += 1;
+            i += 1;
+        }
+        const take = @min(i, buf.len);
+        @memcpy(buf[0..take], s[0..take]);
+        return buf[0..take];
+    }
+
+    fn onApprove(ctx: *anyopaque, name: []const u8, args: []const u8, conv: []const u8) !bool {
+        _ = conv;
+        const d = cast(ctx);
+        d.lock.lockUncancelable(d.io);
+        defer d.lock.unlock(d.io);
+        d.stopLiveLocked();
+        var buf: [256]u8 = undefined;
+        try d.out.print("{s}", .{tools.approvalLine(&buf, name, args, d.width)});
+        try d.out.flush();
+        const ask = d.ask orelse return error.NoApproval;
+        const ans = try ask.f(ask.ctx);
+        try d.out.writeAll("\n");
+        const t = std.mem.trim(u8, ans, " \t\r\n");
+        return t.len > 0 and (t[0] == 'y' or t[0] == 'Y');
+    }
+
+    /// Parse y/n/always from an answer line (always counts as yes here; the caller
+    /// that needs the distinction uses `parseApproval`).
+    pub fn parseApproval(ans: []const u8) enum { allow, deny, always } {
+        const t = std.mem.trim(u8, ans, " \t\r\n");
+        if (t.len >= 6 and std.ascii.eqlIgnoreCase(t[0..6], "always")) return .always;
+        if (t.len > 0 and (t[0] == 'y' or t[0] == 'Y')) return .allow;
+        return .deny;
     }
 
     /// Before the request: the spinner shows at once.
@@ -60,6 +175,8 @@ pub const Display = struct {
         d.started = false;
         if (!d.color) return;
         d.st = .{};
+        d.st.ctx_used = d.ctx_used;
+        d.st.ctx_limit = d.ctx_limit;
         d.t0 = std.Io.Timestamp.now(d.io, .awake);
         d.on = true;
         d.lines = 0;
@@ -75,6 +192,14 @@ pub const Display = struct {
         try d.closeThinking();
         try d.md.finish();
         try d.out.flush();
+    }
+
+    /// Free the kept last tool call (Ctrl+O copy).
+    pub fn deinit(d: *Display) void {
+        if (d.last_tool) |t| d.gpa.free(t);
+        d.last_tool = null;
+        if (d.last_tool_out) |t| d.gpa.free(t);
+        d.last_tool_out = null;
     }
 
     /// The ticker: wakes every 10 ms (so stopping is quick), redraws every 80 ms.
@@ -111,9 +236,8 @@ pub const Display = struct {
         d.out.writeAll("\x1b[J\x1b[?2026l") catch {};
     }
 
-    /// Erase the live area and stop the ticker.
-    fn stopLive(d: *Display) void {
-        d.lock.lockUncancelable(d.io);
+    /// Erase the live area and stop the ticker. Caller holds `lock` (Locked) or not.
+    fn stopLiveLocked(d: *Display) void {
         if (d.on) {
             if (d.tty) d.width = term.width(1);
             d.home();
@@ -122,6 +246,11 @@ pub const Display = struct {
             d.on = false;
             d.lines = 0;
         }
+    }
+
+    fn stopLive(d: *Display) void {
+        d.lock.lockUncancelable(d.io);
+        d.stopLiveLocked();
         d.lock.unlock(d.io);
         if (d.ticker) |t| t.join();
         d.ticker = null;
@@ -206,7 +335,7 @@ pub const Display = struct {
         d.dim.width = w -| 1;
     }
 
-    fn closeThinking(d: *Display) !void {
+    fn closeThinkingLocked(d: *Display) !void {
         var buf: [512]u8 = undefined;
         switch (d.think) {
             .none, .done => return,
@@ -220,6 +349,10 @@ pub const Display = struct {
             },
         }
         d.think = .done;
+    }
+
+    fn closeThinking(d: *Display) !void {
+        return d.closeThinkingLocked();
     }
 
     /// "∴ thought 2.2s · 380 tok · first words of the reasoning…", one dim line (the gist

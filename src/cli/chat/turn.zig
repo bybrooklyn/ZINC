@@ -27,6 +27,11 @@ pub const Sink = struct {
     answer_now: ?*const fn (*anyopaque) bool = null,
     /// prompt tokens read so far, of the total
     progress: ?*const fn (*anyopaque, usize, usize) void = null,
+    /// a finished tool call (local <tool_call> JSON, or a remote zinc tool_end):
+    /// display prints the one-line summary and keeps the full text for Ctrl+O.
+    tool: ?*const fn (*anyopaque, []const u8, []const u8, []const u8, bool, i64) anyerror!void = null,
+    /// a remote call needs approval: display prompts y/n/always and answers.
+    approve: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!bool = null,
 };
 
 pub const Stats = struct {
@@ -323,7 +328,11 @@ pub const Engine = struct {
                     try g.think.appendSlice(g.e.gpa, ev.data);
                     try g.sink.thinking(g.sink.ctx, ev.data);
                 },
-                .text, .tool_call => {
+                .tool_call => {
+                    try g.out.appendSlice(g.e.gpa, ev.data);
+                    if (g.sink.tool) |f| try f(g.sink.ctx, ev.data, "", "", true, 0) else try g.sink.text(g.sink.ctx, ev.data);
+                },
+                .text => {
                     try g.out.appendSlice(g.e.gpa, ev.data);
                     try g.sink.text(g.sink.ctx, ev.data);
                 },

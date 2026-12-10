@@ -118,12 +118,13 @@ pub const Chat = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
-        return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
+        return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color, .gpa = gpa }, .log = out, .log_color = color };
     }
 
     pub fn deinit(c: *Chat) void {
         c.gpa.free(c.system_user);
         if (c.image) |img| c.gpa.free(img.b64);
+        c.disp.deinit();
         c.convo.deinit();
         c.newConversation();
     }
@@ -207,6 +208,8 @@ pub const Chat = struct {
 
     fn reply(c: *Chat, more: bool) !void {
         c.cut = false;
+        // seed the status-line context meter from the last reply's usage
+        c.disp.seedMeters(c.eng.last().context, c.eng.limit());
         c.disp.begin();
         var r = (if (more) c.eng.local.cont(c.disp.sink()) else c.eng.reply(&c.convo, c.disp.sink())) catch |e| {
             c.disp.end() catch {};

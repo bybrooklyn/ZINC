@@ -42,6 +42,20 @@ pub const names = [_][]const u8{
     "/quit",     "/continue",  "/now",        "/instructions",
 };
 
+/// One-line description per name (same order), for completion listings.
+pub const descriptions = [_][]const u8{
+    "this list",                       "start a new conversation",            "show or set the system prompt", "thinking budget or show/hide",
+    "sampling temperature",            "top-p",                               "top-k",                         "seed",
+    "answer length limit",             "attach an image to the next message", "save the conversation as JSON", "load a saved conversation",
+    "last reply and session counters", "sample the last reply again",         "drop the last exchange",        "model, experts, placement, context",
+    "saved conversations",             "quit",                                "quit",                          "carry on a reply cut at /max",
+};
+
+pub fn describe(name: []const u8) []const u8 {
+    for (names, descriptions) |n, d| if (std.mem.eql(u8, n, name)) return d;
+    return "";
+}
+
 pub const help =
     \\  /help                 this list
     \\  /clear                start a new conversation
@@ -66,9 +80,9 @@ pub const help =
     \\  /history [N|id]       saved conversations; N or an id continues one
     \\  /instructions         the AGENTS.md/CLAUDE.md files loaded at start (docs/16)
     \\  /exit                 quit (also Ctrl+D)
-    \\  keys: Shift+Enter, Alt+Enter or a trailing \ for a new line; Ctrl+C stops a reply
-    \\        or clears the line (twice at an empty prompt quits); Ctrl+A answers now; Up/Down history; Tab
-    \\        completes commands; //text sends a line starting with /
+    \\  keys: Shift+Enter, Alt+Enter, Ctrl+J or a trailing \ for a new line; Ctrl+C or Esc stops a reply
+    \\        or clears the line (twice at an empty prompt quits); Ctrl+A answers now; Up/Down history, Ctrl+R searches it,
+    \\        Ctrl+O shows the last tool call in full; Tab completes commands and @files; //text sends a line starting with /
     \\
 ;
 

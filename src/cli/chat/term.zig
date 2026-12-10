@@ -152,7 +152,7 @@ pub const Poller = struct {
         const n = readSome(p.fd, &buf, 0, &eof);
         if (eof and shutdown.requested()) return true;
         for (buf[0..n]) |b| {
-            if (b == 0x03) {
+            if (b == 0x03 or b == 0x1b) { // Ctrl+C or Esc interrupts a reply
                 p.stopped_ms = nowMs();
                 return true;
             }
