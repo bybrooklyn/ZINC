@@ -222,6 +222,37 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   registers the fixed `tool_search` tool (small catalogs stay direct, with no search tool).
   `Manager.init` starts no server, but `addMcp` resolves the catalog at registration, so
   `startMcp` at serve boot starts every enabled server (a dead one restarts on its next call).
+- Post-edit diagnostics (`src/tools/diagnose.zig`, research/harness.md idea 1) — NOT WIRED IN:
+  no edit/write tools exist in this tree yet (only web/file-search/run_code), so nothing calls
+  this module and nothing is fed back to the model today; the commit that added it does not
+  wire it either. When edit/write tools land, the one call to add there is shown at the top of
+  `diagnose.zig` (`Hook.snapshot` before the write, `hook.finish` after, appended to the result).
+  Design: after the model edits a file, a fast deterministic checker for its language runs and a
+  capped summary of NEW errors is appended to the edit's tool result, so the model fixes its own
+  mistakes at once.
+  Entry point `diagnose.check(a, io, path, project_root, opts)`; with a pre-edit snapshot
+  (`diagnose.Hook.snapshot` before the write, `hook.finish` after) only errors not present
+  before the edit are shown (compared with line/column numbers collapsed, so a shifted
+  pre-existing error stays quiet; a second copy of a pre-existing error still counts as new).
+  Best-effort and never blocking: no checker installed,
+  a timeout, or a spawn failure yields "" (or a one-line `timed out` note), never an error,
+  and never undoes the edit. `ZINC_DIAG=0` turns it off. Checkers, only if installed
+  (probed once per process, cached): Zig `zig ast-check`; Python `python3 -I -S -B -c compile()`
+  with cwd=/ and the file as an absolute argv path (no bytecode written, project modules never
+  imported; `ruff check --select E9,F --no-cache --output-format=concise` when present);
+  JS `node --check`; TS `tsc --noEmit -p <nearest dir with tsconfig.json>`; Rust
+  `cargo check --message-format short` (only with `Options.allow_exec`, which the caller
+  debounces: cargo is not a 2 s check); Go `go vet` (also only with `allow_exec`, 20 s); C/C++
+  `cc -fsyntax-only` (clang fallback) inside a bwrap sandbox (`/usr` + workspace only,
+  skipped without bwrap, so `#include "/abs"` cannot leak host files); JSON via std.json; YAML/TOML via python3 (PyYAML / tomllib) when importable.
+  Only errors by default (`Options.include_warnings` shows warnings too); at most 20
+  diagnostic lines appended (a `[diagnostics cut: …]` note when more exist); each checker
+  step runs under one absolute deadline (2 s; cargo/tsc/go-vet 20 s) that output cannot
+  extend, and on expiry the child's whole process group is killed. The exec-capable
+  checkers (tsc, cargo, go vet — they can run project code such as build.rs) run only
+  with `Options.allow_exec`, which a caller must set solely behind approval or inside
+  the bwrap sandbox. `ZINC_DIAG=0` disables both the pre-edit snapshot and the finish run. An LSP-backed source can later fill
+  `Options.extra` (same record shape) without changing the hook.
 
 ## Conversations (stored in zn)
 `~/.zinc/conversations/<id>.jsonl`, one record a line, appended with fsync:
