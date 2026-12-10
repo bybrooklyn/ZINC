@@ -63,7 +63,7 @@ fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
     const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
     defer log.close(io);
     const child = try std.process.spawn(io, .{
-        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "2048", "--sessions", "2" },
+        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "16384", "--sessions", "2" },
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .{ .file = log },
@@ -101,7 +101,7 @@ test "zn chat uses a running server; zn status and zn stop" {
 
     // the chat as a client: two turns, the second reuses the first's prompt and reply
     var r = try zinc.chat_remote.Remote.init(t.allocator, a, s.port, null);
-    try t.expectEqual(@as(usize, 2048), r.n_ctx);
+    try t.expectEqual(@as(usize, 16384), r.n_ctx);
     r.max_tokens = 6;
     var out: std.Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
@@ -290,7 +290,7 @@ test "POST /zinc/admin/restart stops gracefully and comes back in the same proce
     var i: usize = 0;
     while (true) : (i += 1) {
         const log = std.Io.Dir.cwd().readFileAlloc(io, log_path, a, .limited(1 << 20)) catch "";
-        // the new process (it may write over the old one's lines): --ctx 2048 is dropped
+        // the new process (it may write over the old one's lines): --ctx 16384 is dropped
         // on the way (the admin page owns it), so config.json's default applies
         if (std.mem.indexOf(u8, log, "restarting") != null and std.mem.indexOf(u8, log, "context 1M") != null and std.mem.indexOf(u8, log, " ready ") != null) break;
         if (i > 600) {
