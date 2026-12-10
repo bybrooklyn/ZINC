@@ -28,8 +28,8 @@ pub const Remote = struct {
     err_msg: []const u8 = "",
     /// Stable per-process conversation id sent as zinc_conversation: without
     /// it every harness turn names a fresh workspace/shell and "always"
-    /// approvals last one turn. Set by init/ensureConvId.
-    conv_id_buf: [24]u8 = undefined,
+    /// approvals last one turn. Set lazily by ensureConvId (body() calls it).
+    conv_id_buf: [32]u8 = undefined,
     conv_id: []const u8 = "",
 
     pub fn ensureConvId(r: *Remote) void {
@@ -37,7 +37,12 @@ pub const Remote = struct {
         var seed: [8]u8 = undefined;
         std.Io.Threaded.global_single_threaded.io().random(&seed);
         const n = std.mem.readInt(u64, &seed, .little);
-        r.conv_id = std.fmt.bufPrint(&r.conv_id_buf, "chatremote-{x:0>12}", .{n}) catch "chatremote-0";
+        r.conv_id = convIdFmt(&r.conv_id_buf, n);
+    }
+
+    /// "chatremote-" + 16 hex digits: 27 bytes, so the buffer always holds it.
+    fn convIdFmt(buf: *[32]u8, n: u64) []const u8 {
+        return std.fmt.bufPrint(buf, "chatremote-{x:0>16}", .{n}) catch unreachable;
     }
 
     /// The server's defaults from /props (sampling, context, images).
@@ -368,4 +373,14 @@ test "a stream that drops before [DONE] is an error" {
     defer s.out.deinit(gpa);
     try std.testing.expectError(error.Server, s.run(fds[0]));
     try std.testing.expect(std.mem.indexOf(u8, r.err_msg, "before [DONE]") != null);
+}
+
+test "remote conversation ids are distinct and never the fallback" {
+    var b1: [32]u8 = undefined;
+    var b2: [32]u8 = undefined;
+    const x = Remote.convIdFmt(&b1, 0xffff_ffff_ffff_ffff);
+    const y = Remote.convIdFmt(&b2, 1);
+    try std.testing.expectEqual(@as(usize, 27), x.len);
+    try std.testing.expect(!std.mem.eql(u8, x, y));
+    try std.testing.expect(!std.mem.eql(u8, x, "chatremote-0") and !std.mem.eql(u8, y, "chatremote-0"));
 }

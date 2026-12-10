@@ -56,11 +56,10 @@ pub fn get(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !P
 /// re-raise its error, masking ours); the caller (the search race) joins its
 /// own threads, and the worker's arena outlives it there.
 ///
-/// The earlier hang: the poll loop here used to end with
-/// `std.Io.sleep(...) catch break` and then `fut.await(io)`. When a Group
-/// cancel made the sleep fail, the loop broke and await() then waited out
-/// the still-running worker to its own deadline — the whole timeout, every
-/// time. The abandoned/timeout returns below avoid await entirely.
+/// A failed sleep means this task was cancelled: the worker is cancelled and
+/// Canceled returned at once. (Breaking out and awaiting instead would wait
+/// out the still-running worker to its own deadline.) await() runs only
+/// once the worker has finished, so it returns at once.
 pub fn getFlag(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, abandoned: ?*std.atomic.Value(bool)) !Page {
     var done: std.atomic.Value(bool) = .init(false);
     var head_at: std.atomic.Value(i64) = .init(-1);
@@ -79,7 +78,10 @@ pub fn getFlag(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options
             _ = fut.cancel(io) catch {};
             return error.Timeout;
         }
-        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch break;
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {
+            _ = fut.cancel(io) catch {};
+            return error.Canceled;
+        };
         // No io.checkCancel here: the caller's own cancellation reaches this
         // task as a Group cancel, handled by abandoning above. (Spinning on
         // checkCancel only re-raised Canceled from an unrelated stale cancel

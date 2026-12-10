@@ -1127,3 +1127,27 @@ test "runRound carries harness_warm into the parallel ctx" {
     try testing.expectEqual(@as(usize, 2), o.steps.len);
     try testing.expectEqualStrings("warm", o.steps[0].text);
 }
+
+test "streamed prefill: after a call that did not stream, the rest of the step does not stream" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "warm_code", .description = "w", .schema = "{}", .call = StreamSlow.callWarm });
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    const warm_call = "<tool_call>\n<function=warm_code>\n</function>\n</tool_call>";
+    var rec: Rec = .{};
+    defer rec.deinit();
+    // one serial step: the warm call never begins, so the slow call after it must not stream either
+    var script: Script = .{ .tok = &tok, .replies = &.{ warm_call ++ slow_call, "done" } };
+    var ev: Events = .{ .a = a };
+    const tenv: tool.Env = .{ .max_result = 1 << 20 };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller(), .parallel = false }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 2), o.steps.len);
+    try testing.expectEqual(@as(usize, 0), rec.begins);
+    try testing.expect(o.steps[0].ok and o.steps[1].ok);
+}
