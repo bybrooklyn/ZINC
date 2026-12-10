@@ -42,17 +42,34 @@ pub const names = [_][]const u8{
     "/quit",     "/continue",  "/now",        "/instructions",
 };
 
-/// One-line description per name (same order), for completion listings.
-pub const descriptions = [_][]const u8{
-    "this list",                       "start a new conversation",            "show or set the system prompt", "thinking budget or show/hide",
-    "sampling temperature",            "top-p",                               "top-k",                         "seed",
-    "answer length limit",             "attach an image to the next message", "save the conversation as JSON", "load a saved conversation",
-    "last reply and session counters", "sample the last reply again",         "drop the last exchange",        "model, experts, placement, context",
-    "saved conversations",             "quit",                                "quit",                          "carry on a reply cut at /max",
+/// One-line description per name (name -> description), for completion listings.
+/// A table, not a positional zip: adding a name elsewhere cannot drift these.
+pub const descriptions = [_]struct { name: []const u8, desc: []const u8 }{
+    .{ .name = "/help", .desc = "this list" },
+    .{ .name = "/clear", .desc = "start a new conversation" },
+    .{ .name = "/system", .desc = "show or set the system prompt" },
+    .{ .name = "/think", .desc = "thinking budget or show/hide" },
+    .{ .name = "/temp", .desc = "sampling temperature" },
+    .{ .name = "/top_p", .desc = "top-p" },
+    .{ .name = "/top_k", .desc = "top-k" },
+    .{ .name = "/seed", .desc = "seed" },
+    .{ .name = "/max", .desc = "answer length limit" },
+    .{ .name = "/image", .desc = "attach an image to the next message" },
+    .{ .name = "/save", .desc = "save the conversation as JSON" },
+    .{ .name = "/load", .desc = "load a saved conversation" },
+    .{ .name = "/stats", .desc = "last reply and session counters" },
+    .{ .name = "/retry", .desc = "sample the last reply again" },
+    .{ .name = "/undo", .desc = "drop the last exchange" },
+    .{ .name = "/model", .desc = "model, experts, placement, context" },
+    .{ .name = "/history", .desc = "saved conversations" },
+    .{ .name = "/exit", .desc = "quit" },
+    .{ .name = "/quit", .desc = "quit" },
+    .{ .name = "/continue", .desc = "carry on a reply cut at /max" },
+    .{ .name = "/now", .desc = "answer now: end the thinking at once" },
 };
 
 pub fn describe(name: []const u8) []const u8 {
-    for (names, descriptions) |n, d| if (std.mem.eql(u8, n, name)) return d;
+    for (descriptions) |d| if (std.mem.eql(u8, d.name, name)) return d.desc;
     return "";
 }
 
@@ -166,6 +183,16 @@ pub fn complete(line: []const u8, buf: []u8, list: *std.ArrayList([]const u8), a
     if (head.len + common.len + tail.len > buf.len) return null;
     list.clearRetainingCapacity();
     return try std.fmt.bufPrint(buf, "{s}{s}{s}", .{ head, common, tail });
+}
+
+test "describe is a name table: /now and sampling names resolve" {
+    try std.testing.expectEqualStrings("answer now: end the thinking at once", describe("/now"));
+    try std.testing.expectEqualStrings("sampling temperature", describe("/temp"));
+    try std.testing.expectEqualStrings("", describe("/instructions"));
+    for (names) |n| try std.testing.expect(describe(n).len > 0);
+    for (descriptions) |d| {
+        try std.testing.expect(d.name.len > 0 and d.desc.len > 0);
+    }
 }
 
 test "parsing commands and messages" {

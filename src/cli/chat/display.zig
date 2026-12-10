@@ -11,6 +11,7 @@ const text = @import("text.zig");
 const wrap = @import("wrap.zig");
 const headline = @import("../../tok/headline.zig");
 const tools = @import("tools.zig");
+const files = @import("files.zig");
 
 pub const Display = struct {
     out: *std.Io.Writer,
@@ -25,8 +26,9 @@ pub const Display = struct {
     poll_now: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) bool } = null,
     ctx_used: usize = 0,
     ctx_limit: usize = 0,
-    /// answer source for approvals: reads one line (raw stdin fd 0 in loop, tests inject)
-    ask: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) anyerror![]const u8 } = null,
+    /// answer source for approvals: reads one line (echoes, Esc/Ctrl+C cancels).
+    /// `out` is stdout in loop; tests inject a fake that records the echo.
+    ask: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque, ?*std.Io.Writer) anyerror![]const u8 } = null,
     ask_buf: [256]u8 = undefined,
     /// last tool call in full (Ctrl+O shows it); owned copies, freed on the next
     last_tool: ?[]u8 = null,
@@ -65,7 +67,23 @@ pub const Display = struct {
     }
 
     pub fn sink(d: *Display) Sink {
-        return .{ .ctx = d, .thinking = onThinking, .text = onText, .stop = onStop, .progress = onProgress, .answer_now = onNow, .tool = onTool, .approve = if (d.ask != null) onApprove else null };
+        return .{ .ctx = d, .thinking = onThinking, .text = onText, .stop = onStop, .progress = onProgress, .answer_now = onNow, .tool_start = onToolStart, .tool = onTool, .approve = if (d.ask != null) onApproveDecision else null };
+    }
+
+    /// The live line shows what is running (State.setTool), kept until the tool ends.
+    fn onToolStart(ctx: *anyopaque, line: []const u8) anyerror!void {
+        const d = cast(ctx);
+        d.lock.lockUncancelable(d.io);
+        defer d.lock.unlock(d.io);
+        d.st.setTool(line);
+    }
+
+    fn sinkDecision(ans: []const u8) []const u8 {
+        return switch (files.parseAnswer(ans)) {
+            .allow => "allow",
+            .always => "always",
+            .deny => "deny",
+        };
     }
 
     /// Ctrl+O: print the last tool call in full (args, then output/preview).
@@ -89,6 +107,10 @@ pub const Display = struct {
         const d = cast(ctx);
         d.lock.lockUncancelable(d.io);
         defer d.lock.unlock(d.io);
+        d.st.tool_len = 0; // the tool is done: the live line takes the next phase
+        var arena_state = std.heap.ArenaAllocator.init(d.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
         if (d.last_tool) |old| d.gpa.free(old);
         d.last_tool = d.gpa.dupe(u8, call_json) catch null;
         if (d.last_tool_out) |old| d.gpa.free(old);
@@ -100,24 +122,37 @@ pub const Display = struct {
         }
         try d.closeThinkingLocked();
         var buf: [384]u8 = undefined;
-        // local calls arrive as JSON {name,arguments}; remote summaries arrive ready
+        // remote calls arrive as a ready summary with the tool_end JSON; no JSON parse needed
         var name: []const u8 = "tool";
         var args: []const u8 = call_json;
         if (sum.len == 0) {
-            if (std.json.parseFromSliceLeaky(std.json.Value, d.gpa, call_json, .{})) |v| {
+            if (std.json.parseFromSliceLeaky(std.json.Value, a, call_json, .{})) |v| {
                 if (v == .object) {
                     if (v.object.get("name")) |n| if (n == .string) {
                         name = n.string;
                     };
                     if (v.object.get("arguments")) |a2| {
-                        args = std.json.Stringify.valueAlloc(d.gpa, a2, .{}) catch call_json;
+                        args = std.json.Stringify.valueAlloc(a, a2, .{}) catch call_json;
                     }
                 }
             } else |_| {}
         }
-        const line = tools.oneLine(d.gpa, &buf, name, args, sum, ok, ms);
+        const line = tools.oneLine(a, &buf, name, args, sum, ok, ms);
         if (d.color) try d.out.print("\x1b[36m{s}\x1b[0m\n", .{line}) else try d.out.print("{s}\n", .{line});
-        if (!ok and output.len > 0) { // errors show their first lines
+        // edit/write results: the diff (+counts on the line, the diff below) when the
+        // output carries both an old and a new text; errors keep their first lines.
+        if (ok and tools.isEdit(name, args)) {
+            if (tools.editDiff(output)) |ed| {
+                var cb: [512]u8 = undefined;
+                const c = tools.diffCounts(ed.old, ed.new);
+                try d.out.print("\x1b[2m+{d} -{d}\x1b[0m\n", .{ c.add, c.del });
+                try tools.renderDiff(d.out, ed.old, ed.new, d.color);
+                _ = &cb;
+            } else if (output.len > 0) {
+                try d.out.writeAll(output);
+                if (!std.mem.endsWith(u8, output, "\n")) try d.out.writeAll("\n");
+            }
+        } else if (!ok and output.len > 0) { // errors show their first lines
             var cut: [200]u8 = undefined;
             const first = firstLines(&cut, output, 3);
             try d.out.writeAll(first);
@@ -138,7 +173,7 @@ pub const Display = struct {
         return buf[0..take];
     }
 
-    fn onApprove(ctx: *anyopaque, name: []const u8, args: []const u8, conv: []const u8) !bool {
+    fn onApproveDecision(ctx: *anyopaque, name: []const u8, args: []const u8, conv: []const u8) ![]const u8 {
         _ = conv;
         const d = cast(ctx);
         d.lock.lockUncancelable(d.io);
@@ -148,19 +183,22 @@ pub const Display = struct {
         try d.out.print("{s}", .{tools.approvalLine(&buf, name, args, d.width)});
         try d.out.flush();
         const ask = d.ask orelse return error.NoApproval;
-        const ans = try ask.f(ask.ctx);
-        try d.out.writeAll("\n");
-        const t = std.mem.trim(u8, ans, " \t\r\n");
-        return t.len > 0 and (t[0] == 'y' or t[0] == 'Y');
+        const ans = try ask.f(ask.ctx, d.out);
+        return sinkDecision(ans);
     }
 
-    /// Parse y/n/always from an answer line (always counts as yes here; the caller
-    /// that needs the distinction uses `parseApproval`).
+    /// kept for callers/tests that only need allow-vs-not
+    fn onApprove(ctx: *anyopaque, name: []const u8, args: []const u8, conv: []const u8) !bool {
+        return !std.mem.eql(u8, try onApproveDecision(ctx, name, args, conv), "deny");
+    }
+
+    /// Parse y/n/always from an answer line (via files.parseAnswer).
     pub fn parseApproval(ans: []const u8) enum { allow, deny, always } {
-        const t = std.mem.trim(u8, ans, " \t\r\n");
-        if (t.len >= 6 and std.ascii.eqlIgnoreCase(t[0..6], "always")) return .always;
-        if (t.len > 0 and (t[0] == 'y' or t[0] == 'Y')) return .allow;
-        return .deny;
+        return switch (files.parseAnswer(ans)) {
+            .allow => .allow,
+            .always => .always,
+            .deny => .deny,
+        };
     }
 
     /// Before the request: the spinner shows at once.
@@ -307,6 +345,7 @@ pub const Display = struct {
         d.lock.lockUncancelable(d.io);
         defer d.lock.unlock(d.io);
         d.st.phase = .thinking;
+        d.st.gen_tokens = d.think_n;
         d.st.addThinking(bytes);
     }
 
@@ -395,6 +434,59 @@ test "the collapsed thought fits on one line" {
 
 fn never(_: *anyopaque) bool {
     return false;
+}
+
+test "approvals: always allows (not denied), y allows, empty denies" {
+    try std.testing.expect(Display.parseApproval("always") == .always);
+    try std.testing.expect(Display.parseApproval("y") == .allow);
+    try std.testing.expect(Display.parseApproval("") == .deny);
+    try std.testing.expectEqualStrings("always", Display.sinkDecision("always"));
+    try std.testing.expectEqualStrings("allow", Display.sinkDecision("y"));
+    try std.testing.expectEqualStrings("deny", Display.sinkDecision("n"));
+}
+
+test "a remote tool_start shows in the live line and tool_end clears it" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var d: Display = .{ .out = &out.writer, .io = std.testing.io, .color = false, .width = 80, .gpa = std.testing.allocator };
+    d.begin();
+    const s = d.sink();
+    try s.tool_start.?(s.ctx, "Bash zig build test");
+    try std.testing.expectEqual(@as(usize, 19), d.st.tool_len);
+    try s.tool.?(s.ctx, "{}", "Bash zig build test", "ok output", true, 12);
+    try std.testing.expectEqual(@as(usize, 0), d.st.tool_len);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Bash zig build test") != null);
+    try d.end();
+    d.deinit();
+}
+
+test "an edit tool result shows its diff and counts" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var d: Display = .{ .out = &out.writer, .io = std.testing.io, .color = false, .width = 80, .gpa = std.testing.allocator };
+    d.begin();
+    const s = d.sink();
+    try s.tool.?(s.ctx, "{\"name\":\"edit_file\",\"arguments\":{\"path\":\"a.zig\",\"old\":\"x\\n\",\"new\":\"y\\n\"}}", "Edit a.zig", "--- old\nx\n+++ new\ny\n", true, 3);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Edit a.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "+1 -1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "- x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "+ y") != null);
+    try d.end();
+    d.deinit();
+}
+
+test "per-line arena: tool lines do not leak on the GPA" {
+    // onTool parses/summarises in a per-line arena freed on return; with the
+    // testing allocator any leak of parse/valueAlloc memory fails this test.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var d: Display = .{ .out = &out.writer, .io = std.testing.io, .color = false, .width = 80, .gpa = std.testing.allocator };
+    d.begin();
+    const s = d.sink();
+    try s.tool.?(s.ctx, "{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/x.zig\"}}", "", "fn main(){}", true, 1);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Read src/x.zig") != null);
+    try d.end();
+    d.deinit();
 }
 
 test "plain output is the reply alone; a terminal gets the spinner and its cursor back" {

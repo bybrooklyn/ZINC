@@ -144,20 +144,43 @@ pub const Poller = struct {
     now: bool = false,
     /// the current line being typed during the reply (for /now)
     line: std.ArrayList(u8) = .empty,
+    /// an Esc byte awaiting the next byte (lone Esc only stops, after 40 ms)
+    esc_at: i64 = 0,
+    esc_pending: bool = false,
 
-    pub fn check(ctx: *anyopaque) bool {
-        const p: *Poller = @ptrCast(@alignCast(ctx));
-        var buf: [256]u8 = undefined;
-        var eof = false;
-        const n = readSome(p.fd, &buf, 0, &eof);
-        if (eof and shutdown.requested()) return true;
-        for (buf[0..n]) |b| {
-            if (b == 0x03 or b == 0x1b) { // Ctrl+C or Esc interrupts a reply
+    /// Feed bytes read during a reply. Esc handling: a lone Esc (nothing after it
+    /// within 40 ms) stops; `[`/`O` sequences and bracketed paste are queued as
+    /// input (typeahead) and never stop.
+    pub fn feed(p: *Poller, buf: []const u8) bool {
+        var i: usize = 0;
+        while (i < buf.len) {
+            const b = buf[i];
+            if (p.esc_pending and b != 0x1b) {
+                // the Esc was the head of a sequence: queue it all as input
+                p.esc_pending = false;
+                p.typeahead.append(p.gpa, 0x1b) catch {};
+                p.line.append(p.gpa, 0x1b) catch {};
+                continue; // reprocess this byte (it is part of the sequence)
+            }
+            if (b == 0x03) { // Ctrl+C interrupts at once
                 p.stopped_ms = nowMs();
                 return true;
             }
+            if (b == 0x1b) {
+                if (i + 1 < buf.len) { // a following byte arrived with it: not lone
+                    p.typeahead.append(p.gpa, b) catch {};
+                    p.line.append(p.gpa, b) catch {};
+                    i += 1;
+                    continue;
+                }
+                p.esc_pending = true;
+                p.esc_at = nowMs();
+                i += 1;
+                continue;
+            }
             if (b == 0x01) { // Ctrl+A
                 p.now = true;
+                i += 1;
                 continue;
             }
             if (b == '\r' or b == '\n') {
@@ -165,15 +188,38 @@ pub const Poller = struct {
                 if (std.mem.eql(u8, t, "/now")) {
                     p.now = true;
                     p.line.clearRetainingCapacity();
+                    i += 1;
                     continue;
                 }
             }
             if (b == 0x7f or b == 0x08) {
                 if (p.line.items.len > 0) p.line.shrinkRetainingCapacity(p.line.items.len - 1);
-            } else if (b != 0x1b) p.line.append(p.gpa, b) catch {};
+            } else {
+                p.line.append(p.gpa, b) catch {};
+            }
             p.typeahead.append(p.gpa, b) catch {};
+            i += 1;
         }
         return false;
+    }
+
+    /// True once a lone Esc has waited 40 ms with no following byte.
+    pub fn escStop(p: *Poller) bool {
+        if (!p.esc_pending) return false;
+        if (nowMs() - p.esc_at < 40) return false;
+        p.esc_pending = false;
+        p.stopped_ms = nowMs();
+        return true;
+    }
+
+    pub fn check(ctx: *anyopaque) bool {
+        const p: *Poller = @ptrCast(@alignCast(ctx));
+        if (p.escStop()) return true;
+        var buf: [256]u8 = undefined;
+        var eof = false;
+        const n = readSome(p.fd, &buf, 0, &eof);
+        if (eof and shutdown.requested()) return true;
+        return p.feed(buf[0..n]);
     }
 
     /// True once when answer-now was pressed since the last check.
@@ -184,6 +230,57 @@ pub const Poller = struct {
         return true;
     }
 };
+
+/// Echo one approval byte (raw mode has no echo); Enter echoes the newline.
+pub fn echoByte(out: *std.Io.Writer, b: u8) void {
+    if (b == '\r' or b == '\n') {
+        out.writeAll("\r\n") catch {};
+    } else if (b >= 0x20 and b != 0x7f) {
+        _ = out.write(&.{b}) catch {};
+    } else if (b == 0x7f or b == 0x08) {
+        out.writeAll("\x08 \x08") catch {};
+    }
+    out.flush() catch {};
+}
+
+/// Read one approval answer from `fd`: echo each byte, Enter submits, Esc/Ctrl+C
+/// cancel at once (deny), 60 s with no answer times out (deny). Returns the line
+/// (into `buf`); a cancel/timeout returns an empty line. `out` may be null (tests
+/// driving the bytes via Poller.feed-style logic pass a discarding writer).
+pub fn readApprovalLine(fd: posix.fd_t, out: ?*std.Io.Writer, buf: []u8) []const u8 {
+    var n: usize = 0;
+    const start = nowMs();
+    while (n < buf.len - 1) {
+        if (nowMs() - start > 60_000) return "";
+        var eof = false;
+        var one: [1]u8 = undefined;
+        const got = readSome(fd, &one, 200, &eof);
+        if (got == 0) {
+            if (eof) break;
+            continue;
+        }
+        const b = one[0];
+        if (b == 0x03 or b == 0x1b) { // Ctrl+C / Esc: cancel (deny)
+            if (out) |w| echoByte(w, '\n');
+            return "";
+        }
+        if (b == '\r' or b == '\n') {
+            if (out) |w| echoByte(w, b);
+            break;
+        }
+        if (b == 0x7f or b == 0x08) {
+            if (out) |w| echoByte(w, b);
+            if (n > 0) n -= 1;
+            continue;
+        }
+        if (n < buf.len - 1) {
+            buf[n] = b;
+            n += 1;
+        }
+        if (out) |w| echoByte(w, b);
+    }
+    return buf[0..n];
+}
 
 pub fn nowMs() i64 {
     var ts: libc.timespec = undefined;
@@ -204,6 +301,49 @@ test "raw mode is undone by leave and by the exit path (signal, panic)" {
         const t = try shutdown.tcget(p.s);
         try std.testing.expect(t.lflag.ECHO and t.lflag.ICANON and t.lflag.ISIG);
     }
+}
+
+test "a lone Esc stops a reply; arrows and bracketed paste are queued, never stop" {
+    var p: Poller = .{ .gpa = std.testing.allocator };
+    defer p.typeahead.deinit(std.testing.allocator);
+    defer p.line.deinit(std.testing.allocator);
+    // arrow key: Esc [ A in one read -> queued as input, no stop
+    try std.testing.expect(!p.feed("\x1b[A"));
+    try std.testing.expectEqualStrings("\x1b[A", p.typeahead.items);
+    p.typeahead.clearRetainingCapacity();
+    // bracketed paste: Esc [ 2 0 0 ~ ... Esc [ 2 0 1 ~ -> queued, no stop
+    try std.testing.expect(!p.feed("\x1b[200~hello\x1b[201~"));
+    try std.testing.expect(std.mem.indexOf(u8, p.typeahead.items, "hello") != null);
+    p.typeahead.clearRetainingCapacity();
+    p.line.clearRetainingCapacity();
+    // a lone Esc followed by nothing: pending, stops only after 40 ms
+    try std.testing.expect(!p.feed("\x1b"));
+    try std.testing.expect(p.esc_pending);
+    try std.testing.expect(!p.escStop()); // too soon
+    // back-date the Esc so the 40 ms window has passed (no sleeping in tests)
+    p.esc_at = nowMs() - 100;
+    try std.testing.expect(p.escStop());
+    try std.testing.expect(!p.feed("\x1b[A")); // still not a stop
+}
+
+test "approval line: bytes are echoed, Esc/Ctrl+C cancel to deny" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    _ = std.c.write(fds[1], "always\n", 7);
+    var buf: [64]u8 = undefined;
+    const ans = readApprovalLine(fds[0], &out.writer, &buf);
+    try std.testing.expectEqualStrings("always", ans);
+    try std.testing.expectEqualStrings("always\r\n", out.written());
+    out.clearRetainingCapacity();
+    _ = std.c.write(fds[1], "\x1b", 1);
+    try std.testing.expectEqualStrings("", readApprovalLine(fds[0], &out.writer, &buf));
+    _ = std.c.write(fds[1], "\x03", 1);
+    try std.testing.expectEqualStrings("", readApprovalLine(fds[0], &out.writer, &buf));
+    _ = std.c.close(fds[1]);
 }
 
 test "a stop request reads as EOF and stops a reply" {

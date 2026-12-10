@@ -18,7 +18,7 @@ test "pty: editor draws, answers a reply, and Ctrl+O/Ctrl+R/Esc stay on screen" 
     var sinkw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sinkw.deinit();
     var raw = try term.Raw.enter(p.s, &sinkw.writer);
-    _ = &raw;
+    defer raw.leave(); // always restore, even on an early failure
 
     var hist = ed.History.init(std.testing.allocator, 100);
     defer hist.deinit();
@@ -42,12 +42,28 @@ test "pty: editor draws, answers a reply, and Ctrl+O/Ctrl+R/Esc stay on screen" 
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "world") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[1m") != null);
 
-    // editor path over the same bytes a terminal would send
-    _ = try editor.feedAll("hel");
+    // feed the editor the bytes a terminal sends over the slave pty itself:
+    // write to the master, read them back from the slave, feed those.
+    const feedViaPty = struct {
+        fn f(master: std.c.fd_t, slave: std.c.fd_t, edp: *ed.Editor, bytes: []const u8) !void {
+            _ = std.c.write(master, bytes.ptr, bytes.len);
+            var buf: [64]u8 = undefined;
+            var got: usize = 0;
+            var fds = [_]std.c.pollfd{.{ .fd = slave, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&fds, 1, 500) == 0) return error.TestUnexpectedResult;
+            while (got < bytes.len) {
+                const n = std.c.read(slave, buf[got..].ptr, buf.len - got);
+                if (n <= 0) break;
+                got += @intCast(n);
+            }
+            _ = try edp.feedAll(buf[0..got]);
+        }
+    }.f;
+    try feedViaPty(p.m, p.s, &editor, "hel");
     try view.draw(&out.writer, editor.line(), editor.cur);
     out.clearRetainingCapacity();
-    _ = try editor.feedAll("\x12"); // Ctrl+R
-    _ = try editor.feed('e');
+    try feedViaPty(p.m, p.s, &editor, "\x12"); // Ctrl+R
+    try feedViaPty(p.m, p.s, &editor, "e");
     view.searching = editor.searching;
     view.search_query = editor.search_query.items;
     try view.draw(&out.writer, editor.line(), editor.cur);
@@ -56,5 +72,4 @@ test "pty: editor draws, answers a reply, and Ctrl+O/Ctrl+R/Esc stay on screen" 
     // Ctrl+O with no tool call: a calm line, no crash
     try disp.expandLast();
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "no tool call") != null);
-    raw.leave();
 }

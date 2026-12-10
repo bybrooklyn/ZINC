@@ -18,6 +18,8 @@ pub const State = struct {
     total: usize = 0,
     /// tokens generated so far and when the phase's clock started (for tok/s)
     gen_tokens: usize = 0,
+    /// phase seconds at the last frame (for tok/s in meterSuffix)
+    gen_secs: f64 = 0,
     /// context meter: tokens used of the limit (0 limit: unknown)
     ctx_used: usize = 0,
     ctx_limit: usize = 0,
@@ -66,6 +68,7 @@ pub fn rows(widths: []const usize, width: usize) usize {
 /// Writes the area's one line (overwritten from \r and cleared after, short of the last
 /// column), its width in `widths`; returns how many lines (1).
 pub fn frame(w: *std.Io.Writer, st: *State, tick: usize, secs: f64, width: usize, widths: *[1 + preview_lines]usize) !usize {
+    st.gen_secs = secs;
     var head: [192]u8 = undefined;
     var a: [16]u8 = undefined;
     var b: [16]u8 = undefined;
@@ -167,8 +170,23 @@ test "one spinner character, a context meter, and a tool phase line" {
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "ctx 3%") != null);
 }
 
+test "tok/s shows when tokens have flowed, hidden at zero" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var st: State = .{ .phase = .thinking, .gen_tokens = 0 };
+    var ws: [1 + preview_lines]usize = undefined;
+    _ = try frame(&out.writer, &st, 0, 2.0, 200, &ws);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "tok/s") == null);
+    st.gen_tokens = 101;
+    out.clearRetainingCapacity();
+    _ = try frame(&out.writer, &st, 0, 2.0, 200, &ws);
+    // (101-1)/2.0 = 50 tok/s
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "50 tok/s") != null);
+}
+
 /// " · ctx {d}%" when the limit is known, plus " · {d} tok/s" once tokens flow
-/// (`secs` is the phase clock; 0 rates stay hidden).
+/// (`secs` is the phase clock; called from `frame` with the phase's secs, so the
+/// rate needs secs: stored by the latest frame via `gen_secs`).
 fn meterSuffix(buf: []u8, st: *const State) []const u8 {
     var tmp: [96]u8 = undefined;
     var pos: usize = 0;
@@ -178,6 +196,16 @@ fn meterSuffix(buf: []u8, st: *const State) []const u8 {
         if (pos + s.len <= buf.len) {
             @memcpy(buf[pos..][0..s.len], s);
             pos += s.len;
+        }
+    }
+    if (st.gen_tokens >= 2 and st.gen_secs > 0) {
+        const rate = @as(f64, @floatFromInt(st.gen_tokens - 1)) / st.gen_secs;
+        if (rate >= 1) {
+            const s = std.fmt.bufPrint(&tmp, " · {d:.0} tok/s", .{rate}) catch "";
+            if (pos + s.len <= buf.len) {
+                @memcpy(buf[pos..][0..s.len], s);
+                pos += s.len;
+            }
         }
     }
     return buf[0..pos];

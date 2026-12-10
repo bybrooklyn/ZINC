@@ -23,6 +23,7 @@ fn argStr(obj: std.json.ObjectMap, keys: []const []const u8) ?[]const u8 {
 fn subject(a: std.mem.Allocator, args: []const u8) []const u8 {
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}) catch return "";
     if (v != .object) return "";
+    if (v.object.get("name")) |n| if (n == .string and std.mem.indexOf(u8, args, "\"type\":\"tool_") == null) return n.string;
     return argStr(v.object, &.{ "path", "file", "name", "cmd", "command", "code", "query", "url", "pattern" }) orelse "";
 }
 
@@ -46,6 +47,25 @@ pub fn oneLine(a: std.mem.Allocator, buf: []u8, name: []const u8, args: []const 
     var suf_buf: [48]u8 = undefined;
     const suffix = if (ok) |o| std.fmt.bufPrint(&suf_buf, " · {s} {d:.1}s", .{ if (o) "ok" else "failed", secs }) catch "" else std.fmt.bufPrint(&suf_buf, " · {d:.1}s", .{secs}) catch "";
     return std.fmt.bufPrint(buf, "{s}{s}", .{ main, suffix }) catch main[0..@min(main.len, buf.len)];
+}
+
+/// An edit result carrying both texts: `--- old` / `+++ new` blocks (the diff display
+/// parses this), or a bare `old`/`new` pair in preview text. Null: no diff to show.
+pub const EditPair = struct { old: []const u8, new: []const u8 };
+
+pub fn editDiff(output: []const u8) ?EditPair {
+    const om = std.mem.indexOf(u8, output, "--- old") orelse return null;
+    const nm = std.mem.indexOf(u8, output[om..], "+++ new") orelse return null;
+    const o_start = om + std.mem.indexOfScalar(u8, output[om..], '\n').? + 1;
+    const n_start = om + nm + std.mem.indexOfScalar(u8, output[om + nm ..], '\n').? + 1;
+    return .{ .old = output[o_start .. om + nm], .new = output[n_start..] };
+}
+
+/// Whether a call edits a file (name or its args name it an edit/write).
+pub fn isEdit(name: []const u8, args: []const u8) bool {
+    if (std.mem.eql(u8, name, "edit_file") or std.mem.eql(u8, name, "write_file") or std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "write")) return true;
+    // tool_end JSON carries the tool in `name`; args JSON may carry old/new text too.
+    return std.mem.indexOf(u8, args, "\"old\"") != null and std.mem.indexOf(u8, args, "\"new\"") != null;
 }
 
 /// "+3 -1" edit counts from a common prefix/suffix line diff.

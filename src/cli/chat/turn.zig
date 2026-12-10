@@ -27,11 +27,14 @@ pub const Sink = struct {
     answer_now: ?*const fn (*anyopaque) bool = null,
     /// prompt tokens read so far, of the total
     progress: ?*const fn (*anyopaque, usize, usize) void = null,
-    /// a finished tool call (local <tool_call> JSON, or a remote zinc tool_end):
-    /// display prints the one-line summary and keeps the full text for Ctrl+O.
+    /// a tool call started (remote `tool_start`): display shows it in the live line.
+    tool_start: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    /// a finished remote tool call (`tool_end`): display prints the one-line summary
+    /// and keeps the full text for Ctrl+O. A local reply has no tools to run, so its
+    /// <tool_call> text goes through `text` only (never here, never ok/0ms).
     tool: ?*const fn (*anyopaque, []const u8, []const u8, []const u8, bool, i64) anyerror!void = null,
-    /// a remote call needs approval: display prompts y/n/always and answers.
-    approve: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!bool = null,
+    /// a remote call needs approval: the answer (allow/deny/always) is POSTed back.
+    approve: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror![]const u8 = null,
 };
 
 pub const Stats = struct {
@@ -328,9 +331,9 @@ pub const Engine = struct {
                     try g.think.appendSlice(g.e.gpa, ev.data);
                     try g.sink.thinking(g.sink.ctx, ev.data);
                 },
-                .tool_call => {
+                .tool_call => { // local chat runs no tools: text as written, no ok/0ms line
                     try g.out.appendSlice(g.e.gpa, ev.data);
-                    if (g.sink.tool) |f| try f(g.sink.ctx, ev.data, "", "", true, 0) else try g.sink.text(g.sink.ctx, ev.data);
+                    try g.sink.text(g.sink.ctx, ev.data);
                 },
                 .text => {
                     try g.out.appendSlice(g.e.gpa, ev.data);

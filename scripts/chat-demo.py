@@ -8,7 +8,7 @@ and (for the approval step) a tool_approval the demo answers with `y`.
 Writes an asciinema cast to the path given (default: chat-demo.cast).
 Usage: python3 scripts/chat-demo.py [cast-path] [--no-cast]
 """
-import json, os, pty, select, socket, sys, threading, time
+import json, os, pty, select, socket, sys, tempfile, threading, time
 
 REPLY = (
     "# Hello from the fake model\n\n"
@@ -99,7 +99,13 @@ def serve(port, stop):
 def main():
     cast_path = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else "chat-demo.cast"
     no_cast = "--no-cast" in sys.argv
-    port = 18099
+    # ephemeral port (bind 0) and a temp HOME: the demo never touches the
+    # owner's conversation store or a fixed port another zn may hold.
+    srv0 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv0.bind(("127.0.0.1", 0))
+    port = srv0.getsockname()[1]
+    srv0.close()
+    tmp_home = tempfile.mkdtemp(prefix="zn-demo-home-")
     stop = threading.Event()
     t = threading.Thread(target=serve, args=(port, stop), daemon=True)
     t.start()
@@ -108,7 +114,7 @@ def main():
     if not os.path.exists(zn):
         print(f"zn not built at {zn}; run `zig build` first", file=sys.stderr)
         stop.set(); return 1
-    env = dict(os.environ, ZINC_PORT=str(port), TERM="xterm-256color")
+    env = dict(os.environ, ZINC_PORT=str(port), TERM="xterm-256color", HOME=tmp_home)
     env.pop("NO_COLOR", None)
     pid, fd = pty.fork()
     if pid == 0:

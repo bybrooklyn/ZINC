@@ -72,23 +72,23 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     }
 }
 
-/// Read one approval answer (raw bytes): y / n / always, Enter to send.
-fn readApproval(ctx: *anyopaque) anyerror![]const u8 {
+/// Read one approval answer (raw bytes): echo, Enter to send, Esc/Ctrl+C cancels
+/// (deny), 60 s timeout (deny). Output goes to stdout (the prompt's writer) so the
+/// echoed answer sits under the approval line.
+fn readApproval(ctx: *anyopaque, out: ?*std.Io.Writer) anyerror![]const u8 {
     const p: *term.Poller = @ptrCast(@alignCast(ctx));
     var buf: [64]u8 = undefined;
-    var n: usize = 0;
-    while (n < buf.len - 1) {
-        var eof = false;
-        const got = term.readSome(0, buf[n..], 200, &eof);
-        if (got == 0) {
-            if (eof) break;
-            continue;
+    // typeahead queued during the reply is the user's words already: take a line from it
+    if (p.typeahead.items.len > 0) {
+        if (std.mem.indexOfAny(u8, p.typeahead.items, "\r\n")) |at| {
+            const line = p.typeahead.items[0..at];
+            const take = @min(line.len, buf.len - 1);
+            @memcpy(buf[0..take], line[0..take]);
+            p.typeahead.replaceRangeAssumeCapacity(0, at + 1, &.{});
+            return buf[0..take];
         }
-        n += got;
-        if (std.mem.indexOfAny(u8, buf[0..n], "\r\n") != null) break;
     }
-    _ = p;
-    return buf[0..n];
+    return term.readApprovalLine(p.fd, out, &buf);
 }
 
 /// Edit one line; returns .submit, .eof or .cancel.

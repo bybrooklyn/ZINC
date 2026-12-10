@@ -220,12 +220,17 @@ const Stream = struct {
         return false;
     }
 
-    /// A zinc tool event: tool_end -> one-line summary; tool_approval -> prompt + POST.
+    /// A zinc tool event: tool_start -> live line; tool_end -> summary; tool_approval -> prompt + POST.
     fn zincEvent(s: *Stream, json: []const u8) !void {
         const v = std.json.parseFromSliceLeaky(std.json.Value, s.a, json, .{}) catch return;
         if (v != .object) return;
         const o = v.object;
         const typ = str(o.get("type")) orelse return;
+        if (std.mem.eql(u8, typ, "tool_start")) { // live line shows what runs; tool_end clears it
+            const line = str(o.get("summary")) orelse "";
+            if (line.len > 0) if (s.sink.tool_start) |f| try f(s.sink.ctx, line);
+            return;
+        }
         if (std.mem.eql(u8, typ, "tool_end")) {
             const ok = if (o.get("ok")) |b| b == .bool and b.bool else true;
             const ms: i64 = if (o.get("ms")) |m| if (m == .integer) m.integer else 0 else 0;
@@ -236,10 +241,8 @@ const Stream = struct {
             const id = str(o.get("id")) orelse return;
             const conv = str(o.get("conversation")) orelse "";
             const args = if (o.get("args")) |a2| std.json.Stringify.valueAlloc(s.a, a2, .{}) catch "{}" else "{}";
-            const decision: []const u8 = blk: {
-                if (s.sink.approve) |f| {
-                    if (try f(s.sink.ctx, str(o.get("name")) orelse "tool", args, conv)) break :blk "allow";
-                }
+            const decision: []const u8 = blk: { // allow / deny / always, as answered
+                if (s.sink.approve) |f| break :blk try f(s.sink.ctx, str(o.get("name")) orelse "tool", args, conv);
                 break :blk "deny";
             };
             try s.r.approve(id, conv, decision);
