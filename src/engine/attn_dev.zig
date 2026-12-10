@@ -380,7 +380,6 @@ pub const AttnDev = struct {
             if (grow) a.takeLong();
             a.nv4 = nv4;
             a.i8 = is_i8;
-            const sh = if (is_i8) m.shapeI8(a.f8) else m.shape(nv4, a.f8);
             var want: usize = 0;
             for (a.layers) |l| want += @intFromBool(l != null);
             const planned = @max(plan_grant, a.long_held, std.math.mul(usize, a.own_cap orelse max_cap, want * m.tokBytes()) catch std.math.maxInt(usize));
@@ -392,7 +391,7 @@ pub const AttnDev = struct {
             const p = if (keys_mode and a.keys_ok and !keysOff()) fit.planKeys(sh0, want, n, more, rm, min_room, bud) else fit.plan(sh0, want, n, more, rm, min_room, bud);
             if (p.layers + p.keys == 0) return error.MirrorDoesNotFit;
             a.f8 = a.f8_cfg or p.f8;
-            const sh = m.shape(nv4, a.f8);
+            const sh = if (is_i8) m.shapeI8(a.f8) else m.shape(nv4, a.f8);
             if (p.layers < want) std.debug.print("gpu attention: {d} of {d} layers fit in VRAM at {d} tokens, {d} more with index keys alone{s}\n", .{ p.layers, want, n, p.keys, if (p.f8) " (FP8)" else "" });
             try a.reserve(p.cap);
             var k = p.layers + p.keys;

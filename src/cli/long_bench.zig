@@ -206,9 +206,9 @@ fn cpuAttend(x: *Table, pool: *Pool) [2]f64 {
     var best: [2]f64 = @splat(1e9);
     for (0..3) |_| {
         const t0 = Gpu.now();
-        for (0..10) |_| attn.attend(attn.Paged(u16), .of(&x.k, &x.k, s.nkv, s.hd), &c, pool, x.sel, kvt, kvt, x.q, &w, n_vis, &o);
+        for (0..10) |_| attn.attend(attn.Paged(u16, .bf16), .of(&x.k, &x.k, s.nkv, s.hd), &c, pool, x.sel, kvt, kvt, x.q, &w, n_vis, &o);
         const t1 = Gpu.now();
-        for (0..10) |_| attn.attend(attn.Paged(u8), .of(&x.k4, &x.k4, s.nkv, s.hd), &c, pool, x.sel, kvt, kvt, x.q, &w, n_vis, &o);
+        for (0..10) |_| attn.attend(attn.Paged(u8, .nvfp4), .of(&x.k4, &x.k4, s.nkv, s.hd), &c, pool, x.sel, kvt, kvt, x.q, &w, n_vis, &o);
         const t2 = Gpu.now();
         best[0] = @min(best[0], ms(t1 - t0) / 10);
         best[1] = @min(best[1], ms(t2 - t1) / 10);
@@ -229,7 +229,7 @@ fn chunkAttend(x: *Table) f64 {
     var best: f64 = 1e9;
     for (0..3) |_| {
         const t0 = Gpu.now();
-        for (0..10) |_| attn.attend(attn.Paged(u16), .of(&x.k, &x.k, s.nkv, s.hd), &c, null, x.sel, kvt, kvt, x.q, &w, n_vis, &o);
+        for (0..10) |_| attn.attend(attn.Paged(u16, .bf16), .of(&x.k, &x.k, s.nkv, s.hd), &c, null, x.sel, kvt, kvt, x.q, &w, n_vis, &o);
         best = @min(best, ms(Gpu.now() - t0) / 10);
     }
     return best * 2048 / 8;

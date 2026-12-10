@@ -151,8 +151,8 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
             const n_vis = ns * 4 + n_tok - ts;
             const s = sel[t * kb ..][0..ns];
             if (nv4) {
-                attn.attend(attn.Paged(u8), .of(&as.k4, &as.v4, 2, 256), &c, null, s, n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
-            } else attn.attend(attn.Paged(u16), .of(&as.k, &as.v, 2, 256), &c, null, s, n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+                attn.attend(attn.Paged(u8, .nvfp4), .of(&as.k4, &as.v4, 2, 256), &c, null, s, n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+            } else attn.attend(attn.Paged(u16, .bf16), .of(&as.k, &as.v, 2, 256), &c, null, s, n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
             for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
         }
         std.debug.print("gathered K/V, {s}: worst error {e:.2}\n", .{ if (nv4) "nvfp4" else "bf16", worst });
