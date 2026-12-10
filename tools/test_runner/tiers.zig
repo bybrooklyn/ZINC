@@ -64,6 +64,7 @@ const gpu = [_][]const u8{
     "engine.q6_kernel_test.",
     "engine.q6_dispatch_test.",
     "gpu.vulkan.",
+    "cli.gpu_opt.test.item 3",
 };
 
 pub fn of(name: []const u8) Tier {

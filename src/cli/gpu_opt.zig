@@ -25,7 +25,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         return null;
     }
     const gpu = engine.Gpu.init(gpa, spec.ordinal) catch |e| {
-        try out.print("zn: no GPU ({s}{s}): the GPU is unavailable, so this runs on the CPU (much slower): `zn doctor` shows the driver/VRAM problem and its fix\n", .{ engine.diag.last, if (spec.mode == .auto) "" else "; --gpu asked for one, so this is fatal" });
+        try out.print("zn: no GPU ({s}{s}): {s}\n", .{ engine.diag.last, if (spec.mode == .auto) "" else "; --gpu asked for one, so this is fatal", @import("../server/friendly_err.zig").gpu_fallback });
         try out.flush();
         if (spec.mode == .auto) _ = try plan.startup(model, null, out);
         if (spec.mode == .auto) return null;
@@ -106,4 +106,23 @@ pub fn devstep(gpa: std.mem.Allocator, gpu: ?*engine.Gpu, model: *const engine.M
     out.writeAll("zn: decode runs the trunk on the GPU\n") catch {};
     out.flush() catch {};
     return d;
+}
+
+test "item 3: gpu_fallback text is printed when the GPU is unavailable" {
+    const gpa = std.testing.allocator;
+    const tiny = @import("../engine/testdata.zig");
+    const bytes = try gpa.alignedAlloc(u8, .@"64", tiny.model.len);
+    defer gpa.free(bytes);
+    @memcpy(bytes, tiny.model);
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(bytes);
+    var model = try engine.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    // ordinal 999: no such GPU; auto mode falls back to CPU (null) and prints
+    const gpu = setup(gpa, &model, .{ .mode = .auto, .ordinal = 999 }, &aw.writer) catch null;
+    if (gpu) |g| g.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), @import("../server/friendly_err.zig").gpu_fallback) != null);
 }

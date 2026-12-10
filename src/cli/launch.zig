@@ -280,6 +280,17 @@ fn startUnlock(fd: c_int) void {
 /// the agent. A systemd scope that dies on the user bus is retried plain
 /// once (no 22G cap then; said out loud).
 pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u16, serve_args: []const []const u8, out: *std.Io.Writer) !bool {
+    return ensureServerOpts(io, a, home, port, serve_args, out, .{});
+}
+
+/// Test seam for autostart's fake server: exe override, timeout, poll interval.
+pub const EnsureOpts = struct {
+    exe_override: ?[]const u8 = null,
+    timeout_s: u64 = start_timeout_s,
+    poll_ms: u64 = 250,
+};
+
+pub fn ensureServerOpts(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u16, serve_args: []const []const u8, out: *std.Io.Writer, o: EnsureOpts) !bool {
     if (serverAlive(a, port)) return true;
     const dir0 = try std.fmt.allocPrint(a, "{s}/.zinc", .{home});
     std.Io.Dir.cwd().createDirPath(io, dir0) catch {};
@@ -293,7 +304,7 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u1
     while (attempt < 2) : (attempt += 1) {
         // attempt 0: as decided (scoped when usable); attempt 1: plain retry
         var eb: [std.fs.max_path_bytes]u8 = undefined;
-        const exe = exe_blk: {
+        const exe = if (o.exe_override) |ov| try a.dupe(u8, ov) else exe_blk: {
             const got = os_mod.selfExe(&eb) orelse break :exe_blk try a.dupe(u8, "zn");
             break :exe_blk try a.dupe(u8, got);
         };
@@ -325,9 +336,9 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u1
                 try out.flush();
                 return false;
             }
-            if (elapsed_s >= start_timeout_s) {
+            if (elapsed_s >= o.timeout_s) {
                 _ = pollChild(detached); // reap state is final now either way
-                try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (still running; killing it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, start_timeout_s, log_path, logTail(io, a, log_path, 2048), port });
+                try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (still running; killing it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, o.timeout_s, log_path, logTail(io, a, log_path, 2048), port });
                 try out.flush();
                 switch (detached) {
                     .pid => |p| _ = kill(p, 15),
@@ -340,7 +351,7 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u1
                 try out.print("\rzn: starting Zinc… {d} s (log {s})\x1b[K", .{ elapsed_s, log_path });
                 try out.flush();
             }
-            std.Io.sleep(io, .fromMilliseconds(250), .awake) catch {};
+            std.Io.sleep(io, .fromMilliseconds(@intCast(o.poll_ms)), .awake) catch {};
         }
     }
     return false;

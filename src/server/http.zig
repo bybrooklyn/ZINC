@@ -1263,6 +1263,10 @@ const ChatFailure = struct {
     }
 
     fn fromError(api: chat.Api, err: anyerror, fit: ?usize) ChatFailure {
+        return fromErrorMode(api, err, fit, .api);
+    }
+
+    fn fromErrorMode(api: chat.Api, err: anyerror, fit: ?usize, mode: @import("turn_mode.zig").Mode) ChatFailure {
         return switch (err) {
             error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
             error.InvalidChatTemplateKwargs => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "expected an object or null for chat_template_kwargs"),
@@ -1277,13 +1281,16 @@ const ChatFailure = struct {
             error.InvalidToolArguments => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "tool call arguments must be a JSON object"),
             error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
-            error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "this conversation is longer than the context limit: shorten it (a new conversation, or /undo in zn chat) or restart the server with a larger --ctx"),
+            error.ContextTooLong => blk: {
+                const msg = @import("friendly_err.zig").tooLongText(mode);
+                break :blk initRt(api, "400 Bad Request", msg, &refusal_body_buf);
+            },
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
             error.ContextTooLargeForMemory => blk: {
                 // static buffers: ChatFailure.body and its message outlive this frame;
                 // `fit` is this request's own (Session.last_fit), never a global another
                 // thread's decide() may have reset since — generic text when null.
-                const msg = engine.kv_room.refusalText(fit, &engine.kv_room.refusal_buf);
+                const msg = @import("friendly_err.zig").kvRefusedText(fit, mode, &engine.kv_room.refusal_buf);
                 break :blk initRt(api, "400 Bad Request", msg, &refusal_body_buf);
             },
             error.OutOfMemory => init(api, "500 Internal Server Error", "server_error", "api_error", "not enough memory for this request: free some RAM (close other apps), or start the server with --lite (a smaller footprint); `zn doctor` shows what this machine can hold"),
@@ -1300,6 +1307,10 @@ const ChatFailure = struct {
 };
 
 pub fn reportChatFailure(fd: libc.fd_t, api: chat.Api, err: anyerror, streaming: bool, fit: ?usize) void {
+    reportChatFailureMode(fd, api, err, streaming, fit, .api);
+}
+
+pub fn reportChatFailureMode(fd: libc.fd_t, api: chat.Api, err: anyerror, streaming: bool, fit: ?usize, mode: @import("turn_mode.zig").Mode) void {
     std.debug.print("{s}: {s}\n", .{ switch (api) {
         .openai => "/v1/chat/completions",
         .anthropic => "/v1/messages",
@@ -1307,7 +1318,7 @@ pub fn reportChatFailure(fd: libc.fd_t, api: chat.Api, err: anyerror, streaming:
     }, @errorName(err) });
     if (err == error.ClientDisconnected or err == error.SocketWriteFailed) return;
 
-    const failure = ChatFailure.fromError(api, err, fit);
+    const failure = ChatFailure.fromErrorMode(api, err, fit, mode);
     if (!streaming) {
         sendHttp(fd, failure.status, "application/json", failure.body);
         return;
@@ -1341,6 +1352,26 @@ test "a failed Responses stream: response.error is {code, message}" {
     const e = v.value.object.get("response").?.object.get("error").?.object;
     try std.testing.expectEqualStrings("invalid_request_error", e.get("code").?.string);
     try std.testing.expect(e.get("message") != null and e.get("error") == null);
+}
+
+test "item 4: suggestPort is never the same port, even for odd ports" {
+    try std.testing.expectEqual(@as(u16, 8081), suggestPort(8080));
+    try std.testing.expectEqual(@as(u16, 8082), suggestPort(8081));
+    try std.testing.expectEqual(@as(u16, 1024), suggestPort(65535));
+    try std.testing.expect(suggestPort(8081) != 8081);
+}
+
+test "item 6: API error bodies never mention zn chat or /undo; harness text may" {
+    const api_ctx = ChatFailure.fromErrorMode(.openai, error.ContextTooLong, null, .api);
+    try std.testing.expect(std.mem.indexOf(u8, api_ctx.body, "zn chat") == null and std.mem.indexOf(u8, api_ctx.body, "/undo") == null);
+    const api_kv = ChatFailure.fromErrorMode(.openai, error.ContextTooLargeForMemory, 4096, .api);
+    try std.testing.expect(std.mem.indexOf(u8, api_kv.body, "4096") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api_kv.body, "zn chat") == null and std.mem.indexOf(u8, api_kv.body, "/undo") == null and std.mem.indexOf(u8, api_kv.body, "/clear") == null);
+    const har = ChatFailure.fromErrorMode(.openai, error.ContextTooLong, null, .harness);
+    try std.testing.expect(std.mem.indexOf(u8, har.body, "/undo") != null);
+    const nm = try @import("friendly_err.zig").noModelBody(std.testing.allocator);
+    defer std.testing.allocator.free(nm);
+    try std.testing.expect(std.mem.indexOf(u8, nm, "zn serve --model") != null);
 }
 
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
@@ -1468,7 +1499,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
                 return .{
                     .status = "503 Service Unavailable",
                     .content_type = "application/json",
-                    .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"no model loaded yet: start one with `zn serve --model <checkpoint dir>` (or `zn setup` to download the model)\"}}"),
+                    .body = try @import("friendly_err.zig").noModelBody(alloc),
                 };
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
@@ -1492,7 +1523,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (!hasModel(cfg)) return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"no model loaded yet: start one with `zn serve --model <checkpoint dir>` (or `zn setup` to download the model)\"}}"),
+            .body = try @import("friendly_err.zig").noModelBody(alloc),
         };
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
@@ -2022,8 +2053,13 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     _ = moe.bf16Down();
     try ignoreSigpipe(null);
     const sock = listenOn(cfg.host, cfg.port) catch |e| {
-        // a busy port is the common startup failure: name it with the fix
-        try out.print("zn serve: port {d} is already in use ({s}): another `zn serve` (or another program) has it; `zn stop` stops ours, or serve on --port {d}\n", .{ cfg.port, @errorName(e), cfg.port | 1 });
+        // Item 4: only AddressInUse says "port in use"; anything else names
+        // itself. The suggested port is always a different one (never | 1).
+        if (e == error.AddressInUse) {
+            try out.print("zn serve: port {d} is already in use: another `zn serve` (or another program) has it; `zn stop` stops ours, or serve on --port {d}\n", .{ cfg.port, suggestPort(cfg.port) });
+        } else {
+            try out.print("zn serve: cannot listen on port {d} ({s})\n", .{ cfg.port, @errorName(e) });
+        }
         try out.flush();
         return e;
     };
@@ -2084,6 +2120,12 @@ fn drained(io: ?std.Io, ms: i64) bool {
     return true;
 }
 
+/// A different port to suggest when `port` is taken: port+1, wrapping at
+/// 65535 to 1024 (never the same port, even when `port` is odd).
+pub fn suggestPort(port: u16) u16 {
+    return if (port >= 65535) 1024 else port + 1;
+}
+
 fn listenOn(host: [4]u8, port: u16) !libc.fd_t {
     const sock = @import("../sys/os.zig").tcpSocket();
     if (sock < 0) return error.SocketFailed;
@@ -2091,7 +2133,9 @@ fn listenOn(host: [4]u8, port: u16) !libc.fd_t {
     var one: c_int = 1;
     _ = libc.setsockopt(sock, libc.SOL.SOCKET, libc.SO.REUSEADDR, &one, @sizeOf(c_int));
     var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(host) };
-    if (libc.bind(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) < 0) return error.BindFailed;
+    if (libc.bind(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) < 0) {
+        return if (libc._errno().* == @intFromEnum(libc.E.ADDRINUSE)) error.AddressInUse else error.BindFailed;
+    }
     if (libc.listen(sock, 32) < 0) return error.ListenFailed;
     return sock;
 }

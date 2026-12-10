@@ -91,9 +91,15 @@ const Opts = struct {
     timeout_s: f64 = 0,
     /// --no-tools: offer no built-ins (headless only)
     no_tools: bool = false,
-    /// `-p` (not `--prompt`): the headless tool-loop task; `--prompt` stays a plain one-shot
+    /// `-p` (not `--prompt`): the headless tool-loop task; `--prompt` stays a
+    /// plain one-shot. Never auto-starts a server (route() below).
     via_dash_p: bool = false,
 };
+
+/// -p never auto-starts a server; --prompt may (item 8, friendly-errors).
+fn shouldAutostart(o: Opts) bool {
+    return !o.local and !o.via_dash_p;
+}
 
 fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     const saved = wizard.loadDeviceConfig(io, home);
@@ -268,7 +274,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
                 // no server: start one (progress below), unless -p (handled above)
                 const model_dir_auto = o.dir orelse (load.defaultModelDir(io, arena, home) catch null);
                 if (model_dir_auto) |md| {
-                    if (try autostart.ensureServer(io, arena, target, md, log, stderr, .{})) {
+                    if (try autostart.ensureServer(io, arena, home, target, md, log, stderr, .{})) {
                         if (running.probe(arena, target.port) != null) return remote(ctx, target);
                     } else {
                         try stderr.writeAll("zn chat: run `zn doctor` to see what to fix, then try again\n");
@@ -753,6 +759,20 @@ const RemoteAcc = struct {
     }
 };
 
+test "item 8: -p never auto-starts; --prompt may" {
+    var o: Opts = .{};
+    try std.testing.expect(shouldAutostart(o));
+    try std.testing.expectEqual(Route.interactive, route(o, true, false));
+    o.prompt = "hi";
+    try std.testing.expect(shouldAutostart(o)); // --prompt: a server may be started
+    try std.testing.expectEqual(Route.one_shot_remote_or_local, route(o, true, true));
+    o.via_dash_p = true;
+    try std.testing.expect(!shouldAutostart(o)); // -p: running server or local load, never autostart
+    try std.testing.expectEqual(Route.headless_remote, route(o, true, true));
+    try std.testing.expectEqual(Route.headless_local, route(o, true, false));
+    o.local = true;
+    try std.testing.expect(!shouldAutostart(o));
+}
 test {
     _ = @import("chat/text.zig");
     _ = @import("chat/keys.zig");

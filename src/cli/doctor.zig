@@ -316,13 +316,26 @@ fn expertsFile(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Rep
     }
 }
 
+/// Item 5: another program (not our server) on the port is reported, not
+/// ok. Our own server on the port is ok; anything else on it is a warn.
+fn portLevel(who: []const u8, ours: bool) chk.Level {
+    _ = who;
+    return if (ours) .ok else .warn;
+}
+
 fn portCheck(io: std.Io, a: std.mem.Allocator, r: *Report) !void {
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     const port = @import("running.zig").servePort(io, a, home);
     const fr = @import("friendly.zig");
     if (fr.portOwner(a, port)) |who| {
-        try r.line(.ok, "port", "{d} is in use by {s} (a server is already there)", .{ port, who });
-        try r.fix("`zn status` talks to it; `zn stop` stops ours, or serve on --port {d}", .{port | 1});
+        const ours = @import("running.zig").probe(a, port) != null;
+        const lv = portLevel(who, ours);
+        try r.line(lv, "port", "{d} is in use by {s}{s}", .{ port, who, if (ours) " (zn serve)" else " (another program, not zn serve)" });
+        if (ours) {
+            try r.fix("`zn status` talks to it; `zn stop` stops ours, or serve on --port {d}", .{@import("../server/http.zig").suggestPort(port)});
+        } else {
+            try r.fix("stop it, or serve on --port {d}", .{@import("../server/http.zig").suggestPort(port)});
+        }
     } else {
         try r.line(.info, "port", "{d} is free (no server listening)", .{port});
         try r.fix("start one with `zn serve --model <checkpoint dir>` (or `zn chat`)", .{});
@@ -342,6 +355,11 @@ fn savedConfig(io: std.Io, a: std.mem.Allocator, r: *Report, home: []const u8, d
 test {
     _ = chk;
     _ = fsinfo;
+}
+
+test "item 5: another program on the port is not ok" {
+    try std.testing.expectEqual(chk.Level.warn, portLevel("pid 1 (python3)", false));
+    try std.testing.expectEqual(chk.Level.ok, portLevel("pid 1 (zn)", true));
 }
 
 test "audit-ram: a 16 GB box (MemTotal ~15.5 GiB) is not blocked" {

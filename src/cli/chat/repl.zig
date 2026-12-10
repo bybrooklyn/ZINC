@@ -215,7 +215,7 @@ pub const Chat = struct {
                 error.Server => try c.fail("{s}", .{c.eng.remote.err_msg}),
                 error.ContextTooLargeForMemory => {
                     var buf: [512]u8 = undefined;
-                    try c.fail("{s}; /undo, /clear or free RAM", .{@import("../../engine/kv_room.zig").refusalText(c.eng.fit(), &buf)});
+                    try c.fail("{s}", .{@import("../../server/friendly_err.zig").kvRefusedText(c.eng.fit(), .harness, &buf)});
                 },
                 error.OutOfMemory => try c.fail("not enough memory: free some RAM (close other apps), or try `zn chat --lite`; `zn doctor` shows what this machine can hold", .{}),
                 error.NoVision => try c.fail("this model has no vision encoder; images are refused", .{}),
