@@ -84,3 +84,48 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+  # After the upload: install the published release the way users do, on real Windows, macOS (Apple
+  # Silicon) and Linux runners, with the installers from this commit. Reports only: nothing here can
+  # change or hold back the release.
+  install-test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-14, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      ZINC_RELEASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+      ZINC_SKIP_SETUP: "1" # no 30-40 GB model download on a runner
+      RAW: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+    steps:
+      - name: Windows PowerShell 5.1, irm | iex
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & { irm "$env:RAW/install.ps1" | iex } # own scope: the installer ends with `return`
+          $zn = Join-Path $env:LOCALAPPDATA "zinc\bin\zn.exe"
+          & $zn --version; if ($LASTEXITCODE -ne 0) { throw "zn --version failed" }
+          & $zn doctor
+          $p = [Environment]::GetEnvironmentVariable("Path", "User")
+          if (($p -split ";") -notcontains (Split-Path $zn)) { throw "zn's folder is not on the user PATH" }
+          exit 0
+      - name: PowerShell 7, second run keeps a backup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & { irm "$env:RAW/install.ps1" | iex } # own scope: the installer ends with `return`
+          $zn = Join-Path $env:LOCALAPPDATA "zinc\bin\zn.exe"
+          if (-not (Test-Path "$zn.bak")) { throw "no zn.exe.bak after the second run" }
+          & $zn --version; if ($LASTEXITCODE -ne 0) { throw "zn --version failed" }
+          exit 0
+      - name: curl | bash, twice
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL "$RAW/install.sh" | bash
+          ~/.local/bin/zn --version
+          ~/.local/bin/zn doctor || true
+          curl -fsSL "$RAW/install.sh" | bash
+          cmp ~/.local/bin/zn ~/.local/bin/zn.bak

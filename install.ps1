@@ -10,6 +10,8 @@
 # No admin rights are used; only the user's own PATH is changed.
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue" # Invoke-WebRequest is slow with a progress bar
+# GitHub needs TLS 1.2, which Windows PowerShell 5.1 does not always enable by itself
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
 
 $DataDir = Join-Path $env:LOCALAPPDATA "zinc"
 $BinDir = if ($env:ZINC_BIN_DIR) { $env:ZINC_BIN_DIR } else { Join-Path $DataDir "bin" }
