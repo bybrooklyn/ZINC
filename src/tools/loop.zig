@@ -194,6 +194,10 @@ pub const Outcome = struct {
     tainted: bool = false,
     /// The tool round's phase timings (see Round).
     round: Round = .{},
+    /// Harness turn (turn_mode .harness): the warm run_code pool may serve this
+    /// turn. Set by the caller (agent.chatTurn keys it on turn_mode.features);
+    /// false: API turns stay faithful (one-shot runs only).
+    harness_warm: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
     /// The turn's sources: one number per page (n, title, url, domain, date).
@@ -730,7 +734,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .description = step.description, .summary = start }, .{}) });
     std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
     const t0 = nowMs();
-    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
+    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg, .harness_warm = o.harness_warm, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
     if (env.parallel) { // harness only (agent sets parallel from turn mode): progress lines + first-byte retry in the tool
         var g: SinkGuard = .{ .sink = sink };
         var prog: Prog = .{ .g = &g, .id = id };

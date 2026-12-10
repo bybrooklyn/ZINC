@@ -479,7 +479,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
         try out.writeAll("zn serve: restarting\n");
         try out.flush();
-        shutdown.runExitHooks(); // stop the warm scopes: exec would inherit them
+        warm_pool.stopScopes(); // scopes must not survive the exec into the new image
         reexec();
         try out.writeAll("zn serve: restart failed (exec)\n");
     }

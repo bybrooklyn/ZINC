@@ -4,8 +4,9 @@
 //! random sentinel line carrying its exit code. One spare bash is kept ready (bound to a
 //! workspace at launch, so prepare() during a turn's generation is what hides the spawn).
 //! Every shell gets its own scope (`systemd-run --user --scope` with the one-shot limits:
-//! the leader is `tail --pid=<zn>`, so the scope dies with zn; bwrap joins the cgroup after
-//! spawn), per-shell prlimit rlimits, seccomp, no network and a workspace bind. CPU is
+//! bwrap is the scope leader, so the shell starts INSIDE the cgroup — no post-spawn join
+//! can fail open. A shell whose scope cannot be proven fails to the one-shot run.)
+//! Per-shell prlimit rlimits, seccomp, no network and a workspace bind. CPU is
 //! charged per command from the cgroup's cpu.stat; leftover children are killed after each
 //! command. A command that times out, blows its charge or kills its shell: the shell dies
 //! whole (its namespace goes with bwrap) and is replaced. Shells idle 10 min, and shells
@@ -45,10 +46,10 @@ const Shell = struct {
     mid_pid: i32 = -1,
     inner_pid: i32 = -1,
     driver: ?[]u8 = null,
-    /// This shell's own scope: unit name (for `systemctl stop`), cgroup path, leader pid.
+    /// This shell's own scope: unit name (for `systemctl stop`), cgroup path. The scope
+    /// leader is bwrap itself (s.child).
     unit: ?[]u8 = null,
     cg: ?[]u8 = null,
-    scope_pid: i32 = -1,
     busy: bool = false,
     reaped: bool = false,
     last_used_ms: i64 = 0,
@@ -74,7 +75,7 @@ pub const Pool = struct {
     cond: std.Io.Condition = .init,
     shells: std.ArrayList(*Shell) = .empty,
     spare: ?*Shell = null,
-    scopes_tried: bool = false,
+    spare_queued: bool = false,
     spawns: u64 = 0,
     runs: u64 = 0,
     hits: u64 = 0,
@@ -106,12 +107,14 @@ pub const Pool = struct {
             if (p.doSpawn(req)) |s| {
                 p.mutex.lockUncancelable(p.io);
                 if (req.mode == .async_spare) {
+                    p.spare_queued = false;
                     if (p.spare == null) p.spare = s else destroyShell(p, s);
                 } else p.shells.append(p.gpa, s) catch destroyShell(p, s);
                 req.done = true;
                 p.cond.broadcast(p.io);
             } else |_| {
                 p.mutex.lockUncancelable(p.io);
+                if (req.mode == .async_spare) p.spare_queued = false;
                 req.done = true;
                 p.cond.broadcast(p.io);
             }
@@ -119,6 +122,7 @@ pub const Pool = struct {
         }
         // stop: fail anything still queued without spawning it
         for (p.spawn_queue.items) |req| {
+            if (req.mode == .async_spare) p.spare_queued = false;
             req.done = true;
             if (req.mode != .sync_live) freeSpawnReq(p, req);
         }
@@ -170,9 +174,10 @@ pub const Pool = struct {
         p.mutex.unlock(p.io);
     }
 
-    /// Stop every live scope (reexec, shutdown.exit, pool teardown): each shell's cgroup
-    /// goes with its unit. Async-signal-safe enough not to matter here, but it takes the
-    /// pool lock, so call it from a normal thread before exiting.
+    /// Stop every live scope (before reexec, and in deinit): each shell's cgroup goes
+    /// with its unit. Takes the pool lock and spawns systemctl — call only from a
+    /// normal thread, never from shutdown.exit()/force(). (destroyShell also stops
+    /// a shell's own scope; this is the pool-wide pre-reexec sweep.)
     pub fn stopScopes(p: *Pool) void {
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
@@ -239,9 +244,12 @@ pub const Pool = struct {
         return null;
     }
 
-    /// Async spare (lock held): queue it; the spawner fills `spare` when done. Unguarded:
-    /// the caller checks the caps first.
+    /// Async spare (lock held): queue it; the spawner fills `spare` when done. Guarded:
+    /// at most one spare, and only under the live cap. (Unguarded, every harness tool
+    /// turn spawned and destroyed a spare.)
     fn refillSpareLocked(p: *Pool, key: []const u8, work: []const u8, limits: Limits) void {
+        if (p.spare != null or p.liveCount() >= max_live + 1 or p.spare_queued) return;
+        p.spare_queued = true;
         _ = p.requestSpawn(.async_spare, key, work, .bash, limits);
     }
 
@@ -256,6 +264,24 @@ pub const Pool = struct {
 
     fn liveCount(p: *Pool) usize {
         return p.shells.items.len + @intFromBool(p.spare != null);
+    }
+
+    /// Evict the least-recently-used idle shell (lock held); false: none idle.
+    fn evictLruLocked(p: *Pool) bool {
+        var best: ?usize = null;
+        for (p.shells.items, 0..) |s, i| {
+            if (s.busy) continue;
+            if (best == null or s.last_used_ms < p.shells.items[best.?].last_used_ms) best = i;
+        }
+        const i = best orelse return false;
+        const s = p.shells.items[i];
+        _ = p.shells.swapRemove(i);
+        destroyShell(p, s);
+        return true;
+    }
+
+    fn touch(p: *Pool, s: *Shell) void {
+        s.last_used_ms = p.nowMs();
     }
 
     /// Close shells idle past `idle_ms` as of `now` (the spare too) and dead shells.
@@ -301,6 +327,10 @@ pub const Pool = struct {
                 promoted = true;
             };
             if (!promoted) _ = p.requestSpawn(.async_live, key, work, .bash, limits);
+        } else {
+            // pool full: evict the least-recently-used idle shell for this key's
+            _ = p.evictLruLocked();
+            if (p.shells.items.len < max_live) _ = p.requestSpawn(.async_live, key, work, .bash, limits);
         }
         p.refillSpareLocked(key, work, limits);
     }
@@ -353,6 +383,7 @@ pub const Pool = struct {
                 }
             }
         }
+        if (sh == null and p.shells.items.len >= max_live) _ = p.evictLruLocked();
         if (sh == null and p.shells.items.len < max_live) {
             sh = p.spawnSyncLocked(key, work, kind, limits);
             if (sh == null) {
@@ -365,6 +396,7 @@ pub const Pool = struct {
             return null;
         };
         shell.busy = true;
+        p.touch(shell);
         p.runs += 1;
         p.hits += 1;
         if (promoted) p.refillSpareLocked(key, work, limits);
@@ -424,75 +456,45 @@ pub const Pool = struct {
         p.gpa.destroy(s);
     }
 
-    /// Start this shell's own scope (once the spawner thread asks): the leader is
-    /// `tail --pid=<zn>`, so the unit dies with zn however zn exits. One-shot limits,
-    /// no 5x sharing. Sets s.unit/s.cg/s.scope_pid on success; null (prlimit-only)
-    /// when no user manager answers. Runs only on the spawner thread.
-    fn startScope(p: *Pool, s: *Shell, limits: Limits) void {
-        if (!p.scopes_tried) {
-            p.scopes_tried = true;
-            if (!sb.scoped(p.gpa, p.io)) return;
-        }
-        if (!sb.scoped(p.gpa, p.io)) return;
+    /// The cgroup path of `unit`'s scope (systemctl show), or null. Spawner-thread only.
+    fn scopeCgOf(p: *Pool, unit: []const u8) ?[]u8 {
+        const ctl = sb.which(p.gpa, p.io, "systemctl") orelse return null;
+        defer p.gpa.free(ctl);
         var arena = std.heap.ArenaAllocator.init(p.gpa);
         defer arena.deinit();
         const ar = arena.allocator();
-        const run_ = sb.which(ar, p.io, "systemd-run") orelse return;
-        const tail = sb.which(ar, p.io, "tail") orelse return;
-        var rnd: [8]u8 = undefined;
-        p.io.random(&rnd);
-        const unit = std.fmt.allocPrint(ar, "zinc-warm-{x}", .{rnd}) catch return;
-        var zn_buf: [24]u8 = undefined;
-        const zn = std.fmt.bufPrint(&zn_buf, "{d}", .{std.c.getpid()}) catch return;
-        var argv: std.ArrayList([]const u8) = .empty;
-        argv.appendSlice(ar, &.{
-            run_,                                                                          "--user",                                                                        "--scope", "--quiet",                                               "--collect", "--unit",                                                                   unit,
-            "-p",                                                                          std.fmt.allocPrint(ar, "MemoryMax={d}", .{limits.scope_mem_bytes}) catch return, "-p",      "MemorySwapMax=0",                                       "-p",        std.fmt.allocPrint(ar, "TasksMax={d}", .{limits.scope_tasks}) catch return, "-p",
-            std.fmt.allocPrint(ar, "CPUQuota={d}%", .{limits.scope_cpu_pct}) catch return, "--",                                                                            tail,      std.fmt.allocPrint(ar, "--pid={s}", .{zn}) catch return, "-f",        "/dev/null",
-        }) catch return;
-        var env = std.process.Environ.Map.init(ar);
-        defer env.deinit();
-        env.put("PATH", "/usr/bin:/bin") catch return;
-        for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
-            if (std.c.getenv(ar.dupeSentinel(u8, k, 0) catch continue)) |v| env.put(k, std.mem.span(v)) catch {};
-        var child = std.process.spawn(p.io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
-        const ctl = sb.which(ar, p.io, "systemctl") orelse "";
-        var cg: ?[]u8 = null;
-        if (ctl.len > 0) for (0..40) |_| {
-            if (childExited(p.io, child.id.?)) break;
-            const scoped_unit = std.fmt.allocPrint(ar, "{s}.scope", .{unit}) catch break;
+        const scoped_unit = std.fmt.allocPrint(ar, "{s}.scope", .{unit}) catch return null;
+        for (0..40) |_| {
             const r = std.process.run(ar, p.io, .{ .argv = &.{ ctl, "--user", "show", "-p", "ControlGroup", "--value", scoped_unit } }) catch null;
             if (r) |rr| if (rr.term == .exited and rr.term.exited == 0) {
                 const c = std.mem.trim(u8, rr.stdout, " \t\r\n");
-                if (c.len > 0 and c[0] == '/') {
-                    cg = std.fmt.allocPrint(p.gpa, "/sys/fs/cgroup{s}", .{c}) catch null;
-                    break;
-                }
+                if (c.len > 0 and c[0] == '/') return std.fmt.allocPrint(p.gpa, "/sys/fs/cgroup{s}", .{c}) catch null;
             };
             std.Io.sleep(p.io, .fromMilliseconds(10), .awake) catch {};
-        };
-        if (childExited(p.io, child.id.?)) {
-            if (cg) |c| p.gpa.free(c);
-            if (child.id != null) _ = child.wait(p.io) catch {};
-            return;
         }
-        s.unit = p.gpa.dupe(u8, unit) catch null;
-        s.cg = cg;
-        s.scope_pid = child.id.?;
+        return null;
     }
 
-    fn joinScopePid(cg: []const u8, pid: i32) void {
+    /// True when `pid` is listed in the cgroup's cgroup.procs.
+    fn pidInCgroup(cg: []const u8, pid: i32) bool {
         var path_buf: [512]u8 = undefined;
-        const path = bufPrintZ(&path_buf, "{s}/cgroup.procs", .{cg}) orelse return;
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
-        if (fd < 0) return;
+        const path = bufPrintZ(&path_buf, "{s}/cgroup.procs", .{cg}) orelse return false;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return false;
         defer _ = std.c.close(fd);
-        var buf: [32]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "{d}\n", .{pid}) catch return;
-        _ = std.c.write(fd, line.ptr, line.len);
+        var buf: [4096]u8 = undefined;
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n <= 0) return false;
+        var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
+        while (it.next()) |t| {
+            const c = std.fmt.parseInt(i32, std.mem.trim(u8, t, " \t\r"), 10) catch continue;
+            if (c == pid) return true;
+        }
+        return false;
     }
 
-    /// Stop one shell's scope unit (its whole cgroup goes) and reap its leader.
+    /// Stop one shell's scope unit (its whole cgroup goes). The leader IS the shell
+    /// (bwrap, s.child, already killed/reaped by destroyShell), so no leader to reap.
     fn stopShellScope(p: *Pool, s: *Shell) void {
         if (s.unit) |u| {
             const scoped_unit = std.fmt.allocPrint(p.gpa, "{s}.scope", .{u}) catch u;
@@ -505,24 +507,18 @@ pub const Pool = struct {
                 p.gpa.free(ctl);
             }
         }
-        if (s.scope_pid > 0 and !childExited(p.io, s.scope_pid)) {
-            _ = std.c.kill(s.scope_pid, std.posix.SIG.TERM);
-            var status: i32 = 0;
-            var tries: usize = 0;
-            while (tries < 100) : (tries += 1) {
-                if (std.c.waitpid(s.scope_pid, &status, std.c.W.NOHANG) != 0) break;
-                std.Io.sleep(p.io, .fromMilliseconds(10), .awake) catch {};
-            }
-            _ = std.c.kill(s.scope_pid, std.posix.SIG.KILL);
-            _ = std.c.waitpid(s.scope_pid, &status, 0);
-        }
-        s.scope_pid = -1;
     }
 
     /// Kill leftover children of a command (everything in the shell cgroup except
     /// bwrap and its interpreter): background jobs must not survive their command
     /// and escape its wall/CPU limits. NEVER cgroup.kill: the shell lives in the
     ///_same cgroup and would die with them. No cgroup: inner pid's children.
+    /// Known escape: a job that double-forks AND leaves the cgroup (setsid alone
+    /// does not leave it; only writing its own pid to another cgroup's
+    /// cgroup.procs does, and the seccomp filter denies the namespaces such a
+    /// move needs on this path) is not reaped by killChildrenOf once reparented
+    /// to pid 1 — it is bounded by MemoryMax/TasksMax only while it stays in the
+    /// cgroup. Documented in docs/29; the cgroup path above is the containment.
     fn killLeftovers(p: *Pool, s: *Shell) void {
         _ = p;
         if (s.cg) |cg| {
@@ -540,7 +536,6 @@ pub const Pool = struct {
                 if (c == s.child.id orelse -1) continue;
                 if (c == s.mid_pid) continue;
                 if (c == s.inner_pid) continue;
-                if (c == s.scope_pid) continue;
                 _ = std.c.kill(c, std.posix.SIG.KILL);
             }
         }
@@ -630,11 +625,27 @@ pub const Pool = struct {
         if (kind == .bash) try argv.appendSlice(ar, &.{ "bash", "--noprofile", "--norc" }) else try argv.appendSlice(ar, &.{ "python3", "-u", "/code/driver.py" });
         var env = std.process.Environ.Map.init(ar);
         try env.put("PATH", "/usr/bin:/bin");
-        const scoped = sb.scoped(p.gpa, io);
-        if (scoped) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
+        const want_scope = sb.scoped(p.gpa, io);
+        if (want_scope) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
             if (std.c.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
         const pass: []const std.Io.File = if (filter >= 0) &.{.{ .handle = filter, .flags = .{ .nonblocking = false } }} else &.{};
-        var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe, .inherit_files = pass });
+        var unit_buf: [40]u8 = undefined;
+        const unit_name: ?[]const u8 = blk: {
+            if (!want_scope) break :blk null;
+            var rnd: [8]u8 = undefined;
+            io.random(&rnd);
+            break :blk std.fmt.bufPrint(&unit_buf, "zinc-warm-{x}", .{rnd}) catch null;
+        };
+        var child = blk: {
+            if (unit_name) |u| {
+                var scoped_argv: std.ArrayList([]const u8) = .empty;
+                try scoped_argv.appendSlice(ar, try sb.scopeBase(ar, io, limits));
+                try scoped_argv.appendSlice(ar, &.{ "--unit", u, "--" });
+                try scoped_argv.appendSlice(ar, argv.items);
+                break :blk try std.process.spawn(io, .{ .argv = scoped_argv.items, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe, .inherit_files = pass });
+            }
+            break :blk try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe, .inherit_files = pass });
+        };
         errdefer if (!handed) {
             child.kill(io);
             _ = child.wait(io) catch {};
@@ -647,14 +658,18 @@ pub const Pool = struct {
         errdefer if (!handed) p.gpa.destroy(s);
         s.* = .{ .key = key_c, .work = work_c, .kind = kind, .child = child, .driver = driver, .last_used_ms = p.nowMs() };
         handed = true;
-        s.inner_pid = innerPidRetry(child.id.?, io, &s.mid_pid);
-        if (scoped) {
-            p.startScope(s, limits);
-            if (s.cg) |cg| {
-                joinScopePid(cg, child.id.?);
-                if (s.inner_pid > 0) joinScopePid(cg, s.inner_pid);
+        // systemd-run execs bwrap in place, so child is the scope leader; prove the
+        // cgroup holds it before the shell is ever used (no join, no fail-open).
+        if (unit_name) |u| {
+            s.unit = p.gpa.dupe(u8, u) catch null;
+            const cg = scopeCgOf(p, u);
+            s.cg = cg;
+            if (cg == null or !pidInCgroup(cg.?, child.id.?)) {
+                destroyShell(p, s);
+                return error.ScopeUnproven;
             }
         }
+        s.inner_pid = innerPidRetry(child.id.?, io, &s.mid_pid);
         p.mutex.lockUncancelable(io);
         p.spawns += 1;
         p.mutex.unlock(io);
@@ -785,6 +800,133 @@ fn owned(a: std.mem.Allocator, items: []const u8) []u8 {
     return a.dupe(u8, items) catch @constCast(&[_]u8{});
 }
 
+/// A bash syntax error from the parse check: prompt, shell alive (died=false).
+fn syntaxErrorExec(a: std.mem.Allocator, s: *Shell) ExecOut {
+    const msg = "bash: syntax error (unbalanced quote, heredoc or bracket); the command was not run\n";
+    return .{ .died = false, .result = .{
+        .stdout = owned(a, ""),
+        .stderr = owned(a, msg),
+        .exit_code = 2,
+        .files = &.{},
+        .ms = 0,
+        .timed_out = false,
+        .killed_oom = false,
+        .truncated = false,
+        .quota_full = false,
+        .scoped = s.cg != null,
+    } };
+}
+
+/// Parse check for a bash command: true when it parses cleanly. `bash -n` on the
+/// command (rc 0 plus no "here-document" warning) and a heredoc scan: `bash -n`
+/// passes `cat <<EOF` with no terminator (warning only, rc 0), yet inside the
+/// warm shell that swallows the marker line. Runs host-side (the command text
+/// only; nothing executes). No bash found: true (the warm shell will judge).
+fn bashSyntaxOk(a: std.mem.Allocator, io: std.Io, code: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    if (heredocsClosed(code)) {
+        // still let bash -n judge quotes/brackets below
+    } else return false;
+    const bash = sb.which(ar, io, "bash") orelse return true;
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const path = std.fmt.allocPrint(ar, "/tmp/zinc-parse-{x}.sh", .{rnd}) catch return true;
+    {
+        const f = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return true;
+        defer f.close(io);
+        f.writeStreamingAll(io, code) catch return true;
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const r = std.process.run(ar, io, .{ .argv = &.{ bash, "-n", path } }) catch return true;
+    if (r.term != .exited or r.term.exited != 0) return false;
+    if (std.mem.indexOf(u8, r.stderr, "here-document") != null) return false;
+    return true;
+}
+
+/// True when every `<<DELIM`/`<<-DELIM` heredoc in `code` (outside quotes and
+/// comments, approximately) has its terminator line. A `<<<` here-string is not
+/// a heredoc. False negatives only cost the parse check above.
+fn heredocsClosed(code: []const u8) bool {
+    var open: std.ArrayList([]const u8) = .empty;
+    defer open.deinit(std.heap.page_allocator);
+    var i: usize = 0;
+    var line_start = true;
+    var word: [256]u8 = undefined;
+    while (i < code.len) {
+        const c = code[i];
+        // a terminator line closes the oldest open heredoc
+        if (line_start) {
+            var j = i;
+            while (j < code.len and (code[j] == ' ' or code[j] == '\t')) j += 1;
+            var k = j;
+            while (k < code.len and code[k] != '\n') k += 1;
+            const line = std.mem.trim(u8, code[j..k], " \t\r");
+            if (open.items.len > 0 and std.mem.eql(u8, line, open.items[0])) {
+                _ = open.orderedRemove(0);
+                i = if (k < code.len) k + 1 else k;
+                line_start = true;
+                continue;
+            }
+        }
+        if (c == '#' and (i == 0 or code[i - 1] == '\n' or code[i - 1] == ' ' or code[i - 1] == '\t' or code[i - 1] == ';')) {
+            while (i < code.len and code[i] != '\n') i += 1;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            const q = c;
+            i += 1;
+            while (i < code.len and code[i] != q) {
+                if (q == '"' and code[i] == '\\' and i + 1 < code.len) i += 1;
+                i += 1;
+            }
+            if (i < code.len) i += 1;
+            line_start = false;
+            continue;
+        }
+        if (c == '<' and i + 1 < code.len and code[i + 1] == '<') {
+            if (i + 2 < code.len and code[i + 2] == '<') {
+                i += 3; // here-string
+                line_start = false;
+                continue;
+            }
+            var j = i + 2;
+            if (j < code.len and code[j] == '-') j += 1;
+            while (j < code.len and (code[j] == ' ' or code[j] == '\t')) j += 1;
+            var n: usize = 0;
+            if (j < code.len and (code[j] == '\'' or code[j] == '"')) {
+                const q = code[j];
+                j += 1;
+                while (j < code.len and code[j] != q and n < word.len) : (j += 1) {
+                    word[n] = code[j];
+                    n += 1;
+                }
+                if (j < code.len) j += 1;
+            } else {
+                while (j < code.len and code[j] != '\n' and code[j] != ' ' and code[j] != '\t' and code[j] != ';' and code[j] != '|' and code[j] != '&' and code[j] != '<' and code[j] != '>' and n < word.len) : (j += 1) {
+                    word[n] = code[j];
+                    n += 1;
+                }
+            }
+            if (n > 0) {
+                const delim = std.heap.page_allocator.dupe(u8, word[0..n]) catch return true;
+                open.append(std.heap.page_allocator, delim) catch {
+                    std.heap.page_allocator.free(delim);
+                    return true;
+                };
+            }
+            i = j;
+            line_start = false;
+            continue;
+        }
+        line_start = c == '\n';
+        i += 1;
+    }
+    for (open.items) |d| std.heap.page_allocator.free(d);
+    return open.items.len == 0;
+}
+
 fn failed(a: std.mem.Allocator) ExecOut {
     return .{ .died = true, .died_before_output = true, .result = .{
         .stdout = owned(a, ""),
@@ -825,6 +967,13 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
     var framed: std.ArrayList(u8) = .empty;
     defer framed.deinit(a);
     if (s.kind == .bash) {
+        // Parse-check first: an unbalanced quote/heredoc/brace swallows the marker
+        // line (bash keeps reading), so the call would wait out the wall clock.
+        // `bash -n` alone passes a heredoc without its terminator (a warning, rc 0),
+        // so scan heredocs here too. A syntax error returns promptly, shell alive.
+        if (!bashSyntaxOk(a, io, code)) {
+            return syntaxErrorExec(a, s);
+        }
         // a brace group with stdin from /dev/null: cwd, env and functions persist,
         // but nothing inside can eat the command stream; $? is the group's code.
         framed.print(a, "ulimit -f {d} 2>/dev/null; {{\n{s}\n}} </dev/null\n__zinc_rc=$?\nprintf '\\n%s%d\\n' '{s}' \"$__zinc_rc\"\n", .{
@@ -859,9 +1008,14 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
         var out_eof = false;
         var err_eof = false;
         var search_from: usize = 0;
+        // stdout past the cap is discarded but still scanned: the marker search
+        // must not stop at the cap (a big-output command would wait out the wall).
+        var tail: [128]u8 = undefined; // last-bytes tail for cross-chunk marker search
+        var tail_len: usize = 0;
         var chunk: [65536]u8 = undefined;
         var next_check: i64 = p.nowMs();
         while (true) {
+            if (have_rc) break :pump; // found in a discarded (past-cap) chunk
             if (std.mem.indexOf(u8, out.items[search_from..], marker)) |at0| {
                 const at = search_from + at0;
                 const rest = out.items[at + marker.len ..];
@@ -876,7 +1030,18 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
                 }
                 // the rc digits are still in flight: fall through and read more
             }
-            search_from = out.items.len -| (marker.len + 64);
+            if (!have_rc and out.items.len > limits.output_bytes) {
+                // past the cap: keep the first output_bytes (the returned stdout)
+                // and scan the rest in a tail; the marker search continues past
+                // the cap in the discard path below
+                truncated = true;
+                const keep = @min(out.items.len, marker.len + 64);
+                std.mem.copyForwards(u8, &tail, out.items[out.items.len - keep ..]);
+                tail_len = keep;
+                search_from = 0;
+            } else {
+                search_from = out.items.len -| (marker.len + 64);
+            }
             if (out_eof and err_eof) {
                 died = true;
                 break :pump;
@@ -918,6 +1083,28 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
                 if (n <= 0) {
                     pf.fd = -1;
                     if (list == &out) out_eof = true else err_eof = true;
+                    continue;
+                }
+                if (list == &out and list.items.len >= limits.output_bytes) {
+                    // past the cap: discard, but keep scanning for the marker in
+                    // the kept tail plus this chunk (marker can straddle reads)
+                    truncated = true;
+                    var probe_buf: [65536 + 128]u8 = undefined;
+                    @memcpy(probe_buf[0..tail_len], tail[0..tail_len]);
+                    @memcpy(probe_buf[tail_len..][0..@intCast(n)], chunk[0..@intCast(n)]);
+                    const probe = probe_buf[0 .. tail_len + @as(usize, @intCast(n))];
+                    if (std.mem.indexOf(u8, probe, marker)) |at0| {
+                        const after = probe[at0 + marker.len ..];
+                        if (std.mem.indexOfScalar(u8, after, '\n')) |nl| {
+                            exit_code = std.fmt.parseInt(i32, after[0..nl], 10) catch 0;
+                            have_rc = true;
+                            out.shrinkRetainingCapacity(@min(out.items.len, limits.output_bytes));
+                        }
+                    } else {
+                        const keep = @min(probe.len, marker.len + 64);
+                        std.mem.copyForwards(u8, &tail, probe[probe.len - keep ..]);
+                        tail_len = keep;
+                    }
                     continue;
                 }
                 const room = limits.output_bytes + (64 << 20) -| list.items.len;
@@ -1051,31 +1238,12 @@ const py_driver =
     \\            return None
     \\        data += chunk
     \\    return data
-    \\marker = None
-    \\def _exec(code, gg):
-    \\    # marker lives only in the driver frame; user code gets gg as both
-    \\    # globals and locals, so it cannot reach the marker via locals()
-    \\    exec(code, gg, gg)
-    \\while True:
-    \\    hdr = b""
-    \\    while not hdr.endswith(b"\n"):
-    \\        chunk = os.read(0, 1)
-    \\        if not chunk:
-    \\            sys.exit(0)
-    \\        hdr += chunk
-    \\    parts = hdr.split()
-    \\    if len(parts) != 4 or parts[0] != b"#@":
-    \\        continue
-    \\    n = int(parts[1])
+    \\def _one(marker, data, gg, null_in, saved_in, fsize):
+    \\    # the whole run; marker is a parameter, so __main__ has no marker attribute
     \\    try:
-    \\        resource.setrlimit(resource.RLIMIT_FSIZE, (int(parts[2]), int(parts[2])))
+    \\        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
     \\    except (ValueError, OSError):
     \\        pass
-    \\    # marker lives only in this frame (never in g); user locals is its own dict
-    \\    marker = parts[3].decode()
-    \\    data = readn(n)
-    \\    if data is None:
-    \\        sys.exit(0)
     \\    os.dup2(null_in, 0)
     \\    out_buf, err_buf = io.StringIO(), io.StringIO()
     \\    real_out, real_err = sys.stdout, sys.stderr
@@ -1083,7 +1251,7 @@ const py_driver =
     \\    sys.stdout, sys.stderr = out_buf, err_buf
     \\    rc = 0
     \\    try:
-    \\        _exec(compile(data.decode(), "<run_code>", "exec"), g)
+    \\        exec(compile(data.decode(), "<run_code>", "exec"), gg, gg)
     \\    except SystemExit as e:
     \\        rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     \\    except BaseException:
@@ -1099,6 +1267,24 @@ const py_driver =
     \\    os.write(1, out_buf.getvalue().encode())
     \\    os.write(2, err_buf.getvalue().encode())
     \\    os.write(1, ("\n" + marker + str(rc) + "\n").encode())
+    \\def main():
+    \\    while True:
+    \\        hdr = b""
+    \\        while not hdr.endswith(b"\n"):
+    \\            chunk = os.read(0, 1)
+    \\            if not chunk:
+    \\                sys.exit(0)
+    \\            hdr += chunk
+    \\        parts = hdr.split()
+    \\        if len(parts) != 4 or parts[0] != b"#@":
+    \\            continue
+    \\        n = int(parts[1])
+    \\        marker = parts[3].decode()
+    \\        data = readn(n)
+    \\        if data is None:
+    \\            sys.exit(0)
+    \\        _one(marker, data, g, null_in, saved_in, int(parts[2]))
+    \\main()
 ;
 
 test {

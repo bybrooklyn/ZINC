@@ -129,13 +129,14 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
         list = p.list;
     }
     const merged: Value = .{ .array = std.json.Array.fromOwnedSlice(a, list) };
-    // warm run_code shell ahead of generation (warm.zig): harness turns only (a real
-    // conversation id, not a fresh /v1 one), only when the built-in run_code is
-    // offered. The spawn queues async on the pool thread, so this never stalls
-    // generation; /v1 behaviour is unchanged (a client run_code is not in env.reg).
-    if (req.conversation.len > 0 and hasTool(list, "run_code") and env.reg.find("run_code") != null) {
+    // warm run_code shell ahead of generation (warm.zig): harness turns only —
+    // keyed on the turn mode (turn_mode.features), never on the conversation id:
+    // /v1 turns each took one of the 4 shells for 10 min while harness turns fell
+    // back to one-shot. API turns stay faithful to the client (one-shot runs).
+    if (turn_mode.features(.{ .mode = req.mode }).builtin_tools and req.mode == .harness and hasTool(list, "run_code") and env.reg.find("run_code") != null) {
         if (rt.env.warm) |pool| if (rt.env.store) |store| if (store.workspace(a, conv)) |work| pool.prepare(conv, work, .{}) else |_| {};
     }
+    o.harness_warm = turn_mode.features(.{ .mode = req.mode }).builtin_tools and req.mode == .harness;
     const body = try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 
     var prompt = try http.promptIds(alloc, tok, req.api, body, cfg.chat);

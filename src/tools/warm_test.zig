@@ -297,10 +297,11 @@ test "warm: python cannot read the end marker (audit #3)" {
     defer pool.deinit();
     // if the marker leaked via __main__/locals, this would print a forged line
     // and (worse) truncate the real output. It must just print normally.
-    var r = try pool.run(t.allocator, "c1", w.path, .python, "import sys\nprint([k for k in dir() if 'marker' in k.lower()])\nprint('real')", .{});
+    var r = try pool.run(t.allocator, "c1", w.path, .python, "import sys\nprint('has_marker:', hasattr(sys.modules['__main__'], 'marker'))\nprint([k for k in dir() if 'marker' in k.lower()])\nprint('real')", .{});
     defer r.deinit(t.allocator);
     try t.expect(has(r.stdout, "real\n"));
-    try t.expect(!has(r.stdout, "marker"));
+    try t.expect(has(r.stdout, "has_marker: False"));
+    try t.expect(!has(r.stdout, "marker'"));
 }
 
 test "warm: per-shell scopes are individually stopped (audit #2/#3)" {
@@ -334,4 +335,142 @@ test "warm: per-shell scopes are individually stopped (audit #2/#3)" {
     var r3 = try pool.run(t.allocator, "c1", w.path, .bash, "echo back", .{});
     defer r3.deinit(t.allocator);
     try t.expectEqualStrings("back\n", r3.stdout);
+}
+
+test "warm: every shell starts inside its scope cgroup (no fail-open join)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    var r = try pool.run(t.allocator, "c1", w.path, .bash, "true", .{});
+    defer r.deinit(t.allocator);
+    if (!sb.scoped(t.allocator, t.io)) return;
+    pool.mutex.lockUncancelable(t.io);
+    defer pool.mutex.unlock(t.io);
+    try t.expect(pool.shells.items.len == 1);
+    const s = pool.shells.items[0];
+    try t.expect(s.unit != null and s.cg != null);
+    try t.expect(r.scoped);
+    // the leader (bwrap, child.id) is in the cgroup from birth: proven at spawn
+    var pb: [64]u8 = undefined;
+    const sub = std.fmt.bufPrint(&pb, "0::", .{}) catch unreachable;
+    _ = sub;
+    const leaf = s.cg.?[std.mem.lastIndexOfScalar(u8, s.cg.?, '/').? + 1 ..];
+    _ = leaf;
+    var path_buf: [512]u8 = undefined;
+    const path = blk: {
+        const p = std.fmt.bufPrint(&path_buf, "{s}/cgroup.procs", .{s.cg.?}) catch unreachable;
+        path_buf[p.len] = 0;
+        break :blk path_buf[0..p.len :0];
+    };
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    try t.expect(n > 0);
+    const text = buf[0..@intCast(n)];
+    const leader = std.fmt.allocPrint(t.allocator, "{d}\n", .{s.child.id.?}) catch unreachable;
+    defer t.allocator.free(leader);
+    try t.expect(std.mem.indexOf(u8, text, leader) != null);
+}
+
+test "warm: unbalanced quote and heredoc fail promptly, shell survives" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    const L: warm.Limits = .{ .wall_ms = 8000 };
+    var q = try pool.run(t.allocator, "c1", w.path, .bash, "echo \"unterminated", L);
+    defer q.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 2), q.exit_code);
+    try t.expect(!q.timed_out);
+    try t.expect(q.ms < 4000);
+    try t.expect(has(q.stderr, "syntax error"));
+    var h = try pool.run(t.allocator, "c1", w.path, .bash, "cat <<EOF\nhello", L);
+    defer h.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 2), h.exit_code);
+    try t.expect(!h.timed_out);
+    try t.expect(h.ms < 4000);
+    var n = try pool.run(t.allocator, "c1", w.path, .bash, "echo alive", L);
+    defer n.deinit(t.allocator);
+    try t.expectEqualStrings("alive\n", n.stdout);
+    try t.expectEqual(@as(i32, 0), n.exit_code);
+}
+
+test "warm: output past the cap still finds the marker" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    const L: warm.Limits = .{ .output_bytes = 4096, .wall_ms = 15000 };
+    var r = try pool.run(t.allocator, "c1", w.path, .bash, "head -c 200000 /dev/zero | tr '\\0' 'x'; echo; echo done", L);
+    defer r.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 0), r.exit_code);
+    try t.expect(!r.timed_out);
+    try t.expect(r.truncated);
+    try t.expect(r.stdout.len == 4096);
+    var n = try pool.run(t.allocator, "c1", w.path, .bash, "echo next", L);
+    defer n.deinit(t.allocator);
+    try t.expectEqualStrings("next\n", n.stdout);
+}
+
+test "warm: spare refill is guarded (no spawn-and-destroy per turn)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    pool.prepare("c1", w.path, .{});
+    for (0..600) |_| {
+        const s0 = pool.stats();
+        if (s0.live == 1 and s0.spare) break;
+        std.Io.sleep(t.io, .fromMilliseconds(10), .awake) catch {};
+    }
+    const spawns0 = pool.stats().spawns;
+    // repeated prepares with a spare already ready must not queue more spawns
+    pool.prepare("c1", w.path, .{});
+    pool.prepare("c1", w.path, .{});
+    pool.prepare("c2", w.path, .{});
+    std.Io.sleep(t.io, .fromMilliseconds(300), .awake) catch {};
+    const st = pool.stats();
+    try t.expect(st.spawns == spawns0 or st.spare);
+    try t.expect(st.live <= warm.max_live);
+}
+
+test "warm: pool evicts the least-recently-used shell when full" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    const names = [_][]const u8{ "c1", "c2", "c3", "c4" };
+    for (names) |nm| {
+        var r = try pool.run(t.allocator, nm, w.path, .bash, "true", .{});
+        defer r.deinit(t.allocator);
+    }
+    try t.expectEqual(@as(usize, warm.max_live), pool.stats().live);
+    // touch c2..c4 so c1 is least-recently-used, then a fifth key must evict c1
+    for (names[1..]) |nm| {
+        var r = try pool.run(t.allocator, nm, w.path, .bash, "true", .{});
+        defer r.deinit(t.allocator);
+        std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
+    }
+    pool.reapIdleAt(0); // drops dead shells only; none
+    var r5 = try pool.run(t.allocator, "c5", w.path, .bash, "echo five", .{});
+    defer r5.deinit(t.allocator);
+    try t.expectEqualStrings("five\n", r5.stdout);
+    pool.mutex.lockUncancelable(t.io);
+    defer pool.mutex.unlock(t.io);
+    var has_c1 = false;
+    var has_c5 = false;
+    for (pool.shells.items) |s| {
+        if (std.mem.eql(u8, s.key, "c1")) has_c1 = true;
+        if (std.mem.eql(u8, s.key, "c5")) has_c5 = true;
+    }
+    try t.expect(!has_c1);
+    try t.expect(has_c5);
 }

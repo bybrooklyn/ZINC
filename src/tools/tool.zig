@@ -29,6 +29,8 @@ pub const Env = struct {
     io: ?std.Io = null,
     store: ?*files.Store = null,
     /// Warm run_code shells (warm.zig), owned by serve; null: one-shot runs.
+    /// Harness turns only: loop.Outcome.harness_warm tells handlers so (the pool
+    /// never serves API turns, whatever this points at).
     warm: ?*@import("warm.zig").Pool = null,
     web: web.Options = .{},
     /// web_search's backend (<data>/search.json; DuckDuckGo when unset).
@@ -61,11 +63,12 @@ pub const Ctx = struct {
     /// The registry this call runs in (loop sets it): a handler that loads
     /// deferred tools (tool_search) marks them loaded here, per turn.
     reg: ?*const Registry = null,
-    /// Progress lines while a call runs ("fetching example.com…"); null when the
-    /// loop's parallel mode is off (/v1 turns: set only under env.parallel). Set
-    /// only together with progress_ctx; thread-safe via loop's SinkGuard.
+    /// Progress lines while a call runs; null when parallel off (/v1). Set only
+    /// together with progress_ctx; thread-safe via loop's SinkGuard.
     progress: ?*const fn (ctx: *anyopaque, line: []const u8) void = null,
     progress_ctx: ?*anyopaque = null,
+    /// Harness turn: warm shells may serve run_code. False (API): one-shot only.
+    harness_warm: bool = false,
 
     /// This call's own numbering, from first_source (one number per page within the call).
     pub fn table(c: *Ctx) *Cites {

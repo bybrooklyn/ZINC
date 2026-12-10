@@ -76,13 +76,22 @@ Names the model sees (JSON schema args), executed by zn:
   cwd, env and variables persist between calls, each command ends at a random sentinel
   with its exit code, and a timed-out or dead shell is killed and replaced. Calls cost a
   pipe round-trip (~2 ms), not a fresh scope+bwrap+interpreter. One spare warm bash is
-  kept ready (prepared at a tool-capable turn's start, refilled after use); shells idle
-  10 min or past the cap (4 live + 1 spare) are closed. One pool `systemd-run --user
-  --scope` (MemoryMax 4 GiB x slots, no swap, TasksMax 128 x slots, CPUQuota 400% x
-  slots) hosts all shells when a user manager answers, else prlimit only; a per-command
-  CPU charge from /proc stands in for the one-shot `--cpu`. Each tool round is timed
-  (decode / execute / prefill / next-token, ms) in the request log line and `/zinc/stats`
-  (`round`, plus `warm_shells`). Per process: prlimit
+  kept ready (prepared at a harness turn's start, refilled after use); shells idle
+  10 min or past the cap (4 live + 1 spare) are closed, evicting the
+  least-recently-used when full. Warm shells serve harness turns only (turn_mode
+  .harness); /v1 API turns and no-conversation calls take the one-shot path.
+  Each shell gets its own `systemd-run --user --scope` (the one-shot limits:
+  MemoryMax 4 GiB, no swap, TasksMax 128, CPUQuota 400%) with bwrap as leader — the
+  shell starts inside its cgroup — when a user manager answers, else prlimit only
+  (a shell whose scope cannot be proven falls back to the one-shot run); leftover
+  background jobs are killed after each command (a job that double-forks and moves
+  itself to another cgroup escapes that reap; it stays bounded only while in the
+  cgroup). A per-command CPU charge from the cgroup's cpu.stat stands in for the
+  one-shot `--cpu`. Each tool round is timed
+  (decode / execute / prefill-encode / next-token-ttft, ms) in the request log line and `/zinc/stats`
+  (`round`, plus `warm_shells`); next-token is the next step's ttft (its prompt
+  processing), prefill is only the tool-result ENCODING (the session's processing
+  of it is the next step's prompt timing). Per process: prlimit
   (CPU 30 s, 2 GiB address space, 64 MiB a file, 64 procs). A one-shot run (the pool's
   fallback) still gets its own scope as before. A seccomp filter (`--seccomp`,
   src/tools/seccomp.zig) returns EPERM for unshare/setns, clone with CLONE_NEW*, mount and the

@@ -219,15 +219,22 @@ fn probeScope(a: std.mem.Allocator, io: std.Io) bool {
     return r.term == .exited and r.term.exited == 0;
 }
 
-/// `systemd-run --user --scope ... -- env -i PATH=...`: the run's totals.
+/// `systemd-run --user --scope ... -- env -i PATH=...`: the run's totals (a warm
+/// shell's scope leader is bwrap itself: see warm.zig's scopeArgv).
 pub fn scopeArgv(ar: std.mem.Allocator, io: std.Io, L: Limits) ![]const []const u8 {
-    const run_ = which(ar, io, "systemd-run") orelse return error.NoSystemdRun;
+    const base = try scopeBase(ar, io, L);
     const env = which(ar, io, "env") orelse return error.NoSystemdRun;
+    return ar.dupe([]const u8, &.{ base[0], base[1], base[2], base[3], base[4], "-p", base[6], "-p", base[8], "-p", base[10], "-p", base[12], "--", env, "-i", "PATH=/usr/bin:/bin" });
+}
+
+/// `systemd-run --user --scope --quiet --collect -p MemoryMax=.. -p MemorySwapMax=0
+/// -p TasksMax=.. -p CPUQuota=..%`: scope prefix without a leader command.
+pub fn scopeBase(ar: std.mem.Allocator, io: std.Io, L: Limits) ![]const []const u8 {
+    const run_ = which(ar, io, "systemd-run") orelse return error.NoSystemdRun;
     return ar.dupe([]const u8, &.{
         run_,                                                         "--user",                                                          "--scope",                                                       "--quiet",         "--collect",
         "-p",                                                         try std.fmt.allocPrint(ar, "MemoryMax={d}", .{L.scope_mem_bytes}), "-p",                                                            "MemorySwapMax=0", "-p",
-        try std.fmt.allocPrint(ar, "TasksMax={d}", .{L.scope_tasks}), "-p",                                                              try std.fmt.allocPrint(ar, "CPUQuota={d}%", .{L.scope_cpu_pct}), "--",              env,
-        "-i",                                                         "PATH=/usr/bin:/bin",
+        try std.fmt.allocPrint(ar, "TasksMax={d}", .{L.scope_tasks}), "-p",                                                              try std.fmt.allocPrint(ar, "CPUQuota={d}%", .{L.scope_cpu_pct}),
     });
 }
 
