@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
-set -euo pipefail
-
-# ZInC installer: installs the release binary for this CPU (checksum verified), or builds
-# zn from source with a local Zig; then `zn doctor` and `zn setup` (the signed package via `zn pull`, or model + experts + MTP head).
+# Zinc installer (Linux x86_64/aarch64, macOS Apple Silicon): installs the release
+# binary for this machine (checksum verified), or builds zn from source when no
+# release fits; then `zn doctor` and `zn setup` (the signed package via `zn pull`,
+# or model + experts + MTP head).
+#   curl -fsSL https://raw.githubusercontent.com/bybrooklyn/Zinc/main/install.sh | bash
 #   ZINC_FROM_SOURCE=1   always build from source
 #   ZINC_RELEASE_URL     where the binaries and SHA256SUMS are (default: latest GitHub release)
+#   ZINC_BIN_DIR         where zn goes (default: ~/.local/bin)
+#   ZINC_SKIP_SETUP=1    install zn, run `zn doctor`, do not run `zn setup`
+# Needs bash (the README pipes to bash), curl, and sha256sum (Linux) or shasum
+# (macOS). Never sudo; writes only under ZINC_BIN_DIR, the data dir and a temp dir.
+set -euo pipefail
+
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "zn: this installer needs bash; pipe it to bash:  curl -fsSL <url> | bash" >&2
+  exit 1
+fi
 
 # same choice as the binary (config.dataDirName); it cannot be overridden
 DATA_DIR="$HOME/.zinc"
@@ -21,21 +32,35 @@ MODEL_REPO="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+die() { echo "zn: $*" >&2; exit 1; }
 
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-if [ "$OS" != "linux" ]; then
-  echo "zn: this installer is Linux only; on Windows run install.ps1 in PowerShell." >&2
-  exit 1
-fi
+case "$OS" in
+  linux) ;;
+  darwin) ;;
+  *) die "unsupported OS '$OS' ($(uname -s)); on Windows run install.ps1 in PowerShell." ;;
+esac
 
 case "$ARCH" in
   x86_64|amd64) ZIG_ARCH="x86_64" ;;
   aarch64|arm64) ZIG_ARCH="aarch64" ;;
-  *) echo "zn: unsupported CPU arch '$ARCH'" >&2; exit 1 ;;
+  *) die "unsupported CPU arch '$ARCH'" ;;
 esac
 
-mkdir -p "$DATA_DIR/toolchain" "$DATA_DIR/models" "$ZINC_BIN_DIR"
+if [ "$OS" = "darwin" ] && [ "$ZIG_ARCH" = "x86_64" ]; then
+  cat >&2 <<'EOF'
+zn: Intel Macs are not supported (there is no Intel macOS release binary).
+Build from source on this machine instead:
+  git clone https://github.com/bybrooklyn/Zinc.git
+  cd Zinc && bash install.sh        # or: just build
+EOF
+  exit 1
+fi
+command -v curl >/dev/null 2>&1 || die "curl is required but not found; install curl and re-run."
+
+mkdir -p "$DATA_DIR/toolchain" "$DATA_DIR/models" "$ZINC_BIN_DIR" ||
+  die "cannot create $ZINC_BIN_DIR or the data dir $DATA_DIR"
 
 # The release build this CPU can run: every feature its -Dcpu assumes (cpuinfo spelling).
 has_flags() {
@@ -45,33 +70,58 @@ has_flags() {
 }
 V3_FLAGS="avx avx2 bmi1 bmi2 f16c fma abm movbe xsave sse4_2 popcnt"
 V4_FLAGS="$V3_FLAGS avx512f avx512bw avx512cd avx512dq avx512vl avx512_vnni gfni"
-release_variant() {
-  [ "$ZIG_ARCH" = "x86_64" ] || return 1
-  # shellcheck disable=SC2086
-  if has_flags $V4_FLAGS; then echo avx512
-  elif has_flags $V3_FLAGS; then echo v3
-  else return 1; fi
+release_name() {
+  case "$OS:$ZIG_ARCH" in
+    darwin:aarch64) echo "zn-aarch64-macos" ;;
+    linux:aarch64) echo "zn-aarch64-linux" ;;
+    linux:x86_64)
+      if has_flags $V4_FLAGS; then echo "zn-x86_64-linux-avx512"
+      elif has_flags $V3_FLAGS; then echo "zn-x86_64-linux-v3"
+      else return 1; fi ;;
+    *) return 1 ;;
+  esac
 }
 
-# Download zn-x86_64-linux-$1 and verify it against SHA256SUMS. 1: no release to use
-# (fall back to source); a bad or missing checksum stops the install.
+# Verify $1 against the $want SHA-256 (sha256sum on Linux, shasum on macOS).
+sha256_ok() {
+  local file="$1" want="$2" got
+  if command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$file" | cut -d' ' -f1)" || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    got="$(shasum -a 256 "$file" | cut -d' ' -f1)" || return 1
+  else
+    return 1
+  fi
+  [ "$got" = "$want" ]
+}
+
+# Download the release binary for this machine and verify it against SHA256SUMS.
+# Returns 1 when there is no usable release (fall back to source); a present
+# binary with a bad or missing checksum stops the install (exit 1).
 install_release() {
-  local name="zn-x86_64-linux-$1" tmp
-  command -v sha256sum >/dev/null 2>&1 || { echo "no sha256sum: building from source"; return 1; }
-  tmp="$(mktemp -d)"
+  local name="$1" tmp want
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    echo "no sha256sum or shasum: building from source"; return 1
+  fi
+  tmp="$(mktemp -d)" || return 1
   if ! curl -fsSL "$ZINC_RELEASE_URL/$name" -o "$tmp/$name" ||
      ! curl -fsSL "$ZINC_RELEASE_URL/SHA256SUMS" -o "$tmp/SHA256SUMS"; then
     rm -rf "$tmp"; echo "no release binary at $ZINC_RELEASE_URL: building from source"; return 1
   fi
-  if ! grep -E "^[0-9a-f]{64}  $name\$" "$tmp/SHA256SUMS" > "$tmp/sum" ||
-     ! (cd "$tmp" && sha256sum -c --quiet sum); then
+  want="$(grep -E "^[0-9a-f]{64}  $name\$" "$tmp/SHA256SUMS" | head -n1 | cut -d' ' -f1)"
+  if [ -z "$want" ] || ! sha256_ok "$tmp/$name" "$want"; then
     rm -rf "$tmp"
-    echo "zn: checksum of $name missing or wrong: not installing it" >&2
-    exit 1
+    die "checksum of $name missing or wrong: not installing it"
   fi
-  install -m 755 "$tmp/$name" "$ZINC_BIN_DIR/zn" || { rm -rf "$tmp"; return 1; }
+  # back up an existing zn before replacing it (idempotent re-runs keep zn.bak)
+  if [ -e "$ZINC_BIN_DIR/zn" ] || [ -L "$ZINC_BIN_DIR/zn" ]; then
+    cp -f "$ZINC_BIN_DIR/zn" "$ZINC_BIN_DIR/zn.bak" ||
+      { rm -rf "$tmp"; die "cannot back up existing $ZINC_BIN_DIR/zn to zn.bak"; }
+  fi
+  install -m 755 "$tmp/$name" "$ZINC_BIN_DIR/zn" ||
+    { rm -rf "$tmp"; die "cannot install $name to $ZINC_BIN_DIR/zn"; }
   rm -rf "$tmp"
-  echo "Installed: $ZINC_BIN_DIR/zn (release, $1)"
+  echo "Installed: $ZINC_BIN_DIR/zn (release, $name)"
 }
 
 # a prerelease of ZIG_MIN (0.17.0-dev...) is older than ZIG_MIN
@@ -92,13 +142,17 @@ build_ui() {
         aarch64|arm64) BUN_ARCH=aarch64; BUN_SHA="$BUN_SHA_aarch64" ;;
         *) echo "no bun for $(uname -m): skipping the chat UI"; return 0 ;;
       esac
-      command -v sha256sum >/dev/null 2>&1 || { echo "no sha256sum to check bun with: skipping the chat UI"; return 0; }
+      (command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1) ||
+        { echo "no sha256sum or shasum to check bun with: skipping the chat UI"; return 0; }
       echo "Downloading bun $BUN_VER to $DATA_DIR/toolchain (for the chat UI) ..."
       mkdir -p "$BUN_DIR"
-      if ! curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VER}/bun-linux-${BUN_ARCH}.zip" -o "$BUN_DIR/bun.zip"; then
+      if ! curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VER}/bun-${OS}-${BUN_ARCH}.zip" -o "$BUN_DIR/bun.zip"; then
         echo "could not download bun: skipping the chat UI"; return 0
       fi
-      if ! echo "$BUN_SHA  $BUN_DIR/bun.zip" | sha256sum -c --quiet -; then
+      # SHASUMS256.txt lists each bun-<os>-<arch>.zip with the same two-space format
+      local bun_want
+      bun_want="$(echo "$BUN_SHA" | cut -d' ' -f1)"
+      if ! sha256_ok "$BUN_DIR/bun.zip" "$bun_want"; then
         rm -f "$BUN_DIR/bun.zip"; echo "bun's checksum does not match: skipping the chat UI"; return 0
       fi
       if command -v unzip >/dev/null 2>&1; then unzip -qjo "$BUN_DIR/bun.zip" -d "$BUN_DIR"
@@ -119,19 +173,21 @@ build_source() {
     ZIG_BIN=""
   fi
   if [ -z "$ZIG_BIN" ]; then
-    ZIG_DIR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}"
+    ZIG_DIR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-${OS}-${ZIG_VER}"
     if [ ! -x "$ZIG_DIR/zig" ]; then
-      ZIG_TAR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
-      ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
+      ZIG_TAR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-${OS}-${ZIG_VER}.tar.xz"
+      ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-${OS}-${ZIG_VER}.tar.xz"
       echo "Downloading Zig $ZIG_VER to $DATA_DIR/toolchain ..."
-      curl -fsSL "$ZIG_URL" -o "$ZIG_TAR"
-      if command -v sha256sum >/dev/null 2>&1; then
-        EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
+      command -v xz >/dev/null 2>&1 ||
+        die "xz is required to unpack Zig but is not installed; install xz (and git) and re-run, or use a released binary"
+      curl -fsSL "$ZIG_URL" -o "$ZIG_TAR" || die "cannot download Zig from $ZIG_URL"
+      if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
+        EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-${OS}-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
         if [ -n "$EXPECTED_SHA" ]; then
-          echo "$EXPECTED_SHA  $ZIG_TAR" | sha256sum -c -
+          sha256_ok "$ZIG_TAR" "$EXPECTED_SHA" || die "the Zig download's checksum is wrong: not using it"
         fi
       fi
-      tar -xJf "$ZIG_TAR" -C "$DATA_DIR/toolchain"
+      tar -xJf "$ZIG_TAR" -C "$DATA_DIR/toolchain" || die "cannot unpack the Zig download"
       rm -f "$ZIG_TAR"
     fi
     ZIG_BIN="$ZIG_DIR/zig"
@@ -140,36 +196,49 @@ build_source() {
 
   step "Building zn with -Dcpu=native --release=fast"
   SRC_DIR="$(pwd)"
+  command -v git >/dev/null 2>&1 || die "git is required to build from source but is not found; install git and re-run, or use a released binary"
   if [ ! -f "$SRC_DIR/build.zig" ]; then
     SRC_DIR="$DATA_DIR/src"
     if [ -d "$SRC_DIR/.git" ]; then
-      git -C "$SRC_DIR" pull --ff-only
+      git -C "$SRC_DIR" pull --ff-only || die "cannot update the Zinc checkout in $SRC_DIR"
     else
-      git clone --depth 1 https://github.com/bybrooklyn/Zinc.git "$SRC_DIR"
+      git clone --depth 1 https://github.com/bybrooklyn/Zinc.git "$SRC_DIR" ||
+        die "cannot clone Zinc into $SRC_DIR (git is required for a source build)"
     fi
   fi
   build_ui "$SRC_DIR"
-  (cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast)
-  install -m 755 "$SRC_DIR/zig-out/bin/zn" "$ZINC_BIN_DIR/zn"
+  (cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast) ||
+    die "the source build failed"
+  if [ -e "$ZINC_BIN_DIR/zn" ] || [ -L "$ZINC_BIN_DIR/zn" ]; then
+    cp -f "$ZINC_BIN_DIR/zn" "$ZINC_BIN_DIR/zn.bak" || die "cannot back up existing $ZINC_BIN_DIR/zn to zn.bak"
+  fi
+  install -m 755 "$SRC_DIR/zig-out/bin/zn" "$ZINC_BIN_DIR/zn" ||
+    die "cannot install the built zn to $ZINC_BIN_DIR/zn"
   echo "Installed: $ZINC_BIN_DIR/zn (built for this CPU)"
 }
 
 step "1/3 Installing zn"
 # a source checkout builds itself; elsewhere the release binary comes first
-if [ -z "${ZINC_FROM_SOURCE:-}" ] && [ ! -f "$(pwd)/build.zig" ] && VARIANT="$(release_variant)"; then
-  install_release "$VARIANT" || build_source
+if [ -z "${ZINC_FROM_SOURCE:-}" ] && [ ! -f "$(pwd)/build.zig" ] && NAME="$(release_name)"; then
+  install_release "$NAME" || build_source
 else
   build_source
 fi
 # the command was `zinc` (and `q4z` before it): drop the old q4z, keep `zinc` as a link for this release
 rm -f "$ZINC_BIN_DIR/q4z"
 if [ -e "$ZINC_BIN_DIR/zinc" ] || [ -L "$ZINC_BIN_DIR/zinc" ]; then
-  ln -sfn zn "$ZINC_BIN_DIR/zinc"
+  ln -sfn zn "$ZINC_BIN_DIR/zinc" ||
+    echo "warning: cannot link $ZINC_BIN_DIR/zinc -> zn" >&2
   echo "Linked: $ZINC_BIN_DIR/zinc -> zn (the old name; it goes away next release)"
 fi
 
 step "2/3 Checking this machine (zn doctor)"
 "$ZINC_BIN_DIR/zn" doctor || true
+
+if [ -n "${ZINC_SKIP_SETUP:-}" ]; then
+  bold "Zinc install complete. (setup skipped: ZINC_SKIP_SETUP=1; run \`zn setup\` when ready)"
+  exit 0
+fi
 
 step "3/3 Setup: model (package or checkpoint), devices, context (zn setup)"
 # the setup reads answers from the terminal, so it works under `curl ... | bash` too
@@ -179,9 +248,9 @@ else
   cat <<EOF
 
 No terminal to ask questions on; run the setup later with:  zn setup   (or zn setup --yes)
-It downloads $MODEL_REPO (~104 GiB), builds the experts file with GPTQ
-(~15 min), fetches the MTP head, picks devices and context and runs a smoke test.
-Then:  zn chat   or   zn serve   (zn service install keeps it running)
+It downloads the signed model package via \`zn pull\` (~29-39 GB on first setup; see
+\`zn pull --help\`), or $MODEL_REPO (~104 GiB) plus the experts build, picks devices
+and context and runs a smoke test. Then:  zn chat   or   zn serve   (zn service install keeps it running)
 
 EOF
 fi
@@ -190,4 +259,4 @@ if ! command -v zn >/dev/null 2>&1; then
   echo "Tip: add ~/.local/bin to your PATH:"
   echo '  export PATH="$HOME/.local/bin:$PATH"'
 fi
-bold "ZInC install complete."
+bold "Zinc install complete."

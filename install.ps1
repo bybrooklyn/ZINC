@@ -1,16 +1,19 @@
 #Requires -Version 5.1
-# ZInC installer for Windows (x86_64): the release zn.exe for this CPU (checksum verified, chat
+# Zinc installer for Windows (x86_64): the release zn.exe for this CPU (checksum verified, chat
 # UI built in), or a source build with a local Zig; then `zn doctor` and `zn setup`.
+#   irm https://raw.githubusercontent.com/bybrooklyn/Zinc/main/install.ps1 | iex
 #   $env:ZINC_FROM_SOURCE=1   always build from source
 #   $env:ZINC_RELEASE_URL     where the binaries and SHA256SUMS are (default: latest release)
 #   $env:ZINC_BIN_DIR         where zn.exe goes (default: %LOCALAPPDATA%\zinc\bin, put on PATH)
+#   $env:ZINC_SKIP_SETUP=1    install zn, run `zn doctor`, do not run `zn setup`
 # The data directory is %LOCALAPPDATA%\zinc (models, config, conversations).
+# No admin rights are used; only the user's own PATH is changed.
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue" # Invoke-WebRequest is slow with a progress bar
 
 $DataDir = Join-Path $env:LOCALAPPDATA "zinc"
 $BinDir = if ($env:ZINC_BIN_DIR) { $env:ZINC_BIN_DIR } else { Join-Path $DataDir "bin" }
-$ReleaseUrl = if ($env:ZINC_RELEASE_URL) { $env:ZINC_RELEASE_URL } else { "https://github.com/bybrooklyn/ZInC/releases/latest/download" }
+$ReleaseUrl = if ($env:ZINC_RELEASE_URL) { $env:ZINC_RELEASE_URL } else { "https://github.com/bybrooklyn/Zinc/releases/latest/download" }
 $ZigVer = "0.17.1"
 $ModelRepo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
 $Zn = Join-Path $BinDir "zn.exe"
@@ -41,6 +44,8 @@ function Install-Release($variant) {
         $want = $line.Substring(0, 64)
         $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $name)).Hash.ToLower()
         if ($got -ne $want) { throw "zn: checksum of $name is wrong: not installing it" }
+        # back up an existing zn.exe before replacing it (idempotent re-runs keep zn.bak)
+        if (Test-Path $Zn) { Copy-Item $Zn "$Zn.bak" -Force }
         Copy-Item (Join-Path $tmp $name) $Zn -Force
         Write-Host "Installed: $Zn (release, $variant)"
         return $true
@@ -84,7 +89,7 @@ function Build-Source {
     if (-not (Test-Path (Join-Path $src "build.zig"))) {
         $src = Join-Path $DataDir "src"
         if (Test-Path (Join-Path $src ".git")) { git -C $src pull --ff-only }
-        else { git clone --depth 1 https://github.com/bybrooklyn/ZInC.git $src }
+        else { git clone --depth 1 https://github.com/bybrooklyn/Zinc.git $src }
     }
     # the chat UI needs bun and bash (scripts/get-ui.sh); without them zn serves a small page
     if ((Get-Command bun -ErrorAction SilentlyContinue) -and (Get-Command bash -ErrorAction SilentlyContinue)) {
@@ -95,6 +100,7 @@ function Build-Source {
     $rc = $LASTEXITCODE
     Pop-Location
     if ($rc -ne 0) { throw "zn: the build failed" }
+    if (Test-Path $Zn) { Copy-Item $Zn "$Zn.bak" -Force }
     Copy-Item (Join-Path $src "zig-out\bin\zn.exe") $Zn -Force
     Write-Host "Installed: $Zn (built for this CPU)"
 }
@@ -117,6 +123,11 @@ if (($userPath -split ";") -notcontains $BinDir) {
 Step "2/3 Checking this machine (zn doctor)"
 & $Zn doctor
 
+if ($env:ZINC_SKIP_SETUP) {
+    Write-Host "`nZinc install complete. (setup skipped: ZINC_SKIP_SETUP=1; run `zn setup` when ready)" -ForegroundColor Green
+    return
+}
+
 Step "3/3 Setup: model, experts, MTP head, devices, context (zn setup)"
 if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
     & $Zn setup
@@ -124,9 +135,10 @@ if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
     Write-Host @"
 
 No console to ask questions on; run the setup later with:  zn setup   (or zn setup --yes)
-It downloads $ModelRepo (~104 GiB), builds the experts file with GPTQ
-(~15 min), fetches the MTP head, picks devices and context and runs a smoke test.
+It downloads the signed model package via `zn pull` (~29-39 GB on first setup; see
+`zn pull --help`), or $ModelRepo (~104 GiB) plus the experts build, picks devices
+and context and runs a smoke test.
 Then:  zn chat   or   zn serve
 "@
 }
-Write-Host "`nZInC install complete." -ForegroundColor Green
+Write-Host "`nZinc install complete." -ForegroundColor Green

@@ -1,9 +1,15 @@
-# On a v* tag: build zn for x86_64 Linux and Windows and attach the binaries and SHA256SUMS.
+# On a v* tag: build zn for Linux (x86_64, aarch64), macOS (Apple Silicon) and
+# Windows (x86_64), and attach the binaries and SHA256SUMS.
 #   zn-x86_64-linux-avx512  x86_64_v4 + VNNI + GFNI (the expert kernels' fast path):
 #                           Zen 4/5, Ice Lake, Sapphire Rapids and later
 #   zn-x86_64-linux-v3      AVX2 (Haswell, Zen 1+): the experts run on the slower AVX2 path
 # glibc symbols pinned to 2.28 so the binaries run on older distributions too.
+# zn-aarch64-linux          generic ARM64 Linux (glibc 2.28), the Metal-free build.
+# zn-aarch64-macos          Apple Silicon, with the Metal GPU backend.
 # zn-x86_64-windows-{avx512,v3}.exe: the same two levels, with the chat UI built in.
+# The x86_64 Linux binaries are must-pass; every other target is continue-on-error
+# so one failing cross build cannot hold back the release. A target lands in dist/
+# only when its whole step succeeds (built into a staging dir first, copied after).
 name: release
 on:
   push:
@@ -43,12 +49,28 @@ jobs:
         continue-on-error: true
       - name: Windows
         run: |
+          mkdir -p stage-win
           for v in "avx512 x86_64_v4+avx512vnni+gfni" "v3 x86_64_v3"; do
             set -- $v
             zig build --release=fast -Dtarget=x86_64-windows -Dcpu="$2" -Dui=on --prefix "out-win-$1"
-            cp "out-win-$1/bin/zn.exe" "dist/zn-x86_64-windows-$1.exe"
+            cp "out-win-$1/bin/zn.exe" "stage-win/zn-x86_64-windows-$1.exe"
           done
+          cp stage-win/*.exe dist/
         continue-on-error: true # a Windows failure must not hold back the Linux release
+      - name: Linux aarch64
+        run: |
+          mkdir -p stage-arm
+          zig build --release=fast -Dtarget=aarch64-linux-gnu.2.28 --prefix out-arm-linux
+          cp out-arm-linux/bin/zn stage-arm/zn-aarch64-linux
+          cp stage-arm/zn-aarch64-linux dist/
+        continue-on-error: true
+      - name: macOS aarch64 (Metal)
+        run: |
+          mkdir -p stage-mac
+          zig build --release=fast -Dtarget=aarch64-macos --prefix out-arm-macos
+          cp out-arm-macos/bin/zn stage-mac/zn-aarch64-macos
+          cp stage-mac/zn-aarch64-macos dist/
+        continue-on-error: true
       - name: Checksums
         run: cd dist && sha256sum zn-* > SHA256SUMS && cat SHA256SUMS
       - name: Release

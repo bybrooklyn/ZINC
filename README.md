@@ -47,13 +47,52 @@ A token is the GPU reading the trunk, the CPU reading 8 experts a layer from RAM
 
 </details>
 
-## Run it
+## Install
+
+**Linux (x86_64 or ARM64) and macOS (Apple Silicon):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bybrooklyn/Zinc/main/install.sh | bash
 ```
 
-That installs `zn`, checks your machine (`zn doctor`) and runs `zn setup`: download (~104 GB), quantize the experts (~15 min), done. Then:
+**Windows (x86_64), in PowerShell:**
+
+```powershell
+irm https://raw.githubusercontent.com/bybrooklyn/Zinc/main/install.ps1 | iex
+```
+
+On Windows **CUDA is not validated yet** — the Windows build is new; expect to
+report GPU issues rather than a confirmed-working setup.
+
+**From source** (any supported platform; Intel Macs build from source — there is
+no Intel macOS binary):
+
+```sh
+git clone https://github.com/bybrooklyn/Zinc.git && cd Zinc
+zig build --release=fast        # embeds the chat UI when bun is present
+```
+
+The installer puts `zn` in `~/.local/bin` (Linux/macOS; override with
+`ZINC_BIN_DIR`) or `%LOCALAPPDATA%\zinc\bin` on Windows, checks its SHA-256
+against the release's `SHA256SUMS`, backs up any previous `zn` to `zn.bak`, and
+is safe to re-run. No admin/root rights are needed. It then runs `zn doctor`
+and `zn setup`. Set `ZINC_SKIP_SETUP=1` to install only the binary
+(`zn doctor` still runs).
+
+What gets downloaded, and where:
+
+- the `zn` binary itself, ~90 MB, from the GitHub release (or built locally
+  from source; a release download falls back to a source build when no binary
+  fits this machine);
+- on the first `zn setup`: the signed model package via `zn pull`, ~29–39 GB
+  (variant depends on your RAM/disk; `zn pull --help`), into `~/.zinc/models`
+  (`%LOCALAPPDATA%\zinc\models` on Windows) — or, on the raw-checkpoint path,
+  the ~104 GiB checkpoint plus the locally built experts file.
+
+## Run it
+
+That installs `zn`, checks your machine (`zn doctor`) and runs `zn setup` (see
+above for what it downloads). Then:
 
 ```sh
 zn serve      # chat UI + OpenAI/Anthropic APIs at http://127.0.0.1:8080
@@ -63,7 +102,12 @@ zn status     # or zn stop
 
 `zn` alone lists the main commands. From a checkout: `just build && just serve`. `just` lists every task.
 
-**Needs:** Linux, an x86-64 CPU with AVX2 (AVX-512 with VNNI/GFNI, Zen 4+ / Ice Lake+, runs the experts faster), an NVIDIA GPU (compute 6.1+, GTX 10-series or newer, 8 GB+), ~30 GB RAM, ~150 GB disk. No root needed: `zn doctor` says how the experts are kept in RAM on your machine and lists the optional root-only changes.
+**Needs:** Linux, macOS (Apple Silicon) or Windows (see the Windows CUDA note
+above), an x86-64 CPU with AVX2 (AVX-512 with VNNI/GFNI, Zen 4+ / Ice Lake+,
+runs the experts faster; the aarch64 builds need no such flags), an NVIDIA GPU
+(compute 6.1+, GTX 10-series or newer, 8 GB+), ~30 GB RAM, ~150 GB disk. No root
+needed: `zn doctor` says how the experts are kept in RAM on your machine and
+lists the optional root-only changes.
 
 ## What it does
 
