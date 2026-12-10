@@ -30,9 +30,27 @@ test "get follows redirects, caps the size, gives up on a server that never answ
     var slow = o;
     slow.timeout_ms = 300;
     try testing.expectError(error.Timeout, web.get(a, testing.io, s.url(&b, "/slow"), slow));
+    // a host that sends no first byte is cut at first_byte_ms, not the whole deadline
+    var fb = o;
+    fb.timeout_ms = 3000;
+    fb.first_byte_ms = 250;
+    const ft0 = nowMs();
+    try testing.expectError(error.FirstByteTimeout, web.get(a, testing.io, s.url(&b, "/slow"), fb));
+    try testing.expect(nowMs() - ft0 < 1500);
+    // the deadline still applies once bytes flow
+    var dl = o;
+    dl.timeout_ms = 250;
+    dl.first_byte_ms = 2500;
+    try testing.expectError(error.Timeout, web.get(a, testing.io, s.url(&b, "/slow"), dl));
     // without the test override, loopback is refused
     try testing.expectError(error.PrivateAddress, web.get(a, testing.io, s.url(&b, "/page"), .{}));
     // a name that passed the check but connects to loopback (DNS rebinding) is refused too
     try testing.expectError(error.PrivateAddress, web.get(a, testing.io, s.url(&b, "/page"), .{ .name_check = false }));
     try testing.expectError(error.UnsupportedScheme, web.get(a, testing.io, "file:///etc/passwd", o));
+}
+
+fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }

@@ -102,6 +102,7 @@ const Tap = struct {
                 t.sink.delta(t.a, "content", x);
             },
             .zinc => |z| t.sink.write(try std.fmt.allocPrint(t.a, "event: zinc\ndata: {s}\n\n", .{z})),
+            .zinc_progress => |pr| t.sink.write(try toolProgress(t.a, pr.id, pr.line)),
             .client_call, .step, .answer_now => {}, // conversations send no client tools
         }
         const now = cs.nowMs();
@@ -119,6 +120,13 @@ const Tap = struct {
         p.t.sink.write(": keep-alive\n\n");
     }
 };
+
+/// A tool_progress record: `line` is model-influenced (it carries the host of a
+/// model-supplied URL), so it goes through JSON, never raw into the SSE frame.
+pub fn toolProgress(a: std.mem.Allocator, id: []const u8, line: []const u8) ![]const u8 {
+    const js = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_progress", .id = id, .summary = line }, .{});
+    return std.fmt.allocPrint(a, "event: zinc\ndata: {s}\n\n", .{js});
+}
 
 /// Whether an earlier reply brought untrusted content in (its `tainted` flag).
 pub fn taintedHistory(msgs: []const Value) bool {
@@ -254,6 +262,24 @@ fn partsOf(a: std.mem.Allocator, o: std.json.ObjectMap, key: []const u8) ![]cons
     const res = try a.alloc([]const u8, v.array.items.len);
     for (v.array.items, res) |x, *r| r.* = if (x == .string) x.string else "";
     return res;
+}
+
+test "toolProgress: a hostile line is JSON-escaped and carries the call id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The line carries the host of a model-supplied URL: quotes/newlines in it
+    // must not break out of the JSON string or forge an SSE record.
+    const frame = try toolProgress(a, "call_42", "fetching evil\".com\ninjected\"};{\"type\":\"x\"}…");
+    try std.testing.expect(std.mem.startsWith(u8, frame, "event: zinc\ndata: "));
+    try std.testing.expect(std.mem.endsWith(u8, frame, "\n\n"));
+    const js = std.mem.trimEnd(u8, frame["event: zinc\ndata: ".len..], "\n");
+    const v = try std.json.parseFromSliceLeaky(Value, a, js, .{});
+    try std.testing.expectEqualStrings("tool_progress", v.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_42", v.object.get("id").?.string);
+    try std.testing.expectEqualStrings("fetching evil\".com\ninjected\"};{\"type\":\"x\"}…", v.object.get("summary").?.string);
+    // nothing unescaped leaked into the frame
+    try std.testing.expect(std.mem.indexOf(u8, frame, "injected\"}") == null);
 }
 
 test "writeReply: a turn per call round, steps on the last round and before the first reply kept" {

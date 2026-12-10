@@ -8,6 +8,8 @@ pub const Options = struct {
     /// A generic client name: never anyone's identity.
     user_agent: []const u8 = "Mozilla/5.0 (compatible; zinc-tools/1.0)",
     timeout_ms: u64 = 15_000,
+    /// Give up on a host that sends no first byte within this (0: only timeout_ms applies).
+    first_byte_ms: u64 = 0,
     max_bytes: usize = 4 << 20,
     max_redirects: usize = 5,
     // web_search's keyless engines, in the order chain.zig asks them
@@ -35,31 +37,53 @@ pub const Page = struct {
     body: []const u8,
     url: []const u8, // after redirects
     cut: bool = false, // body reached max_bytes
+    /// Milliseconds until the response head arrived (first byte of this page).
+    first_byte_ms: u64 = 0,
 };
 
-/// Fetch `url` within the deadline; allocations from `arena`.
+/// Fetch `url` within the deadline; allocations from `arena`. When first_byte_ms is set,
+/// a host with no first byte by then is cancelled (error.FirstByteTimeout) so the caller
+/// can retry elsewhere at once, instead of waiting out the whole deadline.
 pub fn get(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Page {
     var done: std.atomic.Value(bool) = .init(false);
-    var fut = io.concurrent(worker, .{ arena, io, url, o, &done }) catch return fetch(arena, io, url, o);
+    var head_at: std.atomic.Value(i64) = .init(-1);
+    var fut = io.concurrent(worker, .{ arena, io, url, o, &done, &head_at }) catch return fetch(arena, io, url, o, null);
     var waited: u64 = 0;
-    while (!done.load(.acquire)) : (waited += 10) {
+    while (!done.load(.acquire)) : (waited += 5) {
+        if (o.first_byte_ms > 0 and head_at.load(.acquire) < 0 and waited >= o.first_byte_ms) {
+            _ = fut.cancel(io) catch {};
+            return error.FirstByteTimeout;
+        }
         if (waited >= o.timeout_ms) {
             _ = fut.cancel(io) catch {};
             return error.Timeout;
         }
-        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch break;
+        // Prompt cancellation: our caller may cancel this task while we wait; honour
+        // it at once instead of spinning to the deadline.
+        io.checkCancel() catch {
+            _ = fut.cancel(io) catch {};
+            return error.Canceled;
+        };
     }
     return fut.await(io);
 }
 
-fn worker(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, done: *std.atomic.Value(bool)) anyerror!Page {
+fn worker(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, done: *std.atomic.Value(bool), head_at: *std.atomic.Value(i64)) anyerror!Page {
     defer done.store(true, .release);
-    return fetch(arena, io, url, o);
+    return fetch(arena, io, url, o, head_at);
 }
 
-fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Page {
+fn nowMs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, head_at: ?*std.atomic.Value(i64)) !Page {
     var client: std.http.Client = .{ .allocator = arena, .io = io };
     defer client.deinit();
+    const t0 = nowMs();
     var cur: []const u8 = url;
     var hops: usize = 0;
     while (true) : (hops += 1) {
@@ -82,6 +106,7 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Pag
         if (!o.allow_private) try checkPeer(@import("../sys/pc.zig").fdOf(req.connection.?.stream_reader.stream.socket.handle));
         if (o.post) |b| try req.sendBodyComplete(try arena.dupe(u8, b)) else try req.sendBodiless();
         var resp = try req.receiveHead(&.{});
+        if (head_at) |h| if (h.load(.acquire) < 0) h.store(@intCast(nowMs() - t0), .release);
         const status: u16 = @backingInt(resp.head.status);
         if (status >= 300 and status < 400) if (resp.head.location) |loc| {
             if (hops >= o.max_redirects) return error.TooManyRedirects;
@@ -106,7 +131,7 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Pag
             if (n == 0) break;
             body.items.len += n;
         }
-        return .{ .status = status, .content_type = ctype, .body = body.items, .url = cur, .cut = cut };
+        return .{ .status = status, .content_type = ctype, .body = body.items, .url = cur, .cut = cut, .first_byte_ms = nowMs() - t0 };
     }
 }
 

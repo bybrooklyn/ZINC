@@ -167,6 +167,7 @@ pub const Out = struct {
                 try o.whole(try o.result(s));
             },
             .answer_now => {},
+            .zinc_progress => {},
             .client_call => |c| {
                 try o.close();
                 const id = try std.fmt.allocPrint(o.a(), "toolu_zinc_{x}_{d}", .{ o.id, o.index() });

@@ -13,6 +13,7 @@ import { ReadAhead } from '#lib/components/app/zinc/read-ahead/read-ahead.ts';
 type Delta = { choices?: { delta?: { content?: string; reasoning_content?: string } }[]; timings?: ChatMessageTimings; error?: { message?: string } };
 type ZincEvent =
 	| ({ type: 'tool_start' | 'tool_approval' | 'tool_end' } & ToolStep)
+	| { type: 'tool_progress'; summary: string }
 	| { type: 'title'; title: string }
 	| { type: 'start' }
 	| { type: 'stored'; id?: string; stats?: ChatMessageTimings };
@@ -251,6 +252,12 @@ class ChatStore {
 			return;
 		}
 		if (ev.type === 'start' || !String(ev.type).startsWith('tool_')) return; // start and newer kinds
+		if (ev.type === 'tool_progress') {
+			// live "fetching example.com…": update the latest running step, don't add one
+			const running = [...(m.tools ?? [])].reverse().find((t) => t.waiting !== true && !t.ok && !t.preview);
+			if (running) running.summary = ev.summary;
+			return;
+		}
 		const { type, ...fields } = ev;
 		const tools = (m.tools ??= []);
 		let step = tools.find((t) => t.id === fields.id);

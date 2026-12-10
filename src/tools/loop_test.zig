@@ -397,6 +397,157 @@ test "approvals per tool per mode: search and fetch never ask, the rest follow t
     try testing.expectEqual(@as(usize, 0), try asks("mcp__s__t", .auto, true));
 }
 
+const Slow = struct {
+    /// Tracks the most calls running at once (the overlap the harness did not have).
+    running: std.atomic.Value(i64) = .init(0),
+    peak: std.atomic.Value(i64) = .init(0),
+    delay_ms: u64 = 0,
+    serial_max: std.atomic.Value(i64) = .init(0),
+    /// Deterministic overlap: a call blocks until `barrier_n` calls are in, then all
+    /// proceed. A serial round can never reach it, so it waits out one bounded timeout
+    /// (150 ms, once) and reports not-met — no wall-clock assertion anywhere.
+    barrier_n: i64 = 0,
+    in_barrier: std.atomic.Value(i64) = .init(0),
+    barrier_met: std.atomic.Value(bool) = .init(false),
+
+    fn bump(s: *Slow, ser: bool) void {
+        const n = s.running.fetchAdd(1, .acq_rel) + 1;
+        if (ser) {
+            var cur = s.serial_max.load(.acquire);
+            while (cur < n) {
+                if (s.serial_max.cmpxchgStrong(cur, n, .acq_rel, .monotonic)) |c| {
+                    cur = c;
+                } else break;
+            }
+        } else while (true) {
+            const cur = s.peak.load(.acquire);
+            if (n <= cur or s.peak.cmpxchgStrong(cur, n, .acq_rel, .monotonic) == null) break;
+        }
+    }
+    fn call(_: *const tool.Tool, c: *tool.Ctx, args: std.json.ObjectMap) anyerror!tool.Result {
+        return .{ .text = try std.fmt.allocPrint(c.arena, "slow {s}", .{tool.str(args, "path") orelse "?"}), .summary = "Slow" };
+    }
+    fn work(s: *Slow, ser: bool, c: *tool.Ctx, args: std.json.ObjectMap) anyerror!tool.Result {
+        s.bump(ser);
+        defer _ = s.running.fetchSub(1, .acq_rel);
+        if (s.barrier_n > 0) {
+            // Count only calls in at once: arrive, wait for the full house, leave.
+            // Serially the count never reaches barrier_n, each call times out alone.
+            const inside = s.in_barrier.fetchAdd(1, .acq_rel) + 1;
+            defer _ = s.in_barrier.fetchSub(1, .acq_rel);
+            if (inside >= s.barrier_n) s.barrier_met.store(true, .release);
+            var waited_ms: u64 = 0;
+            while (s.in_barrier.load(.acquire) < s.barrier_n and waited_ms < 150) : (waited_ms += 2) {
+                std.atomic.spinLoopHint();
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 2 * 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            if (s.in_barrier.load(.acquire) >= s.barrier_n) s.barrier_met.store(true, .release);
+        } else if (s.delay_ms > 0) {
+            const ts: std.c.timespec = .{ .sec = @intCast(s.delay_ms / 1000), .nsec = @intCast((s.delay_ms % 1000) * 1_000_000) };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        return call(undefined, c, args);
+    }
+};
+
+fn tcalls(a: std.mem.Allocator, name: []const u8, paths: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (paths) |p| try out.print(a, "<tool_call>\n<function={s}>\n<parameter=path>\n{s}\n</parameter>\n</function>\n</tool_call>", .{ name, p });
+    return out.items;
+}
+
+test "parallel round: 3 calls meet at a barrier, order kept, run_code stays serial (deterministic)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    var slow: Slow = .{};
+    const slowTool = struct {
+        slow: *Slow,
+        ser: bool,
+        fn f(t: *const tool.Tool, c: *tool.Ctx, args: std.json.ObjectMap) anyerror!tool.Result {
+            const s: *Slow = @ptrCast(@alignCast(t.ctx.?));
+            _ = serTag(t);
+            return s.work(serTag(t), c, args);
+        }
+        fn serTag(t: *const tool.Tool) bool {
+            return std.mem.eql(u8, t.name, "run_code");
+        }
+    };
+    _ = slowTool;
+    try reg.add(.{ .name = "fetch_url", .description = "f", .schema = "{}", .verb = "Reading", .subject = "path", .untrusted = true, .free = true, .ctx = &slow, .call = struct {
+        fn f(t: *const tool.Tool, c: *tool.Ctx, args: std.json.ObjectMap) anyerror!tool.Result {
+            const s: *Slow = @ptrCast(@alignCast(t.ctx.?));
+            return s.work(false, c, args);
+        }
+    }.f });
+    try reg.add(.{ .name = "run_code", .description = "c", .schema = "{}", .verb = "Running", .serial = true, .ctx = &slow, .call = struct {
+        fn f(t: *const tool.Tool, c: *tool.Ctx, args: std.json.ObjectMap) anyerror!tool.Result {
+            const s: *Slow = @ptrCast(@alignCast(t.ctx.?));
+            return s.work(true, c, args);
+        }
+    }.f });
+    const tenv: tool.Env = .{};
+    const round = try tcalls(a, "fetch_url", &.{ "a", "b", "c" });
+    const run2 = try tcalls(a, "run_code", &.{ "x", "y" });
+    const run3 = try std.fmt.allocPrint(a, "{s}{s}done", .{ round, run2 });
+    // Deterministic overlap: each call blocks until 3 are in at once. Serially that
+    // never happens (one bounded wait per call, then it proceeds); in parallel all
+    // 3 meet. No assertion below reads a clock.
+    slow.barrier_n = 3;
+    // serial: the barrier is never met, peak stays 1
+    var s1: Script = .{ .tok = &tok, .replies = &.{ round, "done" } };
+    var e1: Events = .{ .a = a };
+    slow.running.store(0, .release);
+    slow.peak.store(0, .release);
+    slow.in_barrier.store(0, .release);
+    slow.barrier_met.store(false, .release);
+    var o1 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s1, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &e1, .f = Events.f });
+    defer o1.deinit();
+    try testing.expectEqual(@as(usize, 3), o1.steps.len);
+    try testing.expectEqualStrings("slow a", o1.steps[0].text);
+    try testing.expectEqualStrings("slow b", o1.steps[1].text);
+    try testing.expectEqualStrings("slow c", o1.steps[2].text);
+    try testing.expectEqual(@as(i64, 1), slow.peak.load(.acquire));
+    try testing.expect(!slow.barrier_met.load(.acquire));
+    // parallel (harness): all 3 are in at once, so the barrier is met; order kept
+    var s2: Script = .{ .tok = &tok, .replies = &.{ round, "done" } };
+    var e2: Events = .{ .a = a };
+    slow.running.store(0, .release);
+    slow.peak.store(0, .release);
+    slow.serial_max.store(0, .release);
+    slow.in_barrier.store(0, .release);
+    slow.barrier_met.store(false, .release);
+    var o2 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s2, .step = Script.step }, .reg = &reg, .tenv = &tenv, .parallel = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &e2, .f = Events.f });
+    defer o2.deinit();
+    try testing.expectEqual(@as(usize, 3), o2.steps.len);
+    try testing.expectEqualStrings("slow a", o2.steps[0].text);
+    try testing.expectEqualStrings("slow b", o2.steps[1].text);
+    try testing.expectEqualStrings("slow c", o2.steps[2].text);
+    try testing.expect(slow.barrier_met.load(.acquire));
+    try testing.expectEqual(@as(i64, 3), slow.peak.load(.acquire));
+    // run_code in a parallel round: serial calls never overlap, even beside fetchers;
+    // give them their own short delay so any overlap would show in serial_max
+    slow.barrier_n = 0;
+    slow.delay_ms = 30;
+    slow.in_barrier.store(0, .release);
+    slow.barrier_met.store(false, .release);
+    var s3: Script = .{ .tok = &tok, .replies = &.{ run3, "done" } };
+    var e3: Events = .{ .a = a };
+    slow.running.store(0, .release);
+    slow.serial_max.store(0, .release);
+    var o3 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s3, .step = Script.step }, .reg = &reg, .tenv = &tenv, .parallel = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &e3, .f = Events.f });
+    defer o3.deinit();
+    try testing.expectEqual(@as(usize, 5), o3.steps.len);
+    try testing.expectEqualStrings("slow x", o3.steps[3].text);
+    try testing.expectEqualStrings("slow y", o3.steps[4].text);
+    try testing.expectEqual(@as(i64, 1), slow.serial_max.load(.acquire));
+}
+
 test "run_code through the loop: real code in the sandbox, its files, no host files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -21,6 +21,9 @@ pub const Event = union(enum) {
     /// Reply k ended (a tool batch may follow); the next round_start is k+1.
     round_end: usize,
     zinc: []const u8, // one `event: zinc` payload (JSON)
+    /// A progress line while a call runs ("fetching example.com…"), with that call's
+    /// id: the harness sink forwards it as a tool_progress record; /v1 sinks ignore it.
+    zinc_progress: struct { id: []const u8, line: []const u8 },
     client_call: struct { name: []const u8, arguments: []const u8 },
     step: Step, // a built-in call ran (after its tool_end): for API-shaped results
     /// "Answer now": stop thinking/tool use at the next safe point and answer with what
@@ -40,6 +43,36 @@ pub const Sink = struct {
 
     pub fn send(s: Sink, ev: Event) !void {
         return s.f(s.ctx, ev);
+    }
+};
+
+/// Serialises a sink (and its JSON payloads) for parallel rounds: workers only emit
+/// progress lines, the main thread everything else. The lock is atomic, not Io, so
+/// a worker never needs an Io to hold it. One shared guard (the lock) plus a
+/// per-call Prog (the call id a progress line belongs to).
+const SinkGuard = struct {
+    mu: std.atomic.Mutex = .unlocked,
+    sink: Sink,
+
+    fn lock(g: *SinkGuard) void {
+        while (!g.mu.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn send(g: *SinkGuard, ev: Event) anyerror!void {
+        g.lock();
+        defer g.mu.unlock();
+        try g.sink.send(ev);
+    }
+};
+
+const Prog = struct {
+    g: *SinkGuard,
+    id: []const u8,
+
+    fn progress(ctx: *anyopaque, line: []const u8) void {
+        const p: *Prog = @ptrCast(@alignCast(ctx));
+        p.g.lock();
+        defer p.g.mu.unlock();
+        p.g.sink.send(.{ .zinc_progress = .{ .id = p.id, .line = line } }) catch {};
     }
 };
 
@@ -75,6 +108,11 @@ pub const Env = struct {
     mode: settings.Mode = .auto,
     max_steps: usize = 8,
     approval_timeout_ms: u64 = 10 * 60 * 1000,
+    /// Zn's own chat/web-UI path: run a step's independent calls together (bounded).
+    /// Off: /v1 turns keep their serial behaviour and event order untouched.
+    parallel: bool = false,
+    /// How many calls run at once in a parallel round.
+    parallel_max: usize = 4,
 };
 
 pub const Turn = struct {
@@ -343,8 +381,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         }
         var segs: std.ArrayList(Seg) = .empty;
         try segs.append(a, .{ .text = "<|im_end|>\n", .special = true });
-        for (builtin.items) |p| {
-            const s = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing);
+        const called = try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
+        for (called) |s| {
             var step = s.step;
             step.round = n;
             try steps.append(a, step);
@@ -397,6 +435,203 @@ fn nowMs() u64 {
 /// stays intact for the final answer.
 pub const Called = struct { step: Step, text: []const u8 };
 
+/// One call's execution, off the main thread: its own arena (today's calls may write
+/// concurrently; the turn arena is only touched on the main thread when merging), the
+/// tool pointer, and what came back.
+const Exec = struct {
+    arena: std.heap.ArenaAllocator,
+    t: *const tool.Tool,
+    res: tool.Result = .{ .ok = false, .text = "" },
+    errname: ?[]const u8 = null,
+    ms: u64 = 0,
+    id: []const u8 = "",
+    args: Value = .{ .object = .empty },
+    obj: std.json.ObjectMap = .empty,
+    /// Normalized web_search query (phase 1, turn arena); dup_of: earlier call in this round.
+    search_norm: ?[]const u8 = null,
+    dup_of: ?usize = null,
+    prog: Prog = undefined,
+    // the call's own numbering snapshot: read-only turn searches, local table filled by the call
+    ctx: tool.Ctx = undefined,
+
+    fn run(e: *Exec) void {
+        const t0 = nowMs();
+        e.res = e.t.call(e.t, &e.ctx, e.ctxObj()) catch |err| blk: {
+            e.errname = @errorName(err);
+            break :blk .{ .ok = false, .text = "", .summary = e.errname.? };
+        };
+        e.ms = nowMs() - t0;
+    }
+    fn ctxObj(e: *Exec) std.json.ObjectMap {
+        return e.obj;
+    }
+};
+
+/// Run one step's calls. Serial (today's path) unless env.parallel and more than one call:
+/// approvals are still asked one by one on this thread, in call order; the approved calls
+/// then run together, at most parallel_max at a time, except the serial ones (run_code,
+/// MCP) which run alone in order. Results are merged into the turn in call order, so
+/// source numbers and the model-facing text are exactly as if run one by one.
+fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool_call.Parsed, sink: Sink, finishing: bool) ![]Called {
+    const a = o.arena.allocator();
+    // Fast path: serial, exactly as before (also /v1, which never sets parallel).
+    if (!env.parallel or calls.len <= 1) {
+        const out = try a.alloc(Called, calls.len);
+        for (calls, out) |p, *c| c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, finishing);
+        return out;
+    }
+    // Phase 1 (this thread): ids, args, approvals one by one, tool_start each.
+    const exs = try a.alloc(Exec, calls.len);
+    for (exs) |*e| e.* = .{ .arena = .init(o.arena.child_allocator), .t = undefined }; // defined before any path reads it
+    const skip = try a.alloc(?Called, calls.len);
+    @memset(skip, null);
+    const approved = try a.alloc(bool, calls.len);
+    @memset(approved, false);
+    const guard: *SinkGuard = try a.create(SinkGuard);
+    guard.* = .{ .sink = sink };
+    for (calls, exs, skip, approved, 0..) |p, *e, *sk, *ap, i| {
+        if (finishing) {
+            sk.* = try cancelledStep(o, sink, p.name, p.arguments);
+            continue;
+        }
+        const t = env.reg.find(p.name) orelse return error.NoSuchTool;
+        var idb: [approvals.id_len]u8 = undefined;
+        const id = try a.dupe(u8, approvals.nextId(&idb));
+        const args: Value = std.json.parseFromSliceLeaky(Value, a, p.arguments, .{}) catch .{ .object = .empty };
+        const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
+        e.t = t;
+        e.obj = obj;
+        // Same round, same search twice: the later call is answered from the earlier one's
+        // merged results (phase 3), never run twice. Near-duplicates count (cites.normQuery).
+        if (std.mem.eql(u8, t.name, "web_search")) {
+            if (tool.str(obj, "query")) |q| {
+                var b: [512]u8 = undefined;
+                const nq = tool.normQuery(&b, q);
+                e.search_norm = try a.dupe(u8, nq);
+                for (exs[0..i], skip[0..i], 0..) |prev, pskip, k| if (pskip == null and prev.dup_of == null) if (prev.search_norm) |pn| if (std.mem.eql(u8, pn, e.search_norm.?)) {
+                    e.dup_of = k;
+                    break;
+                };
+                if (e.dup_of != null) e.search_norm = e.search_norm; // (kept for phase 3's text)
+            }
+        }
+        var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "", .description = tool.str(obj, "description") orelse "" };
+        const manual = env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
+        if (manual) {
+            if (!sink.can_ask) {
+                step.summary = "Needs approval (stream the request to approve)";
+                try sendEnd(a, sink, step);
+                step.text = "This call needs the user's approval, which this client cannot give.";
+                sk.* = .{ .step = step, .text = step.text };
+                continue;
+            }
+            const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .description = step.description, .conversation = conversation }, .{});
+            try sink.send(.{ .zinc = ev });
+            const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
+            if (d == .deny) {
+                const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
+                step.summary = if (now_asked) "Cancelled by the user" else "Denied";
+                try sendEnd(a, sink, step);
+                step.text = if (now_asked) "Cancelled by the user (answer now): the call was not run. Answer with what you have." else "The user denied this tool call.";
+                sk.* = .{ .step = step, .text = step.text };
+                continue;
+            }
+            if (d == .always) try approvals.allowAlways(conversation, t.name);
+        }
+        const subject = tool.str(obj, t.subject) orelse "";
+        const start = if (subject.len > 0) try std.fmt.allocPrint(a, "{s} \u{201c}{s}\u{201d}", .{ t.verb, subject }) else t.verb;
+        try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .description = step.description, .summary = start }, .{}) });
+        std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
+        e.arena = .init(o.arena.child_allocator);
+        const ea = e.arena.allocator();
+        e.id = id;
+        e.args = args;
+        e.ctx = .{ .arena = ea, .env = env.tenv, .conversation = conversation, .first_source = o.cites.next(), .turn = &o.cites, .reg = env.reg, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
+        if (env.parallel) {
+            e.prog = .{ .g = guard, .id = id };
+            e.ctx.progress = Prog.progress;
+            e.ctx.progress_ctx = &e.prog;
+        }
+        ap.* = true;
+    }
+    // Phase 2: run the approved calls, bounded; serial-flagged tools alone, in order.
+    const cap = @max(1, @min(env.parallel_max, 4));
+    var i: usize = 0;
+    while (i < exs.len) {
+        if (skip[i] != null or exs[i].dup_of != null) {
+            i += 1;
+            continue;
+        }
+        if (exs[i].t.serial) {
+            exs[i].run();
+            i += 1;
+            continue;
+        }
+        // a batch of non-serial calls up to the bound (serial calls and skips break it)
+        var j = i;
+        while (j < exs.len and j - i < cap and skip[j] == null and exs[j].dup_of == null and !exs[j].t.serial) j += 1;
+        if (j - i <= 1) {
+            exs[i].run();
+        } else {
+            var threads: [8]?std.Thread = @splat(null);
+            // only the threads we spawn; the rest run here if spawning fails
+            for (exs[i..j], 0..) |*e, k| {
+                threads[k] = std.Thread.spawn(.{}, Exec.run, .{e}) catch null;
+                if (threads[k] == null) e.run();
+            }
+            for (threads[0 .. j - i]) |t| if (t) |th| th.join();
+        }
+        i = j;
+    }
+    // Phase 3 (this thread, call order): merge into the turn, report each end, free arenas.
+    const out = try a.alloc(Called, calls.len);
+    for (calls, exs, skip, out, approved, 0..) |p, *e, sk, *c, ap, ii| {
+        _ = p;
+        _ = ii;
+        if (sk) |s| {
+            c.* = s;
+            continue;
+        }
+        if (e.dup_of) |d| {
+            // answered from the earlier call in this round, already merged above
+            var out2: std.ArrayList(u8) = .empty;
+            try out2.appendSlice(a, "Already searched this turn; its results were");
+            for (out[d].step.sources) |src| try out2.print(a, " [{d}]", .{src.n});
+            try out2.appendSlice(a, ". Open one with fetch_url, or search with different words.");
+            const step: Step = .{ .id = e.id, .name = e.t.name, .args = e.args, .ok = true, .summary = "Same search again", .ms = e.ms, .preview = try tool.clip(a, out2.items, 300), .text = out2.items, .description = tool.str(e.obj, "description") orelse "" };
+            try sendEnd(a, sink, step);
+            c.* = .{ .step = step, .text = out2.items };
+            if (ap) e.arena.deinit();
+            continue;
+        }
+        var raw = e.res;
+        if (e.errname) |en| {
+            raw = .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{en}), .summary = en };
+        }
+        const res = try tool.intoTurn(&o.cites, a, raw);
+        // intoTurn may hand back slices into the worker's arena (no renumbering): copy
+        // everything the turn keeps into the turn arena before freeing that arena.
+        const text = try a.dupe(u8, try tool.clip(a, res.text, env.tenv.max_result));
+        const srcs = try a.alloc(tool.Source, res.sources.len);
+        for (res.sources, srcs) |s, *d| {
+            d.* = .{ .n = s.n, .title = try a.dupe(u8, s.title), .url = try a.dupe(u8, s.url), .domain = try a.dupe(u8, s.domain), .date = try a.dupe(u8, s.date), .icon = if (s.icon) |ic| try a.dupe(u8, ic) else null };
+        }
+        const files = try a.alloc(tool.FileOut, res.files.len);
+        for (res.files, files) |s, *d| d.* = .{ .name = try a.dupe(u8, s.name), .url = try a.dupe(u8, s.url) };
+        var step: Step = .{ .id = e.id, .name = e.t.name, .args = e.args, .ok = res.ok, .summary = try a.dupe(u8, res.summary), .ms = e.ms, .preview = try a.dupe(u8, try tool.clip(a, if (res.preview.len > 0) res.preview else text, 300)), .description = tool.str(e.obj, "description") orelse "" };
+        step.text = text;
+        step.sources = srcs;
+        step.files = files;
+        o.next_source = o.cites.next();
+        if (std.mem.eql(u8, e.t.name, "web_search")) for (srcs) |src| try o.allowUrl(src.url);
+        if (e.t.untrusted) o.tainted = true;
+        try sendEnd(a, sink, step);
+        c.* = .{ .step = step, .text = text };
+        e.arena.deinit();
+    }
+    return out;
+}
+
 fn cancelledStep(o: *Outcome, sink: Sink, name: []const u8, arguments: []const u8) !Called {
     const a = o.arena.allocator();
     var idb: [approvals.id_len]u8 = undefined;
@@ -446,6 +681,12 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
     const t0 = nowMs();
     var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
+    if (env.parallel) { // harness only (agent sets parallel from turn mode): progress lines + first-byte retry in the tool
+        var g: SinkGuard = .{ .sink = sink };
+        var prog: Prog = .{ .g = &g, .id = id };
+        ctx.progress = Prog.progress;
+        ctx.progress_ctx = &prog;
+    }
     const raw: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
     const res = try tool.intoTurn(&o.cites, a, raw); // one number per page across the turn
     const text = try tool.clip(a, res.text, env.tenv.max_result);

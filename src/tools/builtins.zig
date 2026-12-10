@@ -24,7 +24,7 @@ pub fn addAll(reg: *tool.Registry) !void {
     , .verb = "Searching files for", .subject = "query", .untrusted = true, .call = searchFiles });
     try reg.add(.{ .name = "run_code", .description = "Run Python or bash in a sandbox: no network, the conversation's workspace as the current directory. Returns stdout, stderr, the exit code and new files.", .schema =
         \\{"type":"object","properties":{"language":{"type":"string","enum":["python","bash"]},"code":{"type":"string"},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["language","code"]}
-    , .verb = "Running code", .call = runCode });
+    , .verb = "Running code", .serial = true, .call = runCode });
 }
 
 fn need(args: Obj, key: []const u8) ![]const u8 {
@@ -125,7 +125,7 @@ pub fn addMcp(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !v
         const def = m.exposureOf(d.name) == .deferred and defer_all;
         any_deferred = any_deferred or def;
         const full = if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}";
-        try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, if (def) try mcp.manager.oneLine(arena, d.description) else d.description), .schema = try arena.dupe(u8, if (def) tool.stub_schema else full), .full_schema = try arena.dupe(u8, full), .verb = "Calling", .untrusted = true, .deferred = def, .ctx = m, .call = mcpCall });
+        try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, if (def) try mcp.manager.oneLine(arena, d.description) else d.description), .schema = try arena.dupe(u8, if (def) tool.stub_schema else full), .full_schema = try arena.dupe(u8, full), .verb = "Calling", .untrusted = true, .serial = true, .deferred = def, .ctx = m, .call = mcpCall });
     }
     if (any_deferred) try addToolSearch(reg, arena, m);
 }

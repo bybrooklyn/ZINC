@@ -7,6 +7,8 @@ const Domains = @import("domains.zig").Domains;
 const cites = @import("cites.zig");
 pub const Source = cites.Source;
 pub const Cites = cites.Cites;
+/// Normalized search query (cites.normQuery): near-duplicates fold together.
+pub const normQuery = cites.normQuery;
 pub const FileOut = struct { name: []const u8, url: []const u8 };
 
 /// What a call returns, allocated from the call's arena.
@@ -57,6 +59,11 @@ pub const Ctx = struct {
     /// The registry this call runs in (loop sets it): a handler that loads
     /// deferred tools (tool_search) marks them loaded here, per turn.
     reg: ?*const Registry = null,
+    /// Progress lines while a call runs ("fetching example.com…"); null when the
+    /// loop's parallel mode is off (/v1 turns: set only under env.parallel). Set
+    /// only together with progress_ctx; thread-safe via loop's SinkGuard.
+    progress: ?*const fn (ctx: *anyopaque, line: []const u8) void = null,
+    progress_ctx: ?*anyopaque = null,
 
     /// This call's own numbering, from first_source (one number per page within the call).
     pub fn table(c: *Ctx) *Cites {
@@ -86,6 +93,9 @@ pub const Tool = struct {
     loaded: bool = false,
     /// The same tool's full schema, used once `loaded` (else `schema`, the stub).
     full_schema: []const u8 = "",
+    /// Runs one at a time even in a parallel round: shared workspace or server state
+    /// (run_code, MCP calls). See loop.runRound.
+    serial: bool = false,
     ctx: ?*anyopaque = null,
     call: *const fn (t: *const Tool, c: *Ctx, args: std.json.ObjectMap) anyerror!Result,
 };

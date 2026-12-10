@@ -143,13 +143,44 @@ fn cutAt(s: []const u8, max: usize) usize {
     return n;
 }
 
+fn hostOf(url: []const u8) []const u8 {
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    return after[0 .. std.mem.indexOfAny(u8, after, "/:?#") orelse after.len];
+}
+
+/// A mirror path for a slow host, else null: arXiv's export host serves the same /abs/ path.
+fn mirrorOf(a: std.mem.Allocator, url: []const u8) ?[]const u8 {
+    const h = hostOf(url);
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    const rest = after[h.len..];
+    if (std.ascii.eqlIgnoreCase(h, "arxiv.org")) return std.fmt.allocPrint(a, "https://export.arxiv.org{s}", .{rest}) catch null;
+    if (std.ascii.eqlIgnoreCase(h, "export.arxiv.org")) return std.fmt.allocPrint(a, "https://arxiv.org{s}", .{rest}) catch null;
+    return null;
+}
+
 pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Result {
     const a = c.arena;
     const io = c.env.io orelse return error.NoNetwork;
     const url = try need(args, "url");
     const refused: tool.Result = .{ .ok = false, .text = "error: url_not_allowed (outside the allowed domains)", .summary = "url_not_allowed" };
     if (c.domains) |d| if (!d.allows(url, true)) return refused;
-    const page = try web.get(a, io, url, c.env.web);
+    // Instant feedback, then a short first-byte wait with one mirror retry: a dead host
+    // costs ~6 s, not 15, and a mirror (arXiv's export host) often answers at once.
+    // Harness only (c.progress set): /v1 fetches are untouched.
+    const say = struct {
+        fn f(cc: *tool.Ctx, aa: std.mem.Allocator, comptime fmt: []const u8, aa2: anytype) void {
+            if (cc.progress) |pf| if (cc.progress_ctx) |pc| pf(pc, std.fmt.allocPrint(aa, fmt, aa2) catch return);
+        }
+    }.f;
+    say(c, a, "fetching {s}…", .{hostOf(url)});
+    var fo = c.env.web;
+    if (c.progress != null) fo.first_byte_ms = 6000;
+    const page = web.get(a, io, url, fo) catch |e| blk: {
+        if (c.progress == null or (e != error.FirstByteTimeout and e != error.Timeout)) return e;
+        const mirror = mirrorOf(a, url) orelse return e;
+        say(c, a, "{s} slow; trying {s}…", .{ hostOf(url), hostOf(mirror) });
+        break :blk try web.get(a, io, mirror, fo);
+    };
     if (c.domains) |d| if (!d.allows(page.url, true)) return refused; // redirected out
     if (page.status >= 400) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "HTTP {d} for {s}", .{ page.status, url }), .summary = try std.fmt.allocPrint(a, "HTTP {d}", .{page.status}) };
     const ct = page.content_type;
