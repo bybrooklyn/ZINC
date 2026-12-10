@@ -191,6 +191,17 @@ test "auto-enable: a whole-copy tier loads ahead on 8+ cores, a partial tier adv
     t.setBudget(total);
     xtier.current = t;
     _ = unsetenv("ZINC_PREFETCH");
+    // GPU routing / the GPU loop turn the automatic prefetcher off: pin them off here (another test in
+    // the same process may have left them on)
+    const xr = @import("xroute.zig");
+    const xr_on = xr.on;
+    const xr_loop = xr.loop;
+    defer {
+        xr.on = xr_on;
+        xr.loop = xr_loop;
+    }
+    xr.on = false;
+    xr.loop = false;
     var slot: pf.Slot = .{};
     const whole = slot.get(gpa, &model, &st, null);
     if ((std.Thread.getCpuCount() catch 1) >= 8) {

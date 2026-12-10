@@ -120,6 +120,7 @@ pub fn zincTestGlobal(i: usize) ?Global {
     const kv_room = engine.kv_room;
     const warm = engine.warm;
     const xcache = engine.xcache;
+    const xroute = @import("engine/xroute.zig");
     const ttft = engine.ttft;
     const shutdown = @import("sys/shutdown.zig");
     const load = @import("cli/load.zig");
@@ -210,6 +211,18 @@ pub fn zincTestGlobal(i: usize) ?Global {
         19 => blk: {
             hBool(&h, xcache.keep_empty);
             break :blk .{ .name = "xcache.keep_empty", .hash = h.final() };
+        },
+        20 => blk: {
+            hBool(&h, xroute.on);
+            break :blk .{ .name = "xroute.on", .hash = h.final() };
+        },
+        21 => blk: {
+            hBool(&h, xroute.pipe);
+            break :blk .{ .name = "xroute.pipe", .hash = h.final() };
+        },
+        22 => blk: {
+            hBool(&h, xroute.loop);
+            break :blk .{ .name = "xroute.loop", .hash = h.final() };
         },
         else => null,
     };

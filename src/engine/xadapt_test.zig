@@ -72,6 +72,10 @@ fn gen(w: *Wide, gpu: *Gpu, sched: []const Step) !Run {
 }
 
 test "adaptive VRAM: grow and shrink mid-generation keep the tokens; same schedule, same logits" {
+    // the device steps below may switch GPU routing on: leave the flags as found (the runner checks)
+    const xr = @import("xroute.zig");
+    const xr_saved = .{ xr.on, xr.pipe, xr.loop };
+    defer xr.on, xr.pipe, xr.loop = xr_saved;
     const gpu = Gpu.init(t.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
     if (hal.Backend.vmmGranularity() == 0) return error.SkipZigTest;
