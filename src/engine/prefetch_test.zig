@@ -143,7 +143,7 @@ test "advise: the ranges are advised at handoff, before the layer's experts run"
     try testing.expect(spins < 10_000_000); // published while layer 0 has not released
 }
 
-test "auto-enable: a whole-copy tier stays off, a partial tier advises, ZINC_PREFETCH=0 wins" {
+test "auto-enable: a whole-copy tier loads ahead on 8+ cores, a partial tier advises, ZINC_PREFETCH=0 wins" {
     const gpa = testing.allocator;
     const rot = @import("rot_test.zig");
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -186,12 +186,17 @@ test "auto-enable: a whole-copy tier stays off, a partial tier advises, ZINC_PRE
     pf.force = null;
     var total: u64 = 0;
     for (t.expert_bytes) |b| total += b;
-    // fully copied ('ram'): no auto advise prefetcher, no futex wakes on the decode thread
+    // fully copied ('ram'): the layer-ahead load prefetcher on 8+ logical cores (measured faster in
+    // release, identical text), none on smaller machines
     t.setBudget(total);
     xtier.current = t;
     _ = unsetenv("ZINC_PREFETCH");
     var slot: pf.Slot = .{};
-    try testing.expect(slot.get(gpa, &model, &st, null) == null);
+    const whole = slot.get(gpa, &model, &st, null);
+    if ((std.Thread.getCpuCount() catch 1) >= 8) {
+        try testing.expect(whole != null);
+        try testing.expectEqual(pf.Mode.load, whole.?.o.mode);
+    } else try testing.expect(whole == null);
     slot.deinit();
     // partial tier: advise prefetcher turns itself on
     t.setBudget(total / 4);

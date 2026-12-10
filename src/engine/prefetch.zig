@@ -389,6 +389,17 @@ fn copySet(pr: []u32, s: []const u32) void {
     @memset(pr[s.len..], std.math.maxInt(u32));
 }
 
+/// The prefetcher with no ZINC_PREFETCH set: a partial RAM tier gets advise mode (the SSD tail is on the
+/// critical path); a whole-copy tier gets the layer-ahead load (measured on a 9700X + 3070 Ti, release, gate
+/// prompts: code 72.7 -> 79.3 tok/s, prose 79.2 -> 82.6, identical text) on machines with >= 8 logical cores,
+/// since it adds 3 threads. ZINC_PREFETCH=0 / ZINC_PREFETCH_OFF turn it off.
+pub fn defaultOpts(partial: bool, cores: usize, off: bool) ?Opts {
+    if (off) return null;
+    if (partial) return Opts{ .mode = .advise };
+    if (cores >= 8) return Opts{};
+    return null;
+}
+
 /// Options from the environment, null when neither variable is set.
 pub fn envOpts() ?Opts {
     const on = flag("ZINC_PREFETCH");
@@ -433,10 +444,7 @@ pub const Slot = struct {
         const partial = if (tier) |t| t.budget.load(.acquire) < t.total else false;
         const o = force orelse blk: {
             if (flag_is("ZINC_PREFETCH", "0")) return null; // the documented off switch, even with a tier
-            break :blk envOpts() orelse blk2: {
-                if (!partial or flag("ZINC_PREFETCH_OFF")) return null;
-                break :blk2 Opts{ .mode = .advise };
-            };
+            break :blk envOpts() orelse defaultOpts(partial, std.Thread.getCpuCount() catch 1, flag("ZINC_PREFETCH_OFF")) orelse return null;
         };
         const c = &model.cfg;
         const L = model.layers.len;
@@ -476,3 +484,12 @@ fn skip(why: []const u8) ?*Ahead {
 const Model = @import("model.zig").Model;
 const XCache = @import("xcache.zig").XCache;
 const State = @import("state.zig").State;
+
+test "prefetch defaults: advise on a partial tier, layer-ahead load with 8+ cores, off when asked or on small machines" {
+    try std.testing.expectEqual(Mode.advise, defaultOpts(true, 4, false).?.mode);
+    try std.testing.expectEqual(Mode.load, defaultOpts(false, 16, false).?.mode);
+    try std.testing.expectEqual(@as(usize, 3), defaultOpts(false, 8, false).?.threads);
+    try std.testing.expect(defaultOpts(false, 4, false) == null);
+    try std.testing.expect(defaultOpts(true, 16, true) == null);
+    try std.testing.expect(defaultOpts(false, 16, true) == null);
+}
