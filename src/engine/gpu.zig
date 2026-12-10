@@ -146,7 +146,7 @@ pub const Gpu = struct {
     kt_loaded: bool = false,
     kt_off: bool = false, // ZINC_TUNE=0, or no cache home: today's choices, no timing
     kt_deadline: u64 = 0, // ktune budget for this process (mono ns)
-    kt_arena: std.heap.ArenaAllocator = undefined, // parse storage for the cache file (ktLoad)
+    kt_arena: ?std.heap.ArenaAllocator = null, // parse storage for the cache file (ktLoad); null cold
     kt_done: std.HashMapUnmanaged(ktune.Key, void, ktune.KeyCtx, 80) = .empty, // keys already decided (cached, tuned this run, or skipped)
     kt_dirty: bool = false,
     gemm80s: std.HashMapUnmanaged(ktune.Key, u1, ktune.KeyCtx, 80) = .empty, // mm_q8q8_tc80/80s choice per (rows, cols, n); 1 = the 64-row tile
@@ -349,7 +349,7 @@ pub const Gpu = struct {
         defer self.gpa.free(text);
         // parse into storage that lives as long as the Gpu (kt_arena, freed in deinit)
         self.kt_arena = std.heap.ArenaAllocator.init(self.gpa);
-        const f = ktune.File.parse(self.kt_arena.allocator(), text) orelse {
+        const f = ktune.File.parse(self.kt_arena.?.allocator(), text) orelse {
             self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = &.{} };
             self.kt_loaded = true;
             return;
@@ -366,7 +366,7 @@ pub const Gpu = struct {
             return;
         };
         for (f.entries, 0..) |e, i| {
-            entries[i] = .{ .kind = self.kt_arena.allocator().dupe(u8, e.kind) catch e.kind, .fmt = self.kt_arena.allocator().dupe(u8, e.fmt) catch e.fmt, .rows = e.rows, .cols = e.cols, .n = e.n, .choice = e.choice, .ns_per = e.ns_per };
+            entries[i] = .{ .kind = self.kt_arena.?.allocator().dupe(u8, e.kind) catch e.kind, .fmt = self.kt_arena.?.allocator().dupe(u8, e.fmt) catch e.fmt, .rows = e.rows, .cols = e.cols, .n = e.n, .choice = e.choice, .ns_per = e.ns_per };
         }
         self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = entries };
         self.kt_loaded = true;
@@ -732,7 +732,7 @@ pub const Gpu = struct {
         self.ktSave();
         if (self.kt_loaded) {
             if (self.kt_file.entries.len > 0) self.gpa.free(self.kt_file.entries);
-            self.kt_arena.deinit();
+            if (self.kt_arena) |*a| a.deinit();
             self.gpa.free(self.kt_file.gpu);
             self.gpa.free(self.kt_file.cc);
             self.gpa.free(self.kt_file.driver);

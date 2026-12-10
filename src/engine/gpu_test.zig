@@ -2083,6 +2083,38 @@ test "k_route_t: a round's rows routed into runOn's tables, moe.route's choice b
     try testing.expect(!gpu.failed);
 }
 
+test "ktune: deinit after tuning with no cache file (cold HOME) is clean" {
+    // `zn tune` on a fresh machine: ktLoad finds no file, kt_arena stays
+    // uninitialised, and deinit must not tear it down (rc 134 in the field).
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    var home0: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    @memcpy(home0[0..home.len], home);
+    home0[home.len] = 0;
+    const prev = std.c.getenv("HOME");
+    const prev_dup: ?[]u8 = if (prev) |p| blk: {
+        const src = std.mem.span(p);
+        const s = try testing.allocator.alloc(u8, src.len + 1);
+        @memcpy(s[0..src.len], src);
+        s[src.len] = 0;
+        break :blk s;
+    } else null;
+    defer if (prev_dup) |p| testing.allocator.free(p);
+    defer {
+        if (prev_dup) |p| _ = setenv("HOME", p.ptr[0 .. p.len - 1 :0], 1) else _ = unsetenv("HOME");
+    }
+    _ = setenv("HOME", home0[0..home.len :0], 1);
+    _ = unsetenv("ZINC_TUNE");
+    const gpu = try gpuOrSkip();
+    gpu.act8 = true;
+    _ = try gpu.ktTuneAll(&descr.qwen4_35b_a3b);
+    try testing.expect(gpu.kt_file.entries.len > 0);
+    gpu.deinit(); // (the crash site: kt_arena was never initialised)
+}
+
 test "ktune: the tuner picks among real variants; picks match the reference bit for bit" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
