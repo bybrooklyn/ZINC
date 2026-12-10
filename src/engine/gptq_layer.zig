@@ -664,7 +664,13 @@ pub fn quantLayerH(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: us
                 const rows = if (k == 0) 2 * j.sh.I else j.sh.H;
                 const d = if (k == 0) j.sh.H else j.sh.I;
                 const mat: Mat = if (k == 0) j.m.layers[j.li].moe.gate_up.rowsView(e * rows, rows) else j.m.layers[j.li].moe.down.rowsView(e * rows, rows);
-                const fmt = j.target.formats(j.li)[k];
+                // per-expert kind, as quantLayer's Job.one (item 3): expert 0's
+                // grid for every expert would pack garbage into other experts' tiles
+                const kind: ?bpx.Kind = switch (j.target) {
+                    .bpx => |l| if (k == 0) l.guKind(j.li, e) else l.dnKind(j.li, e),
+                    .xfile => null,
+                };
+                const fmt = if (kind) |kd| kd.format() else j.target.formats(j.li)[k];
                 const pc = fmt.paddedCols(d);
                 const w = try j.gpa.alloc(f32, 2 * rows * d);
                 defer j.gpa.free(w);
@@ -886,7 +892,7 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 /// and a rerun resumes after the last one. A `layers` chunk runs the in-memory walk.
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
     const streamed = o.stream_dir != null and o.layers == null and o.write and o.errors == null and !whole(o) and !o.gptaq;
-    if (streamed and target == .bpx and target.bpx.plan.trellis(m.cfg.numLayers())) return error.TcqNeedsCollector;
+    if (streamed and target == .bpx and target.bpx.plan.trellis(m.cfg.numLayers(), m.cfg.num_experts)) return error.TcqNeedsCollector;
     if (streamed) return fillStreamed(gpa, pool, m, st, ids, o, target, sink, log);
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
     defer walk.deinit();
@@ -914,9 +920,22 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
         defer tot.quant_ns += now() - t1;
         st.collect = null;
         if (col.failed) return error.OutOfMemory;
+        // routed counts BEFORE capTo truncates them (item 6: the error table's
+        // per-expert counts are traffic, not the capped sample size)
+        var pre_counts: ?[]usize = null;
+        defer if (pre_counts) |v| gpa.free(v);
+        if (o.errors != null and o.cap > 0) {
+            pre_counts = try gpa.alloc(usize, col.xs.len);
+            for (pre_counts.?, 0..) |*n, e| n.* = col.count(e);
+        }
         if (o.cap > 0) col.capTo(o.cap);
         if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li, !whole(o));
-        if (o.errors) |t| try @import("xerr.zig").layer(gpa, pool, m, li, &col, o, o.err_samples, &t.rows[li], t);
+        if (o.errors) |t| {
+            try @import("xerr.zig").layer(gpa, pool, m, li, &col, o, o.err_samples, &t.rows[li], t);
+            if (pre_counts) |pc| if (t.per_expert) |pe| for (0..m.cfg.num_experts) |e| {
+                pe[li * m.cfg.num_experts + e].count = pc[e];
+            };
+        }
         const lb = buf[0..target.layerBytes(li)];
         const lt = if (o.write) try quantLayer(gpa, pool, m, li, &col, o, target, lb) else Totals{};
         col.clear();
@@ -935,23 +954,25 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
             try w.flush();
         }
     }
-    if (o.write and o.layers == null) {
-        var hbuf: [header_max]u8 = undefined;
-        try sink.put(0, header(o, target, xfile.fingerprint(m), &hbuf));
-    }
+    if (o.write and o.layers == null) try putHeader(sink, o, target, xfile.fingerprint(m), gpa);
     return tot;
 }
 
-pub const header_max = @max(@sizeOf(bpx.Header), @sizeOf(xfile.Header));
+pub const header_max = @max(@sizeOf(bpx.Header) + 4096, @sizeOf(xfile.Header));
 
-/// The file's header, the last thing written to it: a file without it is an unfinished build,
-/// which the loader refuses. `fill` writes it after a whole run; the caller of a chunk writes
-/// it once its record lists every layer.
+/// Bytes naming this run's file for the .progress record: the header plus, for a
+/// per-expert plan, its (padded) kind table (item 3: the record must hash the
+/// per-expert kinds, not only expert 0's). `buf` must be header_max bytes.
 pub fn header(o: Options, target: Target, fp: u64, buf: *[header_max]u8) []const u8 {
     switch (target) {
         .bpx => |l| {
             const h = bpx.Header.make(fp, l, o.rot_seed);
             @memcpy(buf[0..@sizeOf(bpx.Header)], std.mem.asBytes(&h));
+            if (l.plan.perExpert()) {
+                @memset(buf[@sizeOf(bpx.Header)..][0..l.kindTableBytes()], 0);
+                bpx.Header.writeKindTable(l, buf[@sizeOf(bpx.Header)..][0..l.kindTableBytes()]);
+                return buf[0 .. @sizeOf(bpx.Header) + l.kindTableBytes()];
+            }
             return buf[0..@sizeOf(bpx.Header)];
         },
         .xfile => |l| {
@@ -959,6 +980,21 @@ pub fn header(o: Options, target: Target, fp: u64, buf: *[header_max]u8) []const
             @memcpy(buf[0..@sizeOf(xfile.Header)], std.mem.asBytes(&h));
             return buf[0..@sizeOf(xfile.Header)];
         },
+    }
+}
+
+/// Write header (+ kind table for per-expert plans) to sink. Every finish path
+/// goes through here so no path can forget the table (item 3).
+pub fn putHeader(sink: anytype, o: Options, target: Target, fp: u64, gpa: std.mem.Allocator) !void {
+    _ = gpa;
+    var hbuf: [header_max]u8 = undefined;
+    const head = header(o, target, fp, &hbuf);
+    switch (target) {
+        .bpx => |l| {
+            try sink.put(0, head[0..@sizeOf(bpx.Header)]);
+            if (l.plan.perExpert()) try sink.put(@sizeOf(bpx.Header), head[@sizeOf(bpx.Header)..]);
+        },
+        .xfile => try sink.put(0, head),
     }
 }
 
@@ -1033,28 +1069,15 @@ fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *Stat
             try w.flush();
         }
     }
-    switch (target) {
-        .bpx => |l| {
-            const h = bpx.Header.make(xfile.fingerprint(m), l, o.rot_seed);
-            if (l.plan.perExpert()) {
-                const kt = try gpa.alloc(u8, l.kindTableBytes());
-                defer gpa.free(kt);
-                bpx.Header.writeKindTable(l, kt);
-                try sink.put(@sizeOf(bpx.Header), kt);
-            }
-            try sink.put(0, std.mem.asBytes(&h));
-        },
-        .xfile => |l| {
-            const h = l.header(xfile.fingerprint(m));
-            try sink.put(0, std.mem.asBytes(&h));
-        },
-    }
+    try putHeader(sink, o, target, xfile.fingerprint(m), gpa);
     return tot;
 }
 
 /// Identity of a streamed run for its per-layer checkpoints: the model fingerprint,
 /// the full token ids' hash, the walk shape, every quantizer knob that changes codes,
 /// and the target plan. A checkpoint of a different run never matches this seed.
+pub const ckptSeedForTest = ckptSeed;
+
 fn ckptSeed(m: *const Model, ids: []const u32, o: Options, target: Target) u64 {
     var h = std.hash.Wyhash.init(0x9e37);
     h.update(std.mem.asBytes(&xfile.fingerprint(m)));
@@ -1082,6 +1105,13 @@ fn ckptSeed(m: *const Model, ids: []const u32, o: Options, target: Target) u64 {
             for (0..l.layers) |i| {
                 h.update(std.mem.asBytes(&l.plan.gu[i].code()));
                 h.update(std.mem.asBytes(&l.plan.dn[i].code()));
+            }
+            // per-expert kinds too (item 3): expert 0's pair does not name them
+            if (l.plan.perExpert()) {
+                h.update("bpx-e");
+                for (l.plan.gu_e) |g| h.update(std.mem.asBytes(&g.code()));
+                h.update("bpx-d");
+                for (l.plan.dn_e) |d| h.update(std.mem.asBytes(&d.code()));
             }
         },
         .xfile => |l| {

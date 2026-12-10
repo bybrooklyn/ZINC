@@ -210,8 +210,13 @@ const Job = struct {
                     const sc16 = try j.gpa.alloc(u16, rows * d / 128);
                     defer j.gpa.free(sc16);
                     _ = cb.quantTcq3(j.gpa, rows, d, w[0 .. rows * d], xtr.items, n, j.avg[k], j.o, ew, tiles, sc16) catch {
-                        r.s[k][f][0] = .{};
-                        r.s[k][f][1] = .{};
+                        // item 6: a failed tcq3 measurement (incl. OOM) must not
+                        // read as zero error: price it at bp3's, or inf if bp3
+                        // itself has no measurement yet (tcq3 is last, so bp3 ran).
+                        const bp3v = r.s[k][index(.bp3)][0].rel();
+                        const fb = if (bp3v > 0) bp3v else std.math.inf(f64);
+                        r.s[k][f][0] = .{ .energy = 1, .err = fb };
+                        r.s[k][f][1] = r.s[k][f][0];
                         continue;
                     };
                     const q = gptq.outErr(rows, d, w, ew, xt, ne, ybuf);
@@ -257,5 +262,79 @@ pub fn write(io: std.Io, path: []const u8, t: *const Table) !void {
 }
 
 pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Table {
+    // Legacy 4-column tables (pre-tcq3: Kind.all, no tcq3 column) must stay
+    // readable (item 8): they parse into [4]f64 rows and std.json refuses the
+    // length. Detect, pad tcq3 with bp3's error, and hand back a 5-col table.
+    if (looksLegacy4(bytes)) return parseLegacy4(a, bytes);
     return std.json.parseFromSliceLeaky(Table, a, bytes, .{ .ignore_unknown_fields = true });
+}
+
+fn looksLegacy4(bytes: []const u8) bool {
+    return std.mem.indexOf(u8, bytes, "\"gate_up\":[") != null and std.mem.indexOf(u8, bytes, "\"gate_up\":[1,1,1,1]") == null and blk: {
+        // a 4-element first gate_up array: count commas before ']'
+        const at = std.mem.indexOf(u8, bytes, "\"gate_up\":[").? + "\"gate_up\":[".len;
+        const end = std.mem.indexOfScalarPos(u8, bytes, at, ']') orelse break :blk false;
+        var commas: usize = 0;
+        for (bytes[at..end]) |c| if (c == ',') {
+            commas += 1;
+        };
+        break :blk commas == 3;
+    };
+}
+
+const Row4 = struct {
+    gate_up: [4]f64 = @splat(0),
+    down: [4]f64 = @splat(0),
+    gate_up_rtn: [4]f64 = @splat(0),
+    down_rtn: [4]f64 = @splat(0),
+    held_tokens: usize = 0,
+};
+const Table4 = struct {
+    layers: usize,
+    experts: usize,
+    hidden: usize,
+    inter: usize,
+    rotated: bool,
+    samples: usize,
+    rows: []Row4,
+};
+
+fn parseLegacy4(a: std.mem.Allocator, bytes: []const u8) !Table {
+    const t4 = try std.json.parseFromSliceLeaky(Table4, a, bytes, .{ .ignore_unknown_fields = true });
+    const rows = try a.alloc(Row, t4.rows.len);
+    for (t4.rows, 0..) |r, i| {
+        rows[i] = .{ .held_tokens = r.held_tokens };
+        for (0..4) |f| {
+            rows[i].gate_up[f] = r.gate_up[f];
+            rows[i].down[f] = r.down[f];
+            rows[i].gate_up_rtn[f] = r.gate_up_rtn[f];
+            rows[i].down_rtn[f] = r.down_rtn[f];
+        }
+        // Kind.measured order is all ++ tcq3, so tcq3 inherits bp3 (index 1)
+        rows[i].gate_up[4] = r.gate_up[index(.bp3)];
+        rows[i].down[4] = r.down[index(.bp3)];
+        rows[i].gate_up_rtn[4] = r.gate_up_rtn[index(.bp3)];
+        rows[i].down_rtn[4] = r.down_rtn[index(.bp3)];
+    }
+    return .{ .layers = t4.layers, .experts = t4.experts, .hidden = t4.hidden, .inter = t4.inter, .rotated = t4.rotated, .samples = t4.samples, .rows = rows };
+}
+
+test "legacy 4-column error tables stay readable, tcq3 inherits bp3 (item 8)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const row = "{\"gate_up\":[0.4,0.3,0.2,0.1],\"down\":[0.5,0.35,0.25,0.15],\"gate_up_rtn\":[0.45,0.32,0.22,0.12],\"down_rtn\":[0.55,0.4,0.3,0.2],\"held_tokens\":7}";
+    const text = try std.fmt.allocPrint(a, "{{\"layers\":1,\"experts\":4,\"hidden\":128,\"inter\":128,\"rotated\":false,\"samples\":1,\"rows\":[{s}]}}", .{row});
+    defer a.free(text);
+    const t = try parse(a, text);
+    try std.testing.expectEqual(@as(usize, 5), nk);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.3), t.rows[0].gate_up[index(.bp3)], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.3), t.rows[0].gate_up[index(.tcq3)], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.35), t.rows[0].down[index(.tcq3)], 1e-12);
+    // a current 5-column table parses normally
+    const row5 = "{\"gate_up\":[0.4,0.3,0.2,0.1,0.25],\"down\":[0.5,0.35,0.25,0.15,0.3],\"gate_up_rtn\":[0.45,0.32,0.22,0.12,0.27],\"down_rtn\":[0.55,0.4,0.3,0.2,0.33],\"held_tokens\":7}";
+    const text5 = try std.fmt.allocPrint(a, "{{\"layers\":1,\"experts\":4,\"hidden\":128,\"inter\":128,\"rotated\":false,\"samples\":1,\"rows\":[{s}]}}", .{row5});
+    defer a.free(text5);
+    const t5 = try parse(a, text5);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), t5.rows[0].gate_up[index(.tcq3)], 1e-12);
 }

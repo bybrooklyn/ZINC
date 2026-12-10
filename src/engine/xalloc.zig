@@ -48,11 +48,13 @@ pub fn planOf(p: *const PlanFile, layers: usize) !xl.Plan {
 
 /// planOf for a per-expert PlanFile: slices owned by allocator `a` (leak-free callers
 /// pass an arena). Expert 0's entry must repeat `gate_up`/`down`.
-pub fn planOfE(p: *const PlanFile, a: std.mem.Allocator, layers: usize) !xl.Plan {
+pub fn planOfE(p: *const PlanFile, a: std.mem.Allocator, layers: usize, experts: usize) !xl.Plan {
     if (p.gate_up.len != layers or p.down.len != layers or layers > xl.max_layers) return error.BadPlan;
     const ge = p.gate_up_e orelse return error.BadPlan;
     const de = p.down_e orelse return error.BadPlan;
     const E = p.experts orelse return error.BadPlan;
+    // the plan's expert count must be the model's (item 7: no out-of-bounds reads)
+    if (E != experts) return error.BadPlan;
     if (ge.len != layers or de.len != layers or E == 0) return error.BadPlan;
     var plan: xl.Plan = .{};
     const gu = try a.alloc(Kind, layers * E);
@@ -71,14 +73,14 @@ pub fn planOfE(p: *const PlanFile, a: std.mem.Allocator, layers: usize) !xl.Plan
 }
 
 /// A plan file's contents, or "GU,DN" (two formats) for the same in every layer.
-pub fn parsePlan(a: std.mem.Allocator, text: []const u8, layers: usize) !xl.Plan {
+pub fn parsePlan(a: std.mem.Allocator, text: []const u8, layers: usize, experts: usize) !xl.Plan {
     if (std.mem.indexOfScalar(u8, text, ',')) |c| if (std.mem.indexOfScalar(u8, text, '{') == null) {
         const g = Kind.parse(std.mem.trim(u8, text[0..c], " \n")) orelse return error.BadPlan;
         const d = Kind.parse(std.mem.trim(u8, text[c + 1 ..], " \n")) orelse return error.BadPlan;
         return .uniform(g, d);
     };
     const p = try std.json.parseFromSliceLeaky(PlanFile, a, text, .{ .ignore_unknown_fields = true });
-    if (p.gate_up_e != null) return planOfE(&p, a, layers);
+    if (p.gate_up_e != null) return planOfE(&p, a, layers, experts);
     return planOf(&p, layers);
 }
 
@@ -179,14 +181,20 @@ fn fill(s: []f64, m: f64) void {
 }
 
 pub const Options = struct {
-    gate_up: []const Kind = &.{ .bp2, .bp3, .tcq3, .q4 },
+    /// Default per-layer options (item 2): tcq3 only with an explicit --gate-up
+    /// (it has no GPU kernel and the streamed quant refuses it).
+    gate_up: []const Kind = &.{ .bp2, .bp3, .q4 },
     down: []const Kind = &.{ .bp3, .q4, .q8 },
-    /// Down gets at least as many bits as gate_up (as GSQ-RCO's allocation found);
-    /// tcq3 (3 bits, trellis) counts as 3 here.
+    /// Down gets more bits than gate_up (as GSQ-RCO's allocation found); tcq3
+    /// (3 bits, trellis) counts as 3 here.
     down_above: bool = true,
-    /// One format pair per (layer, expert) instead of per layer. Needs per-expert
-    /// errors and counts in the table.
+    /// One format pair per (layer, expert) instead of per layer. PARKED behind
+    /// --per-expert (item 1): such layers are never VRAM-cacheable, so this is
+    /// CPU-only and defeats the 8 GB goal. Needs per-expert errors and counts.
     per_expert: bool = false,
+    /// Per-layer plans only offer VRAM-cacheable pairs (no q8/tcq3). The CLI
+    /// clears this on an explicit --gate-up/--down (item 2: tcq3 only explicit).
+    cacheable_only: bool = true,
 };
 
 /// Bytes of the experts file for `plan`, in units of E*I*H/8 (gate_up costs 2 bits a unit,
@@ -203,7 +211,9 @@ pub fn fixedBytes(l: xl.Layout) usize {
 /// fixedBytes for a plan of the given shape (the layout's own plan may be unset when
 /// allocate runs: its output is what decides).
 pub fn fixedBytesE(l: xl.Layout, per_expert: bool) usize {
-    return @sizeOf(xl.Header) + (if (per_expert) l.layers * l.experts * 2 else 0) + l.layers * l.experts * 2 * (l.guScales() + l.dnScales());
+    var ll = l;
+    if (per_expert) ll.plan.gu_e = &.{.bp3}; // only the padded table size matters
+    return @sizeOf(xl.Header) + ll.kindTableBytes() + l.layers * l.experts * 2 * (l.guScales() + l.dnScales());
 }
 /// Tiles bytes of one expert at (g, d), the knapsack's cost unit (bytes, exact).
 pub fn expertBytes(l: xl.Layout, g: Kind, d: Kind) usize {
@@ -220,11 +230,35 @@ pub fn byteCapE(l: xl.Layout, budget: usize, per_expert: bool) !usize {
 }
 
 /// The plan with the least predicted KL whose file fits in `budget` bytes.
+///
+/// VRAM-aware by default (item 1): the per-layer allocator only offers
+/// cacheable pairs (gate_up bp2/bp3/q4 x down bp2/bp3/q4, both <= 4 bits, no
+/// q8/tcq3), and when the caller passes `slot_bits` (bpx.widest of the plan
+/// being sized, or of the file it replaces) no option may exceed the widest
+/// slot: a layer above the slot bits would shrink the whole VRAM cache to its
+/// size (devstep sizes slots by the widest cacheable layer), so the allocator
+/// never lets a plan force its own slots wider than they already are.
 pub fn allocate(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget: usize, o: Options) !xl.Plan {
+    return allocateSlot(a, p, l, budget, o, null);
+}
+
+pub fn allocateSlot(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget: usize, o: Options, slot_bits: ?[2]u8) !xl.Plan {
     var opts: std.ArrayList([2]Kind) = .empty;
     defer opts.deinit(a);
     for (o.gate_up) |g| for (o.down) |d| {
-        if (!o.down_above or d.bits() >= g.bits()) try opts.append(a, .{ g, d });
+        if (o.down_above and d.bits() <= g.bits()) continue;
+        if (o.per_expert) {
+            try opts.append(a, .{ g, d });
+        } else {
+            // per-layer default: cacheable formats only (no q8/tcq3) unless the
+            // caller explicitly asked for formats (cacheable_only=false), and
+            // never wider than the widest slot the caller sized for.
+            if (o.cacheable_only and (g == .q8 or d == .q8 or g == .tcq3 or d == .tcq3)) continue;
+            if (slot_bits) |sb| {
+                if (g.bits() > sb[0] or d.bits() > sb[1]) continue;
+            }
+            try opts.append(a, .{ g, d });
+        }
     };
     if (opts.items.len == 0) return error.NoOptions;
     if (o.per_expert) return allocateExpert(a, p, l, budget, opts.items);
@@ -267,6 +301,20 @@ pub fn allocateExpert(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget
     for (0..L) |li| for (0..E) |e| for (opts, 0..) |op, k| {
         val[(li * E + e) * K + k] = p.expert(li, e, op[0], op[1]);
     };
+    // never-routed experts get a minimum format (item 6): below bp3/q4 their
+    // priced error is inf, so they never end up at the cheapest. Relaxed when
+    // no option reaches the minimum (explicit custom --gate-up).
+    if (p.t.per_expert) |pe| {
+        var any_min = false;
+        for (opts) |op| if (op[0].bits() >= 3 and op[1].bits() >= 4 and op[0] != .tcq3 and op[1] != .tcq3) {
+            any_min = true;
+        };
+        if (any_min) for (0..L) |li| for (0..E) |e| if (pe[li * E + e].count == 0) {
+            for (opts, 0..) |op, k| {
+                if (!(op[0].bits() >= 3 and op[1].bits() >= 4 and op[0] != .tcq3 and op[1] != .tcq3)) val[(li * E + e) * K + k] = std.math.inf(f64);
+            }
+        };
+    }
     const pick = try a.alloc(usize, N);
     defer a.free(pick);
     // the cost unit is the gcd of the option costs (tile bytes share a divisor);
@@ -311,6 +359,8 @@ pub fn allocateExpert(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget
 /// Lagrangian knapsack: price bytes at lambda, bisect lambda until the picks fit,
 /// then greedily demote the cheapest KL-per-byte losses until they do. `pick` is filled
 /// with option indices; the caller owns it.
+pub const lagrangianForTest = lagrangian;
+
 fn lagrangian(N: usize, K: usize, cost: []const usize, val: []const f64, cap_bytes: usize, pick: []usize) !void {
     var lo: f64 = 0;
     var hi: f64 = 1;
@@ -337,30 +387,11 @@ fn lagrangian(N: usize, K: usize, cost: []const usize, val: []const f64, cap_byt
         if (hi - lo <= hi * 1e-9) break;
     }
     choose(hi, N, K, cost, val, pick);
-    // repair: demote the moves with the least KL lost per byte saved until it fits
-    var over = bytesOf(pick, N, cost) -| cap_bytes;
-    while (over > 0) {
-        var best_i: usize = 0;
-        var best_k: usize = 0;
-        var best_ratio: f64 = std.math.inf(f64);
-        for (0..N) |i| {
-            const cur = pick[i];
-            for (0..K) |k| {
-                if (cost[k] >= cost[cur]) continue;
-                const saved = @as(f64, @floatFromInt(cost[cur] - cost[k]));
-                const loss = val[i * K + k] - val[i * K + cur];
-                const ratio = loss / saved;
-                if (ratio < best_ratio) {
-                    best_ratio = ratio;
-                    best_i = i;
-                    best_k = k;
-                }
-            }
-        }
-        if (best_ratio == std.math.inf(f64)) return error.NoFit;
-        over -= cost[pick[best_i]] - cost[best_k];
-        pick[best_i] = best_k;
-    }
+    // The bisection's picks at hi fit by construction (hi was grown until its
+    // picks fit, then bisected downward staying feasible), so no repair loop
+    // runs here: the old demote-until-it-fits loop could never fire and its
+    // unsigned `over -= saved` underflowed when it did (item 4).
+    std.debug.assert(bytesOf(pick, N, cost) <= cap_bytes);
     // spend any slack the bisection's discrete jump left: best KL gained per byte, repeatedly
     while (true) {
         const slack = cap_bytes - bytesOf(pick, N, cost);

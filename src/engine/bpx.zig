@@ -37,6 +37,10 @@ pub const Layer = struct {
     gu: []const XMat,
     dn: []const XMat,
     rot: ?rot.Rot = null, // inputs go in rotated (x before gate_up, h before down)
+    /// bpx.cacheable's verdict, computed once at attach (item 5: no per-token rescan).
+    /// Null only for hand-built test/bench layers, where cacheable() computes it on
+    /// the spot; attach (layerAt) always sets it.
+    cacheable_: ?bool = null,
 };
 
 /// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
@@ -66,7 +70,18 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
 /// Layer li's experts in a file's bytes (laid out as `l`), inputs rotated by `seed` if given.
 pub fn layerAt(a: std.mem.Allocator, bytes: []const u8, l: Layout, li: usize, seed: ?u64) !Layer {
     const m = try layerMats(a, l, li, bytes);
-    return .{ .gu = m[0], .dn = m[1], .rot = if (seed) |sd| try rot.Rot.init(a, sd, li, l.hidden, l.inter) else null };
+    var lay: Layer = .{ .gu = m[0], .dn = m[1], .rot = if (seed) |sd| try rot.Rot.init(a, sd, li, l.hidden, l.inter) else null };
+    lay.cacheable_ = computeCacheable(lay);
+    return lay;
+}
+
+fn computeCacheable(l: Layer) bool {
+    if (l.gu.len == 0) return false;
+    for (l.gu, l.dn) |g, d| {
+        if (g.kind != l.gu[0].kind or d.kind != l.dn[0].kind) return false;
+        if (g.kind == .q8 or d.kind == .q8 or g.kind == .tcq3 or d.kind == .tcq3) return false;
+    }
+    return true;
 }
 
 /// Layer li's matrices in `bytes` (a whole file of layout l; tcq3 reads its table from the header).
@@ -86,12 +101,7 @@ pub fn layerMats(a: std.mem.Allocator, l: Layout, li: usize, bytes: []const u8) 
 /// most 4-bit codes and the cache's kernels run one layer's formats for every expert,
 /// so a layer mixing formats between experts (or carrying q8/tcq3) stays on the CPU.
 pub fn cacheable(l: Layer) bool {
-    if (l.gu.len == 0) return false;
-    for (l.gu, l.dn) |g, d| {
-        if (g.kind != l.gu[0].kind or d.kind != l.dn[0].kind) return false;
-        if (g.kind == .q8 or d.kind == .q8 or g.kind == .tcq3 or d.kind == .tcq3) return false;
-    }
-    return true;
+    return l.cacheable_ orelse computeCacheable(l);
 }
 
 /// The widest gate_up and down formats (bits) of the model's cacheable layers: the VRAM

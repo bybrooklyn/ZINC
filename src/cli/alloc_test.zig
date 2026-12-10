@@ -53,13 +53,14 @@ test "zn alloc workflow: errors, sensitivities, plan, mixed file" {
     // resumes: nothing left to run
     try cmd(kld, &out, &(.{ "--model", dir, "--experts", p(a, dir, "base.q4zb"), "--ref", p(a, dir, "ref"), "--xsens", p(a, dir, "sens.json"), "--xsens-layers", "1-2" } ++ common));
     try testing.expect(std.mem.indexOf(u8, out.written(), "4 runs done") != null and std.mem.indexOf(u8, out.written(), "layer 1") == null);
-    // a little more than the default plan's size, spent where the predictions say
+    // below the default bp3/q4 size (the 8 GB case, item 1): with cacheable-only
+    // options the allocator demotes cold layers instead of promoting past bp3/q4
     var l: engine.bpx.Layout = .{ .layers = 5, .experts = 8, .hidden = 128, .inter = 128 };
-    const budget = l.fileBytes() + 6 * engine.xalloc.unitBytes(l); // e.g. one layer to q4/q8
+    const budget = l.fileBytes() - 6 * engine.xalloc.unitBytes(l);
     const gib = try std.fmt.allocPrint(a, "{d:.12}", .{@as(f64, @floatFromInt(budget)) / (1 << 30)});
     try cmd(alloc, &out, &.{ "--errors", p(a, dir, "errs.json"), "--sens", p(a, dir, "sens.json"), "--budget-gib", gib, "--out", p(a, dir, "plan.json") });
     try testing.expect(std.mem.indexOf(u8, out.written(), "predicted KL") != null);
-    const plan = try engine.xalloc.parsePlan(a, try tmp.dir.readFileAlloc(io, "plan.json", a, .limited(1 << 16)), 5);
+    const plan = try engine.xalloc.parsePlan(a, try tmp.dir.readFileAlloc(io, "plan.json", a, .limited(1 << 16)), 5, 8);
     l.plan = plan;
     try testing.expect(l.fileBytes() <= budget);
     try testing.expect(!plan.legacy(5));
@@ -67,7 +68,7 @@ test "zn alloc workflow: errors, sensitivities, plan, mixed file" {
     try testing.expect(std.mem.indexOf(u8, out.written(), "proxy units") != null);
     try cmd(quant, &out, &(.{ "--gptq", "--bitplane", "--model", dir, "--text", p(a, dir, "calib.txt"), "--alloc", p(a, dir, "plan.json"), "--out", p(a, dir, "mixed.q4zb"), "--tokens", "512", "--min-tokens", "4" } ++ common));
     try cmd(kld, &out, &(.{ "--model", dir, "--experts", p(a, dir, "mixed.q4zb"), "--ref", p(a, dir, "ref") } ++ common));
-    try testing.expect(std.mem.indexOf(u8, out.written(), "per-layer formats") != null or std.mem.indexOf(u8, out.written(), "gate_up 3-bit, down 4-bit") != null or std.mem.indexOf(u8, out.written(), "mixed formats") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "per-layer formats") != null);
 }
 
 test "zn alloc refuses a bad budget and an error table with no layout, saying why" {

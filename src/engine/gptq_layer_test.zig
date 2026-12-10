@@ -640,6 +640,107 @@ fn wideModel(a: std.mem.Allocator) !struct { ck: mz.Checkpoint, model: mz.Model 
     return .{ .ck = ck, .model = m };
 }
 
+test "error table counts are routed counts before capTo (item 6)" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var w = try wideModel(al);
+    defer w.model.deinit();
+    defer w.ck.deinit();
+    const model = &w.model;
+    const L = model.layers.len;
+    const E = model.cfg.num_experts;
+    var prng = std.Random.DefaultPrng.init(9);
+    const ids = try al.alloc(u32, 512);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var st = try mz.State.init(gpa, model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    var t: @import("xerr.zig").Table = .{ .layers = L, .experts = E, .hidden = model.cfg.hidden_size, .inter = model.cfg.moe_inter, .rotated = false, .samples = 2, .per_expert = try al.alloc(@import("xerr.zig").PerExpert, L * E), .rows = try al.alloc(@import("xerr.zig").Row, L) };
+    const l = bpx.Layout.forModel(model);
+    var dead: xwrite.MemSink = .{ .bytes = &.{} };
+    _ = try gl.fill(gpa, null, model, &st, ids, .{ .window = 256, .chunk = 100, .cap = 1, .errors = &t, .err_samples = 2, .write = false }, .{ .bpx = l }, &dead, null);
+    var total: usize = 0;
+    var over_cap: usize = 0;
+    for (t.per_expert.?) |pe| {
+        total += pe.count;
+        if (pe.count > 1) over_cap += 1;
+    }
+    // with cap=1 the stored rows hold 1 token/expert, but the counts are traffic:
+    // some expert routed more than once in 512 tokens x top_k, in some layer
+    try testing.expect(total > @as(usize, L) * E); // > 1 per (layer,expert) on average is wrong; total routed >> kept
+    try testing.expect(over_cap > 0);
+}
+
+test "streamed per-expert plan quantizes each expert on its own grid; header+table from every path; seed hashes per-expert kinds (item 3)" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var w = try wideModel(al);
+    defer w.model.deinit();
+    defer w.ck.deinit();
+    const model = &w.model;
+    const L = model.layers.len;
+    const E = model.cfg.num_experts;
+    var lay = bpx.Layout.forModel(model);
+    const gu_e = try al.alloc(bpx.Kind, L * E);
+    const dn_e = try al.alloc(bpx.Kind, L * E);
+    for (0..L) |li| {
+        for (0..E) |e| {
+            gu_e[li * E + e] = if (e % 2 == 0) .bp2 else .q4;
+            dn_e[li * E + e] = if (e % 2 == 0) .bp3 else .q4;
+            if (e == 0) {
+                lay.plan.gu[li] = gu_e[li * E + e];
+                lay.plan.dn[li] = dn_e[li * E + e];
+            }
+        }
+    }
+    lay.plan.gu_e = gu_e;
+    lay.plan.dn_e = dn_e;
+    var prng = std.Random.DefaultPrng.init(77);
+    const ids = try al.alloc(u32, 512);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var st = try mz.State.init(a, model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try al.dupe(u8, dirbuf[0..try tmp.dir.realPath(testing.io, &dirbuf)]);
+    const o_str: gl.Options = .{ .window = 256, .chunk = 100, .min_tokens = 4, .stream_dir = try std.fmt.allocPrint(al, "{s}/s", .{dir}) };
+    const bytes = try al.alignedAlloc(u8, .@"64", lay.fileBytes());
+    @memset(bytes, 0);
+    var sink: xwrite.MemSink = .{ .bytes = bytes };
+    _ = try gl.fill(a, null, model, &st, ids, o_str, .{ .bpx = lay }, &sink, null);
+    const h = std.mem.bytesToValue(bpx.Header, bytes[0..@sizeOf(bpx.Header)]);
+    try testing.expectEqual(@as(u32, 4), h.version);
+    try bpx.attach(model, bytes);
+    for (model.layers, 0..) |layer, li| {
+        for (0..E) |e| {
+            try testing.expectEqual(gu_e[li * E + e], layer.moe.bp.?.gu[e].kind);
+            try testing.expectEqual(dn_e[li * E + e], layer.moe.bp.?.dn[e].kind);
+        }
+    }
+    // header() emits header + padded kind table identically on every path, and
+    // two plans differing only in a non-zero expert's kind hash differently
+    var hb1: [gl.header_max]u8 = undefined;
+    var hb2: [gl.header_max]u8 = undefined;
+    const head1 = gl.header(.{}, .{ .bpx = lay }, xfile.fingerprint(model), &hb1);
+    try testing.expectEqualSlices(u8, bytes[0..head1.len], head1);
+    try testing.expectEqual(@as(usize, 4096), lay.kindTableBytes());
+    var lay2 = lay;
+    const gu2 = try al.dupe(bpx.Kind, gu_e);
+    gu2[1] = .bp3;
+    lay2.plan.gu_e = gu2;
+    const head2 = gl.header(.{}, .{ .bpx = lay2 }, xfile.fingerprint(model), &hb2);
+    try testing.expect(!std.mem.eql(u8, head1, head2));
+    const s1 = gl.ckptSeedForTest(model, ids, .{}, .{ .bpx = lay });
+    const s2 = gl.ckptSeedForTest(model, ids, .{}, .{ .bpx = lay2 });
+    try testing.expect(s1 != s2);
+}
+
 test "end-to-end: fill vs fillStreamed with --rotate, multi-row chunks, unaligned feeds, avg on" {
     const a = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);

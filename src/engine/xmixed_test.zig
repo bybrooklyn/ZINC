@@ -205,9 +205,11 @@ test "per-expert plan: v4 round-trip, mixed GPTQ file with tcq3 experts, hot exp
     const dn_e = try a.alloc(bpx.Kind, L * E);
     const gu_cycle = [_]bpx.Kind{ .bp3, .bp2, .tcq3, .q4 };
     const dn_cycle = [_]bpx.Kind{ .q4, .bp3, .q8, .bp2 };
-    for (0..L) |li| for (0..E) |e| {
-        gu_e[li * E + e] = gu_cycle[e % 4];
-        dn_e[li * E + e] = dn_cycle[e % 4];
+    for (0..L) |li| {
+        for (0..E) |e| {
+            gu_e[li * E + e] = gu_cycle[e % 4];
+            dn_e[li * E + e] = dn_cycle[e % 4];
+        }
     }
     plan.gu_e = gu_e;
     plan.dn_e = dn_e;
@@ -236,7 +238,8 @@ test "per-expert plan: v4 round-trip, mixed GPTQ file with tcq3 experts, hot exp
             try testing.expectEqual(gu_e[li * E + e], layer.moe.bp.?.gu[e].kind);
             try testing.expectEqual(dn_e[li * E + e], layer.moe.bp.?.dn[e].kind);
         }
-        try testing.expect(!layer.moe.bp.?.cacheable);
+        try testing.expect(!bpx.cacheable(layer.moe.bp.?));
+        try testing.expect(layer.moe.bp.?.cacheable_ != null and layer.moe.bp.?.cacheable_.? == false);
     }
     const one = try f.logits(false, false);
     const all = try f.logits(true, false);

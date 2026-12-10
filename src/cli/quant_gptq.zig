@@ -225,7 +225,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     const c = &model.cfg;
     var lay = engine.bpx.Layout.forModel(&model);
-    if (alloc) |spec| lay.plan = load.plan(io, arena, spec, lay.layers, out) catch return fail(out);
+    if (alloc) |spec| lay.plan = load.plan(io, arena, spec, lay.layers, lay.experts, out) catch return fail(out);
     const target: gl.Target = if (bitplane) .{ .bpx = lay } else .{ .xfile = engine.xfile.Layout.forModel(&model, gu.?, dn.?) };
     const bytes = switch (target) {
         .bpx => |l| blk: {

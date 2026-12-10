@@ -7,12 +7,14 @@ const Kind = engine.bpx.Kind;
 
 const usage =
     \\usage: zn alloc --errors JSON --budget-gib X [--sens JSON | --base-kl X] [--out PLAN]
-    \\                [--gate-up bp2,bp3,tcq3,q4] [--down bp3,q4,q8] [--any-order] [--per-expert]
+    \\                [--gate-up bp2,bp3,q4] [--down bp3,q4,q8] [--any-order] [--per-expert]
     \\  --errors from `zn quant --gptq --bitplane --errors`, --sens from `zn kld --xsens`.
     \\  Without --sens one sensitivity for all (proxy-only); --base-kl (the KL of the
-    \\  gate_up bp3 / down q4 file) puts predictions in KL. Down gets at least as many bits
-    \\  as gate_up unless --any-order. --per-expert: one format pair per (layer, expert),
-    \\  priced by its measured error and routed-token share (needs them in the table).
+    \\  gate_up bp3 / down q4 file) puts predictions in KL. Down gets more bits than
+    \\  gate_up unless --any-order. Per-layer plans only offer cacheable formats
+    \\  (bp2/bp3/q4, no q8/tcq3) so slots a layer never shrinks. --per-expert (PARKED,
+    \\  CPU-only: such layers are never VRAM-cacheable): one format pair per
+    \\  (layer, expert), priced by measured error and routed-token share.
     \\  Writes the plan for `zn quant ... --alloc PLAN`.
     \\
 ;
@@ -41,8 +43,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             base_kl = std.fmt.parseFloat(f64, v) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--gate-up")) {
             o.gate_up = kinds(arena, v) catch return bad(out);
+            o.cacheable_only = false; // explicit formats (item 2: tcq3 only here)
+            if (o.per_expert) o.cacheable_only = true;
         } else if (std.mem.eql(u8, a, "--down")) {
             o.down = kinds(arena, v) catch return bad(out);
+            o.cacheable_only = false;
         } else return bad(out);
     }
     if (errors == null or budget == null or (sens_path != null and base_kl != null)) return bad(out);
@@ -74,17 +79,42 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.writeAll("zn alloc: --per-expert needs routed-token counts in the error table (re-run zn quant --gptq --bitplane --errors)\n");
         return fail(out);
     }
-    // a uniform plan's file at the same budget is the baseline the gain is quoted against
-    const base_plan: engine.bpx.Plan = .uniform(.bp3, .q4);
-    const kl_base = pred.total(&base_plan);
+    if (o.per_expert) try out.writeAll("zn alloc: --per-expert is parked behind this flag (CPU-only: such layers are never VRAM-cacheable)\n");
+    // the gain is quoted at the SAME budget (item 8): the best uniform pair
+    // whose file fits this budget, not a fixed bp3/q4 baseline of another size.
     const bytes: usize = @intFromFloat(budget.? * (1 << 30));
-    l.plan = xa.allocate(arena, &pred, l, bytes, o) catch |e| {
+    // widest slot the plan may force (item 1): the widest cacheable formats in
+    // the options (bp3/q4 slots at 4 bits); never wider than that.
+    const slot_bits: [2]u8 = blk: {
+        var b: [2]u8 = .{ 3, 4 };
+        for (o.gate_up) |g| if (g != .q8 and g != .tcq3) {
+            b[0] = @max(b[0], g.bits());
+        };
+        for (o.down) |d| if (d != .q8 and d != .tcq3) {
+            b[1] = @max(b[1], d.bits());
+        };
+        break :blk b;
+    };
+    l.plan = xa.allocateSlot(arena, &pred, l, bytes, o, slot_bits) catch |e| {
         try out.print("zn alloc: no plan fits {d:.2} GiB ({s})\n", .{ budget.?, @errorName(e) });
         return fail(out);
     };
+    var best_uni: engine.bpx.Plan = .uniform(.bp3, .q4);
+    var best_uni_kl = std.math.inf(f64);
+    for (Kind.all) |g| for (Kind.all) |d| {
+        var lay = l;
+        lay.plan = .uniform(g, d);
+        if (lay.fileBytes() > bytes) continue;
+        const k = if (o.per_expert) pred.totalE(&lay.plan, l.layers, l.experts) else pred.total(&lay.plan);
+        if (k < best_uni_kl) {
+            best_uni_kl = k;
+            best_uni = lay.plan;
+        }
+    };
+    const base_plan = best_uni;
     // --per-expert on a table written before per-expert rows existed was refused above
     const kl = if (o.per_expert) pred.totalE(&l.plan, l.layers, l.experts) else pred.total(&l.plan);
-    const kl_uni = if (o.per_expert) pred.totalE(&base_plan, l.layers, l.experts) else kl_base;
+    const kl_uni = best_uni_kl;
     const unit = if (pred.calibrated) "KL" else "summed relative error (no sensitivities: proxy units)";
     try out.writeAll("layer  gate_up  down   predicted\n");
     var n: [2][Kind.measured.len]usize = @splat(@splat(0));
@@ -105,7 +135,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try out.writeAll(if (o.per_expert) "experts per format:" else "layers per format:");
     for (Kind.measured, 0..) |k, f| try out.print(" {s} {d}/{d}", .{ @tagName(k), n[0][f], n[1][f] });
     const bpw = @as(f64, @floatFromInt(l.fileBytes() * 8)) / @as(f64, @floatFromInt(3 * l.layers * l.experts * l.inter * l.hidden));
-    try out.print(" (gate_up/down)\n{d:.3} GiB, {d:.3} bits a weight; predicted {s}: {e:.4} (uniform bp3/q4: {e:.4}, gain {d:.1}%)\n", .{ @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), bpw, unit, kl, kl_uni, if (kl_uni > 0) 100 * (1 - kl / kl_uni) else 0 });
+    try out.print(" (gate_up/down)\n{d:.3} GiB, {d:.3} bits a weight; predicted {s}: {e:.4} (best uniform {s}/{s} at the same budget: {e:.4}, gain {d:.1}%)\n", .{ @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), bpw, unit, kl, @tagName(base_plan.gu[0]), @tagName(base_plan.dn[0]), kl_uni, if (kl_uni > 0 and std.math.isFinite(kl_uni)) 100 * (1 - kl / kl_uni) else 0 });
     if (plan_path) |p| {
         var pf: xa.PlanFile = .{ .gate_up = l.plan.gu[0..l.layers], .down = l.plan.dn[0..l.layers], .bytes = l.fileBytes(), .predicted_kl = if (pred.calibrated) kl else null };
         if (o.per_expert) {

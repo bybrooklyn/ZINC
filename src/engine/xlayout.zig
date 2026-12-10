@@ -193,12 +193,29 @@ pub const Layout = struct {
         for (0..l.layers) |li| m = @max(m, l.layerBytes(li));
         return m;
     }
-    /// Version 4's per-expert kind table, between the header and layer 0.
+    /// Version 4's per-expert kind table, between the header and layer 0, padded to 4 KiB
+    /// (item 8: a whole page, so layer 0 stays 4 KiB-aligned however many experts).
     pub fn kindTableBytes(l: Layout) usize {
-        return if (l.plan.perExpert()) l.layers * l.experts * 2 else 0;
+        if (!l.plan.perExpert()) return 0;
+        const n = l.layers * l.experts * 2;
+        return (n + 4095) / 4096 * 4096;
     }
     pub fn layerOffset(l: Layout, li: usize) usize {
         var at: usize = @sizeOf(Header) + l.kindTableBytes();
+        if (!l.plan.perExpert()) {
+            // O(1) when every layer has the same stride (uniform plan, the
+            // common case); mixed per-layer plans still sum the prefix.
+            var uni = true;
+            if (li > 1) {
+                for (1..li) |k| {
+                    if (l.plan.gu[k] != l.plan.gu[0] or l.plan.dn[k] != l.plan.dn[0]) {
+                        uni = false;
+                        break;
+                    }
+                }
+            }
+            if (uni) return at + li * l.layerBytes(0);
+        }
         for (0..li) |k| at += l.layerBytes(k);
         return at;
     }
@@ -206,6 +223,7 @@ pub const Layout = struct {
         return l.layerOffset(l.layers);
     }
     fn tilesBefore(l: Layout, li: usize, e: usize, down: bool) usize {
+        if (!l.plan.perExpert()) return e * (if (down) l.dnExp(li, 0) else l.guExp(li, 0));
         var n: usize = 0;
         for (0..e) |k| n += if (down) l.dnExp(li, k) else l.guExp(li, k);
         return n;
