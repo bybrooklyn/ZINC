@@ -10,7 +10,7 @@ const preflight = @import("../preflight.zig");
 /// (and the release key is in zir/sign.zig); until then `zn pull` with no repository and
 /// `zn setup` keep to the raw checkpoint. The staging name waits for the owner's rename
 /// decision: bybrooklyn/<name>-Qwen4-35B-A3B, published --private first (docs/23).
-pub const official_repo = "";
+pub const official_repo = "Zinc-Inference-Runtime/Zinc-Qwen4-35B-A3B";
 
 /// A package variant offered for publication (docs/23, "Published variants"). `bytes`
 /// and `min_ram_gib` are modelled from the checkpoint headers and the measured macpkg
