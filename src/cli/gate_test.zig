@@ -8,6 +8,31 @@ const kld = @import("kld.zig");
 const gate = @import("gate.zig");
 const check = gate.check;
 
+test "long gate texts are held out from calib.txt (no shared 200-char window)" {
+    const t = testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const calib = cwd.readFileAlloc(io, "src/cli/calib.txt", a, .limited(4 << 20)) catch return error.SkipZigTest;
+    // long: --tokens 16384 needs ~57KB at ~3.5 chars/token; longneedle: 32768 needs ~115KB.
+    const want = [_]struct { path: []const u8, min: usize }{ .{ .path = "tools/gate/long.txt", .min = 57_000 }, .{ .path = "tools/gate/longneedle.txt", .min = 115_000 } };
+    for (want) |w| {
+        const text = cwd.readFileAlloc(io, w.path, a, .limited(1 << 20)) catch return error.SkipZigTest;
+        try t.expect(text.len >= w.min);
+        try t.expect(std.mem.startsWith(u8, text, "# Held-out"));
+        try t.expect(std.mem.indexOf(u8, text, "Project Gutenberg") != null);
+        // body only (past the header lines): no 200-char window may appear in calib.txt
+        const body = std.mem.indexOf(u8, text, "\n\n") orelse continue;
+        const b = text[body + 2 ..];
+        var i: usize = 0;
+        while (i + 200 <= b.len) : (i += 1) {
+            try t.expect(std.mem.indexOf(u8, calib, b[i .. i + 200]) == null);
+        }
+    }
+}
+
 const Tiny = struct {
     bytes: []align(64) u8,
     ckpt: engine.Checkpoint,
