@@ -242,7 +242,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     // RAM: streams, the layer's routed inputs and activations, its output, 8 expert workers
     const ram = n * c.hidden_size * c.hc_count * 4 + n * (c.top_k * (c.hidden_size + c.moe_inter) + c.hidden_size) * 4;
-    const use_stream = stream_on and probe == null and errors == null and !o.gptaq and !gl.whole(o);
+    // a --layers chunk keeps the in-memory walk: the streamed one writes every layer and the header
+    const use_stream = stream_on and o.layers == null and probe == null and errors == null and !o.gptaq and !gl.whole(o);
     if (use_stream) {
         const sdir = stream_dir_arg orelse blk: {
             const d = try std.fmt.allocPrint(arena, "{s}.gptq-stream", .{path.?});

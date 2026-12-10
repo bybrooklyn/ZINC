@@ -182,6 +182,10 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     const hs = @sizeOf(xfile.Header);
     try testing.expect(std.mem.allEqual(u8, gc[0..hs], 0));
     try testing.expectError(error.BadExpertsFile, xfile.attach(&model, gc));
+    // a chunk with a stream dir set still writes no header (it keeps the in-memory walk)
+    var s5b: xwrite.MemSink = .{ .bytes = gc };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 0, 2 }, .stream_dir = "/nonexistent/zinc-stream" }, .{ .xfile = l }, &s5b, null);
+    try testing.expect(std.mem.allEqual(u8, gc[0..hs], 0));
     var s6: xwrite.MemSink = .{ .bytes = gc };
     _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 2, c.numLayers() } }, .{ .xfile = l }, &s6, null);
     try testing.expectError(error.BadExpertsFile, xfile.attach(&model, gc)); // every layer is in, the header is not

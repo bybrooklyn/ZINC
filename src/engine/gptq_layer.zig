@@ -870,12 +870,12 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 /// Walk ids through the model (teacher-forced) and write every layer's GPTQ experts to
 /// sink (`put(offset, bytes)`), then the header: only a run without `layers`, which writes
 /// the whole file. st must run bf16 experts.
-/// With `stream_dir` (GPTQ, no gptaq/whole/tcq3/errors): Hessians stream in 256-row
-/// flushes and the walk streams spill to disk past 65536 tokens, so peak RAM does not
-/// grow with the token count; each finished layer is checkpointed under stream_dir
-/// and a rerun resumes after the last one.
+/// With `stream_dir` (GPTQ, no gptaq/whole/tcq3/errors, no `layers`): Hessians stream in
+/// 256-row flushes and the walk streams spill to disk past 65536 tokens, so peak RAM does
+/// not grow with the token count; each finished layer is checkpointed under stream_dir
+/// and a rerun resumes after the last one. A `layers` chunk runs the in-memory walk.
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
-    const streamed = o.stream_dir != null and o.write and o.errors == null and !whole(o) and !o.gptaq;
+    const streamed = o.stream_dir != null and o.layers == null and o.write and o.errors == null and !whole(o) and !o.gptaq;
     if (streamed and target == .bpx and target.bpx.plan.trellis(m.cfg.numLayers())) return error.TcqNeedsCollector;
     if (streamed) return fillStreamed(gpa, pool, m, st, ids, o, target, sink, log);
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
