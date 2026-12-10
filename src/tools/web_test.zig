@@ -1,5 +1,6 @@
 //! web.get against the loopback fake server: redirects, the size cap, the deadline, the guard.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const web = @import("web.zig");
 const Server = @import("fake_server.zig").Server;
@@ -50,7 +51,7 @@ test "get follows redirects, caps the size, gives up on a server that never answ
 }
 
 fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }

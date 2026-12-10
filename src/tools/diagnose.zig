@@ -40,6 +40,7 @@
 //! without changing the hook above.
 
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const sandbox = @import("sandbox.zig");
 
@@ -216,9 +217,9 @@ fn realRun(_: ?*anyopaque, a: std.mem.Allocator, io: std.Io, argv: []const []con
     var err: std.ArrayList(u8) = .empty;
     var truncated = false;
     var timed_out = false;
-    var fds = [2]std.c.pollfd{
-        .{ .fd = child.stdout.?.handle, .events = std.c.POLL.IN, .revents = 0 },
-        .{ .fd = child.stderr.?.handle, .events = std.c.POLL.IN, .revents = 0 },
+    var fds = [2]libc.pollfd{
+        .{ .fd = child.stdout.?.handle, .events = libc.POLL.IN, .revents = 0 },
+        .{ .fd = child.stderr.?.handle, .events = libc.POLL.IN, .revents = 0 },
     };
     var buf: [65536]u8 = undefined;
     while (fds[0].fd >= 0 or fds[1].fd >= 0) {
@@ -227,10 +228,10 @@ fn realRun(_: ?*anyopaque, a: std.mem.Allocator, io: std.Io, argv: []const []con
             timed_out = true;
             break;
         }
-        if (std.c.poll(&fds, fds.len, @intCast(@min(left, 50))) < 0) continue;
+        if (libc.poll(&fds, fds.len, @intCast(@min(left, 50))) < 0) continue;
         for (&fds, [2]*std.ArrayList(u8){ &out, &err }) |*p, list| {
             if (p.fd < 0 or p.revents == 0) continue;
-            const n = std.c.read(p.fd, &buf, buf.len);
+            const n = libc.read(p.fd, &buf, buf.len);
             if (n <= 0) {
                 p.fd = -1;
                 continue;
@@ -291,24 +292,24 @@ fn nowMs(io: std.Io) i64 {
 /// poll elsewhere), without reaping it — `child.wait` still owns the reap, so a
 /// WNOHANG reap here must never be redone by `wait`. Returns true when the exit
 /// cannot be observed (no mechanism) or the budget is already spent.
-fn childExitedWithin(pid: std.c.pid_t, left_ms: i64) bool {
+fn childExitedWithin(pid: libc.pid_t, left_ms: i64) bool {
     if (left_ms <= 0) return false;
     if (builtin.os.tag == .linux) {
         const rc = std.os.linux.pidfd_open(pid, 0);
         if (std.os.linux.errno(rc) != .SUCCESS) return true;
         const fd: i32 = @intCast(rc);
-        defer _ = std.c.close(fd);
-        var p = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-        return std.c.poll(&p, 1, @intCast(@min(left_ms, 2_147_483_647))) > 0;
+        defer _ = libc.close(fd);
+        var p = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+        return libc.poll(&p, 1, @intCast(@min(left_ms, 2_147_483_647))) > 0;
     }
     if (builtin.os.tag == .macos or builtin.os.tag == .ios) {
-        const kq = std.c.kqueue();
+        const kq = libc.kqueue();
         if (kq < 0) return true;
-        defer _ = std.c.close(kq);
-        const ch = [1]std.c.Kevent{.{ .ident = @intCast(pid), .filter = std.c.EVFILT.PROC, .flags = std.c.EV.ADD | std.c.EV.ONESHOT, .fflags = std.c.NOTE.EXIT, .data = 0, .udata = 0 }};
-        var ev: [1]std.c.Kevent = undefined;
-        const ts: std.c.timespec = .{ .sec = @intCast(@divFloor(left_ms, 1000)), .nsec = @intCast(@mod(left_ms, 1000) * std.time.ns_per_ms) };
-        return std.c.kevent(kq, &ch, 1, &ev, 1, &ts) == 1;
+        defer _ = libc.close(kq);
+        const ch = [1]libc.Kevent{.{ .ident = @intCast(pid), .filter = libc.EVFILT.PROC, .flags = libc.EV.ADD | libc.EV.ONESHOT, .fflags = libc.NOTE.EXIT, .data = 0, .udata = 0 }};
+        var ev: [1]libc.Kevent = undefined;
+        const ts: libc.timespec = .{ .sec = @intCast(@divFloor(left_ms, 1000)), .nsec = @intCast(@mod(left_ms, 1000) * std.time.ns_per_ms) };
+        return libc.kevent(kq, &ch, 1, &ev, 1, &ts) == 1;
     }
     return true;
 }
@@ -316,7 +317,7 @@ fn childExitedWithin(pid: std.c.pid_t, left_ms: i64) bool {
 /// SIGKILL the child's whole process group (it leads its own group, pgid 0), so
 /// grandchildren a checker spawned die with it. Falls back to killing the child.
 fn killTree(child: *std.process.Child, io: std.Io) void {
-    if (child.id) |pid| _ = std.c.kill(-pid, std.c.SIG.KILL);
+    if (child.id) |pid| _ = libc.kill(-pid, libc.SIG.KILL);
     child.kill(io); // terminates the direct child and reaps it; group already signalled
 }
 
@@ -476,7 +477,7 @@ pub fn plan(a: std.mem.Allocator, io: std.Io, path: []const u8, project_root: []
             for ([_][]const u8{ "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/localtime", "/etc/alternatives" }) |d| {
                 if (std.mem.eql(u8, d, "/bin") or std.mem.eql(u8, d, "/lib") or std.mem.eql(u8, d, "/lib64")) {
                     var linkbuf: [256]u8 = undefined;
-                    const n = std.c.readlink((a.dupeSentinel(u8, d, 0) catch return null).ptr, &linkbuf, linkbuf.len);
+                    const n = libc.readlink((a.dupeSentinel(u8, d, 0) catch return null).ptr, &linkbuf, linkbuf.len);
                     if (n > 0) {
                         argv.appendSlice(a, &.{ "--symlink", a.dupe(u8, linkbuf[0..@intCast(n)]) catch return null, d }) catch return null;
                     } else {
@@ -837,7 +838,7 @@ pub const Hook = struct {
 
 /// `ZINC_DIAG=0` turns diagnostics off entirely (both snapshot and finish).
 pub fn diagDisabled() bool {
-    if (std.c.getenv("ZINC_DIAG")) |v| return std.mem.eql(u8, std.mem.span(v), "0");
+    if (libc.getenv("ZINC_DIAG")) |v| return std.mem.eql(u8, std.mem.span(v), "0");
     return false;
 }
 

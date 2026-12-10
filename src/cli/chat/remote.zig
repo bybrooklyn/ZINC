@@ -80,14 +80,16 @@ pub const Remote = struct {
         try w.print("{{\"stream\":true,{s}\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.answer() + think });
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
         // send only the sampling fields the user set (given bits): per-turn defaults are the server's
-        { const p = r.params;
-          if (p.given & sampler.SampleParams.given_temperature != 0) try w.print("\"temperature\":{d},", .{p.temperature});
-          if (p.given & sampler.SampleParams.given_top_p != 0) try w.print("\"top_p\":{d},", .{p.top_p});
-          if (p.given & sampler.SampleParams.given_top_k != 0) try w.print("\"top_k\":{d},", .{p.top_k});
-          if (p.given & sampler.SampleParams.given_min_p != 0) try w.print("\"min_p\":{d},", .{p.min_p});
-          if (p.given & sampler.SampleParams.given_presence != 0) try w.print("\"presence_penalty\":{d},", .{p.presence_penalty});
-          if (p.given & sampler.SampleParams.given_frequency != 0) try w.print("\"frequency_penalty\":{d},", .{p.frequency_penalty});
-          if (p.given & sampler.SampleParams.given_repetition != 0) try w.print("\"repetition_penalty\":{d},", .{p.repetition_penalty}); }
+        {
+            const p = r.params;
+            if (p.given & sampler.SampleParams.given_temperature != 0) try w.print("\"temperature\":{d},", .{p.temperature});
+            if (p.given & sampler.SampleParams.given_top_p != 0) try w.print("\"top_p\":{d},", .{p.top_p});
+            if (p.given & sampler.SampleParams.given_top_k != 0) try w.print("\"top_k\":{d},", .{p.top_k});
+            if (p.given & sampler.SampleParams.given_min_p != 0) try w.print("\"min_p\":{d},", .{p.min_p});
+            if (p.given & sampler.SampleParams.given_presence != 0) try w.print("\"presence_penalty\":{d},", .{p.presence_penalty});
+            if (p.given & sampler.SampleParams.given_frequency != 0) try w.print("\"frequency_penalty\":{d},", .{p.frequency_penalty});
+            if (p.given & sampler.SampleParams.given_repetition != 0) try w.print("\"repetition_penalty\":{d},", .{p.repetition_penalty});
+        }
 
         try w.writeAll(std.mem.trimStart(u8, c[1..], " \n"));
         return out.toOwnedSlice();
@@ -134,10 +136,10 @@ pub const Remote = struct {
         const a = arena_state.allocator();
         const payload = try std.fmt.allocPrint(a, "{{\"conversation\":\"{s}\",\"id\":\"{s}\",\"decision\":\"{s}\"}}", .{ conv, id, decision });
         const fd = hc.connect(r.port, 10) orelse return error.Server;
-        defer _ = std.c.close(fd);
+        defer _ = libc.close(fd);
         try hc.send(a, fd, "POST", r.port, "/zinc/tools/approve", r.key, payload);
         var buf: [512]u8 = undefined;
-        const n = std.c.read(fd, &buf, buf.len);
+        const n = libc.read(fd, &buf, buf.len);
         if (n < 12 or hc.status(buf[0..@intCast(n)]) != 200) return error.Server;
     }
 };
@@ -328,12 +330,12 @@ test "the request carries the settings and the conversation" {
 
 test "a stream that drops before [DONE] is an error" {
     const gpa = std.testing.allocator;
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[0]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[0]);
     const sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
-    try std.testing.expectEqual(@as(isize, sse.len), std.c.write(fds[1], sse, sse.len));
-    _ = std.c.close(fds[1]);
+    try std.testing.expectEqual(@as(isize, sse.len), libc.write(fds[1], sse, sse.len));
+    _ = libc.close(fds[1]);
     const T = struct {
         fn no(_: *anyopaque) bool {
             return false;

@@ -2134,7 +2134,7 @@ fn listenOn(host: [4]u8, port: u16) !libc.fd_t {
     _ = libc.setsockopt(sock, libc.SOL.SOCKET, libc.SO.REUSEADDR, &one, @sizeOf(c_int));
     var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(host) };
     if (libc.bind(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) < 0) {
-        return if (libc._errno().* == @intFromEnum(libc.E.ADDRINUSE)) error.AddressInUse else error.BindFailed;
+        return if (libc._errno().* == @backingInt(libc.E.ADDRINUSE)) error.AddressInUse else error.BindFailed;
     }
     if (libc.listen(sock, 32) < 0) return error.ListenFailed;
     return sock;

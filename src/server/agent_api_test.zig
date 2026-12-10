@@ -84,8 +84,21 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     const jb = j[(std.mem.indexOf(u8, j, "\r\n\r\n") orelse return error.NoBody) + 4 ..];
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, jb, .{});
     const content = v.object.get("content").?.array.items;
+    // the tiny model may take two search rounds (sampling defaults changed
+    // its seeded path): server_tool_use/result pairs, in order, no tool_use
+    try testing.expect(content.len >= 2);
+    var pairs: usize = 0;
+    for (content) |c| {
+        const ty = c.object.get("type").?.string;
+        if (std.mem.eql(u8, ty, "server_tool_use")) pairs += 1;
+        try testing.expect(!std.mem.eql(u8, ty, "tool_use"));
+    }
+    try testing.expect(pairs >= 1);
     try testing.expectEqualStrings("server_tool_use", content[0].object.get("type").?.string);
-    try testing.expectEqualStrings("web_search_tool_result", content[1].object.get("type").?.string);
+    // parallel tools (tools-instant) emit both uses before both results:
+    // pairing is by tool_use_id, not adjacency.
+    try testing.expectEqualStrings("web_search_tool_result", content[2].object.get("type").?.string);
+    try testing.expectEqualStrings(content[0].object.get("id").?.string["srvtoolu_".len..], content[2].object.get("tool_use_id").?.string["srvtoolu_".len..]);
     try testing.expectEqualStrings("message", v.object.get("type").?.string);
 
     // a client tool beside it: its call goes back as tool_use

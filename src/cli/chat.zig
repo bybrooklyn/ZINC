@@ -437,7 +437,7 @@ const Ctx = struct {
     fn loadInstructions(x: Ctx, c: *repl.Chat) !void {
         const cwd = x.o.cwd orelse blk: {
             var buf: [4096]u8 = undefined;
-            _ = std.c.getcwd(&buf, buf.len) orelse return;
+            _ = libc.getcwd(&buf, buf.len) orelse return;
             break :blk try x.arena.dupe(u8, std.mem.sliceTo(&buf, 0));
         };
         const got = try instructions_zig.load(x.arena, x.io, x.home, cwd);
@@ -527,7 +527,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     {
         const cwd = x.o.cwd orelse blk: {
             var buf: [4096]u8 = undefined;
-            _ = std.c.getcwd(&buf, buf.len) orelse break :blk x.home;
+            _ = libc.getcwd(&buf, buf.len) orelse break :blk x.home;
             break :blk try a.dupe(u8, std.mem.sliceTo(&buf, 0));
         };
         const got = try instructions_zig.load(a, io, x.home, cwd);
@@ -604,7 +604,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
         try x.stderr.writeAll("zn chat: the server stopped answering\n");
         return 1;
     };
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     try hc.send(a, fd, "POST", t.port, path, t.key, body);
     acc.run(fd) catch |e| {
         if (deadline.expired(io)) {
@@ -650,7 +650,7 @@ const RemoteAcc = struct {
         r.arena_state.deinit();
     }
 
-    fn run(r: *RemoteAcc, fd: std.c.fd_t) !void {
+    fn run(r: *RemoteAcc, fd: libc.fd_t) !void {
         var pending: std.ArrayList(u8) = .empty;
         defer pending.deinit(r.a);
         var buf: [8192]u8 = undefined;
@@ -658,9 +658,9 @@ const RemoteAcc = struct {
         var status: u16 = 0;
         while (true) {
             if (r.deadline.expired(r.io)) return error.Timeout;
-            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-            if (std.c.poll(&pfd, 1, 100) == 0) continue;
-            const n = std.c.read(fd, &buf, buf.len);
+            var pfd = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+            if (libc.poll(&pfd, 1, 100) == 0) continue;
+            const n = libc.read(fd, &buf, buf.len);
             if (n <= 0) break;
             try pending.appendSlice(r.a, buf[0..@intCast(n)]);
             if (!head) {
@@ -669,11 +669,11 @@ const RemoteAcc = struct {
                 if (status == 401) return error.Unauthorized;
                 if (status != 200) return error.ServerRefused;
                 head = true;
-                pending.replaceRangeAssumeCapacity(0, at + 4, &.{ });
+                pending.replaceRangeAssumeCapacity(0, at + 4, &.{});
             }
             while (std.mem.indexOf(u8, pending.items, "\n\n")) |end| {
                 const done = try r.event(pending.items[0..end]);
-                pending.replaceRangeAssumeCapacity(0, end + 2, &.{ });
+                pending.replaceRangeAssumeCapacity(0, end + 2, &.{});
                 if (done) return;
             }
         }

@@ -304,7 +304,7 @@ pub const Chat = struct {
                 const r = if (c.eng == .remote) c.send("go on from exactly where you stopped") else c.reply(true);
                 r catch |err| if (err != error.ReplyFailed) return err;
             },
-.now => try c.fail("nothing is running (during a reply: Ctrl+A, or type /now and Enter)", .{}),
+            .now => try c.fail("nothing is running (during a reply: Ctrl+A, or type /now and Enter)", .{}),
             .temp => |v| {
                 k.params.temperature = v;
                 k.params.given |= sampler.SampleParams.given_temperature;

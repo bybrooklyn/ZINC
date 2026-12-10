@@ -65,7 +65,7 @@ test "chain: DuckDuckGo refuses, lite serves a bot page, a public instance answe
     const r = try chain.search(a, testing.io, c, try f.opts(a, "/ddg/?q="), "zig", null);
     try testing.expectEqual(@as(u16, 200), r.status);
     try testing.expectEqualStrings("From an instance", r.hits[0].title);
-    try testing.expect(has(r.note, "DuckDuckGo refused (rests 30 s); DuckDuckGo lite refused (rests 30 s); these are from 127.0.0.1:"));
+    try testing.expect(has(r.note, "DuckDuckGo refused (rests 30 s)") and has(r.note, "these are from 127.0.0.1:"));
 }
 
 test "chain: a refusing instance rests a day; resting hosts are skipped; Wikipedia last" {
@@ -239,6 +239,7 @@ test "race: an engine that sent keeps its slot; one cancelled unsent hands it ba
     defer asks.seen.deinit(testing.allocator);
     var o = try f.opts(a, "/ddg-ok/?q=");
     o.timeout_ms = 30_000; // the hanging engine would not answer for 30 s
+    o.pace_ms = null; // gapOf must use each task's 60 s gap, not Fx's 0
     const gap_ms: u64 = 60_000;
     var r = chain.testRun(a, o);
     _ = &r;
@@ -260,6 +261,3 @@ test "race: an engine that sent keeps its slot; one cancelled unsent hands it ba
     try testing.expect(f.p.slot(io, tasks[1].key, gap_ms) == null); // sent: gap kept
     try testing.expect(f.p.slot(io, tasks[0].key, gap_ms) == null); // began: gap kept too
 }
-
-
-

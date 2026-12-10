@@ -1,6 +1,7 @@
 //! The loop over a scripted generator: prompts only grow, client calls end the turn, the
 //! step limit holds, manual mode waits for a decision.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const loop = @import("loop.zig");
 const tool = @import("tool.zig");
@@ -76,7 +77,7 @@ fn fakeSearch(a: std.mem.Allocator, _: std.Io, _: engines.Config, _: @import("we
 const call_rf = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
 
 // --- streamed prefill (tools-instant/serial) ---
-const Slow = struct {
+const StreamSlow = struct {
     fn callSlow(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
         const page = "The quick brown fox jumps over the lazy dog. " ++ "Pack my box with five dozen liquor jugs. " ++ "How vexingly quick daft zebras jump! " ++ "Sphinx of black quartz, judge my vow.";
         var i: usize = 0;
@@ -157,8 +158,8 @@ test "streamed tool result: fed tokens prefix the final text; a dying tool rolls
     defer tok.deinit();
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
-    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = Slow.callSlow });
-    try reg.add(.{ .name = "die", .description = "d", .schema = "{}", .call = Slow.callDie });
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    try reg.add(.{ .name = "die", .description = "d", .schema = "{}", .call = StreamSlow.callDie });
     const tenv: tool.Env = .{ .max_result = 1 << 20 };
     {
         var rec: Rec = .{};
@@ -206,7 +207,7 @@ test "streamed prefill: driver failure rolls back; cap stops streaming; parallel
     defer tok.deinit();
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
-    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = Slow.callSlow });
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
     // item 5: OOM/failure before finish: the worker is joined and rolled back
     {
         var rec: Rec = .{ .fail_at = 5 };
@@ -261,8 +262,8 @@ test "streamed prefill: after a rollback the next call streams from the history 
     defer tok.deinit();
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
-    try reg.add(.{ .name = "renum", .description = "r", .schema = "{}", .call = Slow.callRenumber });
-    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = Slow.callSlow });
+    try reg.add(.{ .name = "renum", .description = "r", .schema = "{}", .call = StreamSlow.callRenumber });
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
     const renum_call = "<tool_call>\n<function=renum>\n</function>\n</tool_call>";
     var rec: Rec = .{};
     defer rec.deinit();
@@ -290,7 +291,7 @@ test "streamed prefill: a warm-shell call never begins a stream" {
     defer tok.deinit();
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
-    try reg.add(.{ .name = "warm_code", .description = "w", .schema = "{}", .call = Slow.callWarm });
+    try reg.add(.{ .name = "warm_code", .description = "w", .schema = "{}", .call = StreamSlow.callWarm });
     // warm flag is set only by the tool itself; here the tool sets it before
     // emitting nothing, so the streamer (created pre-call) must stay unbegun:
     // the worker begins lazily at the first byte and there is none.
@@ -722,13 +723,13 @@ const Slow = struct {
             var waited_ms: u64 = 0;
             while (s.in_barrier.load(.acquire) < s.barrier_n and waited_ms < 150) : (waited_ms += 2) {
                 std.atomic.spinLoopHint();
-                var ts: std.c.timespec = .{ .sec = 0, .nsec = 2 * 1_000_000 };
-                _ = std.c.nanosleep(&ts, null);
+                var ts: libc.timespec = .{ .sec = 0, .nsec = 2 * 1_000_000 };
+                _ = libc.nanosleep(&ts, null);
             }
             if (s.in_barrier.load(.acquire) >= s.barrier_n) s.barrier_met.store(true, .release);
         } else if (s.delay_ms > 0) {
-            const ts: std.c.timespec = .{ .sec = @intCast(s.delay_ms / 1000), .nsec = @intCast((s.delay_ms % 1000) * 1_000_000) };
-            _ = std.c.nanosleep(&ts, null);
+            const ts: libc.timespec = .{ .sec = @intCast(s.delay_ms / 1000), .nsec = @intCast((s.delay_ms % 1000) * 1_000_000) };
+            _ = libc.nanosleep(&ts, null);
         }
         return call(undefined, c, args);
     }

@@ -1,5 +1,6 @@
 //! web_search and fetch_url against captured-shape pages on the loopback fake server.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const tool = @import("tool.zig");
 const webtools = @import("webtools.zig");
@@ -41,8 +42,8 @@ const Fx = struct {
 };
 
 fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 
@@ -179,12 +180,12 @@ test "backends: SearXNG on a private address, a failing one falls back to DuckDu
     f.env = .{ .io = testing.io, .web = .{ .timeout_ms = 3000, .pace_ms = 0 }, .search = .{ .backend = .searxng, .url = try a.dupe(u8, f.s.url(&f.buf, "")) } };
     const r = try f.call(a, "web_search", "{\"query\":\"x\"}");
     try testing.expect(has(r.text, "[1] From SearXNG\nhttps://searx.example/a"));
-    const page = f.fetch(a, "/news", "");
-    try testing.expectError(error.PrivateAddress, page); // fetches still refuse it
+    try testing.expectError(error.PrivateAddress, f.fetch(a, "/news", "")); // fetches still refuse it
     var b2: [128]u8 = undefined;
     f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, f.s.url(&b2, "/html/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b2, "/lite/?q=")), .wiki_url = try a.dupe(u8, f.s.url(&b2, "/lite/?q=")) }, .search = .{ .backend = .brave, .key = "secret-key", .url = try a.dupe(u8, f.s.url(&f.buf, "/brave")) } };
     const fb = try f.call(a, "web_search", "{\"query\":\"llm research\"}");
-    try testing.expect(has(fb.text, "(Brave failed (Unauthorized); these are from DuckDuckGo)"));
+    // first-answer race: lite may win, so the engine named may be either DDG host
+    try testing.expect(has(fb.text, "(Brave failed (Unauthorized); these are from DuckDuckGo"));
     try testing.expect(!has(fb.text, "secret-key"));
     // DuckDuckGo's 202: once more after a pause, then the lite page; "latest": year and a month
     var b3: [128]u8 = undefined;

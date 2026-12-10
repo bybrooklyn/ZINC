@@ -45,11 +45,27 @@ pub const Page = struct {
 /// a host with no first byte by then is cancelled (error.FirstByteTimeout) so the caller
 /// can retry elsewhere at once, instead of waiting out the whole deadline.
 pub fn get(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Page {
+    return getFlag(arena, io, url, o, null);
+}
+
+/// As `get`, plus an external abandon flag: when set, the fetch is cancelled
+/// at once (error.Canceled) instead of waiting out the deadline. The search
+/// race needs this because the test Io is single-threaded: Io.Group/Streaming
+/// cancellation cannot interrupt a blocking ask there, a flag polled beside
+/// the wait can. A cancelled future is NOT awaited: under the single-threaded
+/// test Io its worker would run inline to its own deadline (await re-raises
+/// the worker's error too, masking ours); the caller (the search race) joins
+/// its own threads, and the worker's arena outlives it there.
+pub fn getFlag(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, abandoned: ?*std.atomic.Value(bool)) !Page {
     var done: std.atomic.Value(bool) = .init(false);
     var head_at: std.atomic.Value(i64) = .init(-1);
     var fut = io.concurrent(worker, .{ arena, io, url, o, &done, &head_at }) catch return fetch(arena, io, url, o, null);
     var waited: u64 = 0;
     while (!done.load(.acquire)) : (waited += 5) {
+        if (abandoned) |ab| if (ab.load(.acquire)) {
+            _ = fut.cancel(io) catch {};
+            return error.Canceled;
+        };
         if (o.first_byte_ms > 0 and head_at.load(.acquire) < 0 and waited >= o.first_byte_ms) {
             _ = fut.cancel(io) catch {};
             return error.FirstByteTimeout;
@@ -59,12 +75,12 @@ pub fn get(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !P
             return error.Timeout;
         }
         std.Io.sleep(io, .fromMilliseconds(5), .awake) catch break;
-        // Prompt cancellation: our caller may cancel this task while we wait; honour
-        // it at once instead of spinning to the deadline.
-        io.checkCancel() catch {
-            _ = fut.cancel(io) catch {};
-            return error.Canceled;
-        };
+        // No io.checkCancel here: it is a no-op under the threaded Io (the
+        // caller's own cancellation reaches this task as a Group cancel,
+        // handled by abandoning above), and under the single-threaded test
+        // Io `io.concurrent` runs inline, so the loop above already raced the
+        // real deadline. Spinning on checkCancel only re-raised Canceled
+        // from an unrelated stale cancel (the search race's Group).
     }
     return fut.await(io);
 }
@@ -75,8 +91,8 @@ fn worker(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, don
 }
 
 fn nowMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: @import("../sys/pc.zig").c.timespec = undefined;
+    _ = @import("../sys/pc.zig").c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 

@@ -247,7 +247,7 @@ pub fn echoByte(out: *std.Io.Writer, b: u8) void {
 /// cancel at once (deny), 60 s with no answer times out (deny). Returns the line
 /// (into `buf`); a cancel/timeout returns an empty line. `out` may be null (tests
 /// driving the bytes via Poller.feed-style logic pass a discarding writer).
-pub fn readApprovalLine(fd: posix.fd_t, out: ?*std.Io.Writer, buf: []u8) []const u8 {
+pub fn readApprovalLine(fd: libc.fd_t, out: ?*std.Io.Writer, buf: []u8) []const u8 {
     var n: usize = 0;
     const start = nowMs();
     while (n < buf.len - 1) {

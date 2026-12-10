@@ -36,9 +36,9 @@ pub const Cmd = union(enum) {
 };
 
 pub const names = [_][]const u8{
-    "/help",     "/clear",     "/system",     "/think",   "/temp", "/top_p", "/top_k",
-    "/presence", "/frequency", "/repetition", "/image",   "/save", "/load",  "/stats",
-    "/retry",    "/undo",      "/model",      "/history", "/exit", "/seed",  "/max",
+    "/help",     "/clear",     "/system",     "/think",        "/temp", "/top_p", "/top_k",
+    "/presence", "/frequency", "/repetition", "/image",        "/save", "/load",  "/stats",
+    "/retry",    "/undo",      "/model",      "/history",      "/exit", "/seed",  "/max",
     "/quit",     "/continue",  "/now",        "/instructions",
 };
 
@@ -52,6 +52,9 @@ pub const descriptions = [_]struct { name: []const u8, desc: []const u8 }{
     .{ .name = "/temp", .desc = "sampling temperature" },
     .{ .name = "/top_p", .desc = "top-p" },
     .{ .name = "/top_k", .desc = "top-k" },
+    .{ .name = "/presence", .desc = "anti-repetition presence penalty" },
+    .{ .name = "/frequency", .desc = "anti-repetition frequency penalty" },
+    .{ .name = "/repetition", .desc = "repetition penalty (1: off)" },
     .{ .name = "/seed", .desc = "seed" },
     .{ .name = "/max", .desc = "answer length limit" },
     .{ .name = "/image", .desc = "attach an image to the next message" },
@@ -66,6 +69,7 @@ pub const descriptions = [_]struct { name: []const u8, desc: []const u8 }{
     .{ .name = "/quit", .desc = "quit" },
     .{ .name = "/continue", .desc = "carry on a reply cut at /max" },
     .{ .name = "/now", .desc = "answer now: end the thinking at once" },
+    .{ .name = "/instructions", .desc = "the AGENTS.md/CLAUDE.md files loaded at start" },
 };
 
 pub fn describe(name: []const u8) []const u8 {
@@ -188,7 +192,7 @@ pub fn complete(line: []const u8, buf: []u8, list: *std.ArrayList([]const u8), a
 test "describe is a name table: /now and sampling names resolve" {
     try std.testing.expectEqualStrings("answer now: end the thinking at once", describe("/now"));
     try std.testing.expectEqualStrings("sampling temperature", describe("/temp"));
-    try std.testing.expectEqualStrings("", describe("/instructions"));
+    try std.testing.expectEqualStrings("the AGENTS.md/CLAUDE.md files loaded at start", describe("/instructions"));
     for (names) |n| try std.testing.expect(describe(n).len > 0);
     for (descriptions) |d| {
         try std.testing.expect(d.name.len > 0 and d.desc.len > 0);

@@ -211,6 +211,23 @@ pub fn getenv(name: [*:0]const u8) ?[*:0]u8 {
     return sc.getenv(name);
 }
 
+/// cwd as UTF-8 (GetCurrentDirectoryW, converted back); null on failure.
+pub fn getcwd(buf: [*]u8, size: usize) ?[*]u8 {
+    var wb: [w.PATH_MAX_WIDE:0]u16 = undefined;
+    const n = GetCurrentDirectoryW(wb.len, &wb);
+    if (n == 0 or n >= wb.len) return null;
+    const out_len = std.unicode.utf16LeToUtf8(buf[0..size], wb[0..n]) catch return null;
+    if (out_len >= size) return null;
+    buf[out_len] = 0;
+    return buf;
+}
+
+/// Only _SC_CLK_TCK (2) is asked: 100 ticks a second (the CRT's CLOCKS_PER_SEC).
+pub fn sysconf(name: c_int) c_long {
+    return if (name == 2) 100 else -1;
+}
+
+extern "kernel32" fn GetCurrentDirectoryW(n: u32, buf: [*]u16) callconv(.winapi) u32;
 extern "kernel32" fn GetModuleFileNameA(m: ?*anyopaque, buf: [*]u8, n: u32) callconv(.winapi) u32;
 
 /// Only "/proc/self/exe" resolves (to the running .exe); the rest fail.

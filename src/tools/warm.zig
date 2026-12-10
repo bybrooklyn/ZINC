@@ -16,6 +16,7 @@
 //! detached connection threads, so every shell is spawned by one long-lived pool thread:
 //! requesters queue a spawn there instead of holding the pool lock across it.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const sb = @import("sandbox.zig");
 const ws = @import("sandbox_files.zig");
@@ -476,14 +477,15 @@ pub const Pool = struct {
     }
 
     /// True when `pid` is listed in the cgroup's cgroup.procs.
-    fn pidInCgroup(cg: []const u8, pid: i32) bool {
+    fn pidInCgroup(cg: []const u8, pid_anything: anytype) bool {
+        const pid: i32 = if (@TypeOf(pid_anything) == i32) @as(i32, pid_anything) else @as(i32, @intCast(@intFromPtr(pid_anything)));
         var path_buf: [512]u8 = undefined;
         const path = bufPrintZ(&path_buf, "{s}/cgroup.procs", .{cg}) orelse return false;
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         if (fd < 0) return false;
-        defer _ = std.c.close(fd);
+        defer _ = libc.close(fd);
         var buf: [4096]u8 = undefined;
-        const n = std.c.read(fd, &buf, buf.len);
+        const n = libc.read(fd, &buf, buf.len);
         if (n <= 0) return false;
         var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
         while (it.next()) |t| {
@@ -524,11 +526,11 @@ pub const Pool = struct {
         if (s.cg) |cg| {
             var path_buf: [512]u8 = undefined;
             const path = bufPrintZ(&path_buf, "{s}/cgroup.procs", .{cg}) orelse return;
-            const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
             if (fd < 0) return;
-            defer _ = std.c.close(fd);
+            defer _ = libc.close(fd);
             var buf: [4096]u8 = undefined;
-            const n = std.c.read(fd, &buf, buf.len);
+            const n = libc.read(fd, &buf, buf.len);
             if (n <= 0) return;
             var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
             while (it.next()) |t| {
@@ -536,7 +538,7 @@ pub const Pool = struct {
                 if (c == s.child.id orelse -1) continue;
                 if (c == s.mid_pid) continue;
                 if (c == s.inner_pid) continue;
-                _ = std.c.kill(c, std.posix.SIG.KILL);
+                _ = libc.kill(c, std.posix.SIG.KILL);
             }
         }
         // always also reap the interpreter's own children: a job whose cgroup join
@@ -548,17 +550,17 @@ pub const Pool = struct {
         if (pid <= 0 or builtin.os.tag != .linux) return;
         var path_buf: [64]u8 = undefined;
         const path = bufPrintZ(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) orelse return;
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         if (fd < 0) return;
-        defer _ = std.c.close(fd);
+        defer _ = libc.close(fd);
         var buf: [256]u8 = undefined;
-        const n = std.c.read(fd, &buf, buf.len);
+        const n = libc.read(fd, &buf, buf.len);
         if (n <= 0) return;
         var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
         while (it.next()) |t| {
             const c = std.fmt.parseInt(i32, t, 10) catch continue;
             killChildrenOf(c);
-            _ = std.c.kill(c, std.posix.SIG.KILL);
+            _ = libc.kill(c, std.posix.SIG.KILL);
         }
     }
 
@@ -566,11 +568,11 @@ pub const Pool = struct {
     fn cgCpuUsec(cg: []const u8) ?u64 {
         var path_buf: [512]u8 = undefined;
         const path = bufPrintZ(&path_buf, "{s}/cpu.stat", .{cg}) orelse return null;
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         if (fd < 0) return null;
-        defer _ = std.c.close(fd);
+        defer _ = libc.close(fd);
         var buf: [512]u8 = undefined;
-        const n = std.c.read(fd, &buf, buf.len);
+        const n = libc.read(fd, &buf, buf.len);
         if (n <= 0) return null;
         var it = std.mem.tokenizeAny(u8, buf[0..@intCast(n)], " \n");
         while (it.next()) |tok| {
@@ -603,7 +605,7 @@ pub const Pool = struct {
         if (kind == .python) {
             var rnd: [8]u8 = undefined;
             io.random(&rnd);
-            const tmpdir = std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp");
+            const tmpdir = std.mem.span(libc.getenv("TMPDIR") orelse "/tmp");
             const dp = try std.fmt.allocPrint(ar, "{s}/zinc-driver-{x}.py", .{ tmpdir, rnd });
             const f = try std.Io.Dir.cwd().createFile(io, dp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
             try f.writeStreamingAll(io, py_driver);
@@ -613,7 +615,7 @@ pub const Pool = struct {
         }
         const filter = try seccomp.memfd(ar);
         defer if (filter >= 0) {
-            _ = std.c.close(filter);
+            _ = libc.close(filter);
         };
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(ar, try sb.bwrapArgv(ar, bwrap, work_real, if (filter >= 0) filter else -1, limits, script));
@@ -627,7 +629,7 @@ pub const Pool = struct {
         try env.put("PATH", "/usr/bin:/bin");
         const want_scope = sb.scoped(p.gpa, io);
         if (want_scope) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
-            if (std.c.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
+            if (libc.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
         const pass: []const std.Io.File = if (filter >= 0) &.{.{ .handle = filter, .flags = .{ .nonblocking = false } }} else &.{};
         var unit_buf: [40]u8 = undefined;
         const unit_name: ?[]const u8 = blk: {
@@ -692,29 +694,31 @@ pub const Pool = struct {
     }
 };
 
-fn childExited(io: std.Io, pid: i32) bool {
+fn childExited(io: std.Io, pid: anytype) bool {
     _ = io;
     if (builtin.os.tag != .linux) return false;
-    const rc = std.os.linux.pidfd_open(pid, 0);
+    const pid_i: i32 = if (@TypeOf(pid) == i32) @as(i32, pid) else @as(i32, @intCast(@intFromPtr(pid)));
+    const rc = std.os.linux.pidfd_open(pid_i, 0);
     if (std.os.linux.errno(rc) != .SUCCESS) return false;
     const fd: i32 = @intCast(rc);
-    defer _ = std.c.close(fd);
-    var pf = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-    return std.c.poll(&pf, 1, 0) > 0;
+    defer _ = libc.close(fd);
+    var pf = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+    return libc.poll(&pf, 1, 0) > 0;
 }
 
 /// childExited with a grace period: a shell that just exited (EOF on its pipes)
 /// needs a moment before pidfd reports it; without the grace we SIGKILL a corpse
 /// and report 137 instead of its real exit code.
-fn childExitedWait(io: std.Io, pid: i32, grace_ms: i32) bool {
+fn childExitedWait(io: std.Io, pid: anytype, grace_ms: i32) bool {
     _ = io;
     if (builtin.os.tag != .linux) return false;
-    const rc = std.os.linux.pidfd_open(pid, 0);
+    const pid_i: i32 = if (@TypeOf(pid) == i32) @as(i32, pid) else @as(i32, @intCast(@intFromPtr(pid)));
+    const rc = std.os.linux.pidfd_open(pid_i, 0);
     if (std.os.linux.errno(rc) != .SUCCESS) return false;
     const fd: i32 = @intCast(rc);
-    defer _ = std.c.close(fd);
-    var pf = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-    return std.c.poll(&pf, 1, grace_ms) > 0;
+    defer _ = libc.close(fd);
+    var pf = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+    return libc.poll(&pf, 1, grace_ms) > 0;
 }
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
@@ -727,7 +731,8 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
 /// Host pid of the interpreter inside bwrap, or -1. bwrap runs prlimit, prlimit runs
 /// the interpreter, so walk two levels (the leaf's children are the command's jobs).
 /// bwrap forks right after exec; retry briefly so a slow fork does not lose it.
-fn innerPidRetry(bwrap_pid: i32, io: std.Io, mid_out: *i32) i32 {
+fn innerPidRetry(bwrap_pid_anything: anytype, io: std.Io, mid_out: *i32) i32 {
+    const bwrap_pid: i32 = if (@TypeOf(bwrap_pid_anything) == i32) @as(i32, bwrap_pid_anything) else @as(i32, @intCast(@intFromPtr(bwrap_pid_anything)));
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
         const mid = innerPid(bwrap_pid);
@@ -746,11 +751,11 @@ fn innerPid(bwrap_pid: i32) i32 {
     if (builtin.os.tag != .linux) return -1;
     var path_buf: [64]u8 = undefined;
     const path = bufPrintZ(&path_buf, "/proc/{d}/task/{d}/children", .{ bwrap_pid, bwrap_pid }) orelse return -1;
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return -1;
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     var buf: [64]u8 = undefined;
-    const n = std.c.read(fd, &buf, buf.len);
+    const n = libc.read(fd, &buf, buf.len);
     if (n <= 0) return -1;
     var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
     const first = it.next() orelse return -1;
@@ -762,11 +767,11 @@ fn cpuTicks(pid: i32) ?u64 {
     if (pid <= 0 or builtin.os.tag != .linux) return null;
     var path_buf: [64]u8 = undefined;
     const path = bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) orelse return null;
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return null;
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     var buf: [1024]u8 = undefined;
-    const n = std.c.read(fd, &buf, buf.len);
+    const n = libc.read(fd, &buf, buf.len);
     if (n <= 0) return null;
     const text = buf[0..@intCast(n)];
     const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
@@ -784,7 +789,7 @@ fn cpuTicks(pid: i32) ?u64 {
 }
 
 fn ticksPerSec() f64 {
-    const n = std.c.sysconf(2); // _SC_CLK_TCK
+    const n = libc.sysconf(2); // _SC_CLK_TCK
     return if (n > 0) @floatFromInt(n) else 100;
 }
 
@@ -1001,9 +1006,9 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
     var have_rc = false;
 
     if (sent) pump: {
-        var fds = [2]std.c.pollfd{
-            .{ .fd = s.child.stdout.?.handle, .events = std.c.POLL.IN, .revents = 0 },
-            .{ .fd = s.child.stderr.?.handle, .events = std.c.POLL.IN, .revents = 0 },
+        var fds = [2]libc.pollfd{
+            .{ .fd = s.child.stdout.?.handle, .events = libc.POLL.IN, .revents = 0 },
+            .{ .fd = s.child.stderr.?.handle, .events = libc.POLL.IN, .revents = 0 },
         };
         var out_eof = false;
         var err_eof = false;
@@ -1076,10 +1081,10 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
                     }
                 }
             }
-            if (std.c.poll(&fds, fds.len, 50) < 0) continue;
+            if (libc.poll(&fds, fds.len, 50) < 0) continue;
             for (fds[0..2], [2]*std.ArrayList(u8){ &out, &err }) |*pf, list| {
                 if (pf.fd < 0 or pf.revents == 0) continue;
-                const n = std.c.read(pf.fd, &chunk, chunk.len);
+                const n = libc.read(pf.fd, &chunk, chunk.len);
                 if (n <= 0) {
                     pf.fd = -1;
                     if (list == &out) out_eof = true else err_eof = true;
@@ -1190,9 +1195,9 @@ fn drainStderr(p: *Pool, s: *Shell, a: std.mem.Allocator, err: *std.ArrayList(u8
     _ = p;
     const fd = s.child.stderr.?.handle;
     var chunk: [65536]u8 = undefined;
-    var pf = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-    if (std.c.poll(&pf, 1, 0) <= 0) return;
-    const n = std.c.read(fd, &chunk, chunk.len);
+    var pf = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+    if (libc.poll(&pf, 1, 0) <= 0) return;
+    const n = libc.read(fd, &chunk, chunk.len);
     if (n <= 0) return;
     const k = @min(cap -| err.items.len, @as(usize, @intCast(n)));
     err.appendSlice(a, chunk[0..k]) catch return;
@@ -1201,19 +1206,19 @@ fn drainStderr(p: *Pool, s: *Shell, a: std.mem.Allocator, err: *std.ArrayList(u8
 /// Nonblocking write of `bytes` to the shell's stdin by `deadline` (ms, pool clock).
 fn sendAll(p: *Pool, child: *std.process.Child, bytes: []const u8, deadline: i64) bool {
     const fd = child.stdin.?.handle;
-    const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-    if (fl >= 0) _ = std.c.fcntl(fd, std.c.F.SETFL, fl | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));
+    const fl = libc.fcntl(fd, libc.F.GETFL, @as(c_int, 0));
+    if (fl >= 0) _ = libc.fcntl(fd, libc.F.SETFL, fl | @as(c_int, @bitCast(libc.O{ .NONBLOCK = true })));
     var off: usize = 0;
     while (off < bytes.len) {
-        const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
-        if (n < 0 and std.c.errno(n) == .AGAIN) {
+        const n = libc.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n < 0 and libc.errno(n) == .AGAIN) {
             const left = deadline - p.nowMs();
             if (left <= 0) return false;
-            var pf = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
-            _ = std.c.poll(&pf, 1, @intCast(@min(left, 1000)));
+            var pf = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.OUT, .revents = 0 }};
+            _ = libc.poll(&pf, 1, @intCast(@min(left, 1000)));
             continue;
         }
-        if (n < 0 and std.c.errno(n) == .INTR) continue;
+        if (n < 0 and libc.errno(n) == .INTR) continue;
         if (n <= 0) return false;
         off += @intCast(n);
     }

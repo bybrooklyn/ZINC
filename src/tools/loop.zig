@@ -465,13 +465,13 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         defer freeStreamers(&pending);
         const called = blk: {
             if (!env.parallel) {
-                const out = try a.alloc(Called, builtin.items.len);
-                for (builtin.items, out) |p, *c| c.* = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing, if (use_stream and !finishing) .{ .history = history, .pending = &pending } else null);
-                break :blk out;
+                const res = try a.alloc(Called, builtin.items.len);
+                for (builtin.items, res) |p, *c| c.* = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing, if (use_stream and !finishing) .{ .history = history, .pending = &pending } else null);
+                break :blk res;
             }
             break :blk try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
         };
-        for (called) |s| {
+        for (called, builtin.items) |s, p| {
             var step = s.step;
             step.round = n;
             try steps.append(a, step);
@@ -490,6 +490,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             }
             if (env.doom_guard and doom_streak >= 3 and !doom_warned) {
                 doom_warned = true;
+                // roll back any half-fed stream before returning (sampling+stream)
+                if (pending) |_| if (env.prefill) |pf| pf.rollback(pf.ctx);
+                freeStreamers(&pending);
                 try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"doom_loop\",\"name\":\"{s}\"}}", .{p.name}) });
                 try tee.content.appendSlice(a, repeat_guard.doom_note);
                 try out.send(.{ .content = repeat_guard.doom_note });
@@ -782,8 +785,8 @@ fn nowMs() u64 {
 }
 
 fn nowNs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
@@ -837,7 +840,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     // Fast path: serial, exactly as before (also /v1, which never sets parallel).
     if (!env.parallel or calls.len <= 1) {
         const out = try a.alloc(Called, calls.len);
-        for (calls, out) |p, *c| c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, finishing);
+        for (calls, out) |p, *c| c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, finishing, null);
         return out;
     }
     // Phase 1 (this thread): ids, args, approvals one by one, tool_start each.

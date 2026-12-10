@@ -109,6 +109,12 @@ pub fn devstep(gpa: std.mem.Allocator, gpu: ?*engine.Gpu, model: *const engine.M
 }
 
 test "item 3: gpu_fallback text is printed when the GPU is unavailable" {
+    // setup() installs a plan in placement.current (plan.startup); restore it
+    // (the test-runner guard fails a test that leaks it, like plan.zig's test).
+    const before_p = engine.placement.current;
+    defer engine.placement.current = before_p;
+    const before_mtp = engine.placement.mtp_pending;
+    defer engine.placement.mtp_pending = before_mtp;
     const gpa = std.testing.allocator;
     const tiny = @import("../engine/testdata.zig");
     const bytes = try gpa.alignedAlloc(u8, .@"64", tiny.model.len);

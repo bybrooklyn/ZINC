@@ -3,6 +3,7 @@
 //! after a refusal (pacer.zig); a refusal moves on at once instead of retrying the same host.
 //! The idea is ddgs's (many engines, the next when one fails), as Unsloth Studio uses it.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const web = @import("web.zig");
 const ddg = @import("ddg.zig");
 const engines = @import("engines.zig");
@@ -53,7 +54,7 @@ const Run = struct {
     }
 
     fn fetchWithKey(r: *Run, what: []const u8, key: []const u8, url: []const u8, o: web.Options, sink: ?*Task) ?web.Page {
-        const page = web.get(r.a, r.io, url, o) catch |e| {
+        const page = web.getFlag(r.a, r.io, url, o, if (sink) |t| &t.abandoned else null) catch |e| {
             if (sink) |t| {
                 t.failed = true;
                 t.noteE(r.a, "{s} failed ({s})", .{ what, @errorName(e) });
@@ -124,6 +125,10 @@ const Task = struct {
     o: web.Options,
     gap_ms: u64,
     kind: TaskKind,
+    /// Set when the race ends: this engine abandons its wait (see web.getFlag:
+    /// the test Io is single-threaded, so Group.cancel cannot interrupt a
+    /// blocking ask — a real flag can).
+    abandoned: std.atomic.Value(bool) = .init(false),
     /// What `Found.engine` says (public instances: their host, as before).
     engine_name: ?[]const u8 = null,
     /// The refused slot to hand back when this task loses unsent (see pacer.release).
@@ -190,15 +195,19 @@ fn race(r: *Run, tasks_in: []Task) !?Found {
         } else if (tk.note_buf) |nb| r.note("{s}", .{nb});
         return null;
     }
-    // Each engine asks on its own concurrent task and posts its index when done.
+    // Each engine asks on its own real thread and posts its index when done.
     // The caller takes answers as they land: the first with hits wins and the rest
-    // are cancelled at once (cancelDiscard blocks until they are gone, so nothing
-    // outlives the arena) — never waited for, never parsed.
+    // are flagged abandoned and joined at once (nothing outlives the arena) —
+    // never waited for, never parsed. Real threads, not Io.Group: the test Io
+    // is single-threaded (init_single_threaded: no concurrency, no cancelation),
+    // so a Group task would run inline here and the hanging engine would block
+    // the queue for its whole timeout.
     var qbuf: [8]usize = undefined;
     var q: std.Io.Queue(usize) = .init(&qbuf);
-    var group: std.Io.Group = .init;
-    for (racers, 0..) |tk, k| group.concurrent(r.io, askTask, .{ r, tk, k, &q }) catch askTask(r, tk, k, &q);
-    defer group.cancel(r.io);
+    var threads: [8]?std.Thread = @splat(null);
+    for (racers, 0..) |tk, k| threads[k] = std.Thread.spawn(.{}, askTask, .{ r, tk, k, &q }) catch null;
+    defer for (racers) |tk| tk.abandoned.store(true, .release);
+    defer for (threads) |t| if (t) |th| th.join();
     var winner: ?*Task = null;
     var winner_hits: []Hit = &.{};
     var winner_idx: usize = racers.len;
@@ -220,13 +229,16 @@ fn race(r: *Run, tasks_in: []Task) !?Found {
         winner_idx = k;
         break;
     }
-    // Cancel whatever has not answered yet (the deferred cancel is then a no-op).
-    group.cancel(r.io);
-    // Notes in engine order, for every engine that answered or failed before the
-    // winner — a loser that failed or answered empty keeps its note; an empty
-    // answer says so; an engine cancelled mid-flight says nothing.
+    // Abandon whatever has not answered yet (the defers above are then no-ops:
+    // answered engines ignore the flag; the joins wait only for the unwind).
+    for (racers) |tk| tk.abandoned.store(true, .release);
+    for (threads) |t| if (t) |th| th.join();
+    // Notes in engine order, for every engine that answered or failed — a loser
+    // that failed or answered empty keeps its note; an engine cancelled
+    // mid-flight says nothing. Every answered engine's note survives, even a
+    // later-indexed one that lost (only an unanswered engine is silent), so
+    // the refusal reason is never dropped when the winner is engine 0.
     for (racers, 0..) |tk, k| {
-        if (winner != null and k >= winner_idx) break;
         if (!answered_idx[k]) continue;
         if (tk.note_buf) |nb| try appendNote(r, nb);
     }
@@ -241,8 +253,15 @@ fn appendNote(r: *Run, nb: []const u8) !void {
 }
 
 fn askTask(r: *Run, tk: *Task, k: usize, q: *std.Io.Queue(usize)) void {
-    const now = pacerNow();
-    if (tk.slot_ms > now) std.Io.sleep(r.io, .fromMilliseconds(@intCast(tk.slot_ms - now)), .awake) catch {};
+    while (!tk.abandoned.load(.acquire)) {
+        const now = pacerNow();
+        if (tk.slot_ms <= now) break;
+        std.Io.sleep(r.io, .fromMilliseconds(@min(@as(u64, @intCast(tk.slot_ms - now)), 5)), .awake) catch {};
+    }
+    if (tk.abandoned.load(.acquire)) {
+        q.putOneUncancelable(r.io, k) catch {};
+        return;
+    }
     if (tk.hook) |h| h(tk.hook_ctx.?, tk.what);
     tk.began = true;
     tk.page = r.fetchWithKey(tk.what, tk.key, tk.url, tk.o, tk);
@@ -250,8 +269,8 @@ fn askTask(r: *Run, tk: *Task, k: usize, q: *std.Io.Queue(usize)) void {
 }
 
 fn pacerNow() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 

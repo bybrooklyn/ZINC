@@ -99,7 +99,7 @@ fn ownerName(a: std.mem.Allocator, inode: []const u8) ?[]const u8 {
     defer root.close(io);
     var iter = root.iterate();
     while (iter.next(io) catch null) |e| {
-        const pid = std.fmt.parseInt(std.c.pid_t, e.name, 10) catch continue;
+        const pid = std.fmt.parseInt(i32, e.name, 10) catch continue;
         var db: [64]u8 = undefined;
         const dirp = std.fmt.bufPrint(&db, "/proc/{d}/fd", .{pid}) catch continue;
         var dir = std.Io.Dir.cwd().openDir(io, dirp, .{ .iterate = true }) catch continue;
@@ -112,7 +112,7 @@ fn ownerName(a: std.mem.Allocator, inode: []const u8) ?[]const u8 {
             const zs = a.allocSentinel(u8, z.len, 0) catch continue;
             @memcpy(zs, z);
             var link: [256]u8 = undefined;
-            const n = std.c.readlink(zs.ptr, &link, link.len);
+            const n = @import("../sys/pc.zig").c.readlink(zs.ptr, &link, link.len);
             if (n < 0) continue;
             if (std.mem.eql(u8, link[0..@intCast(n)], want)) {
                 var pb: [64]u8 = undefined;
