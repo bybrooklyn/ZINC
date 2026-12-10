@@ -438,7 +438,9 @@ test "Depth: measured argmax-step costs gate drafting - misses back off, repeat 
     // a repeat prompt: drafts hold (0.9): expected 0.9 * 15 > 35 - 15 pays
     @memset(&d.p, 0.9);
     var drafted: usize = 0;
-    for (0..64) |_| if (d.pick(8) > 0) { drafted += 1; };
+    for (0..64) |_| if (d.pick(8) > 0) {
+        drafted += 1;
+    };
     try std.testing.expect(drafted > 0);
     // cheap rounds (the tiny model): drafts pay at modest acceptance
     var e: Depth = .{};
