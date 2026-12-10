@@ -264,13 +264,15 @@ test "sandbox: the workspace quota stops writes until files are removed" {
     try t.expect(big.exit_code != 0);
     try t.expect((try w.tmp.dir.statFile(t.io, "big", .{})).size <= 1 << 20);
     try w.tmp.dir.deleteFile(t.io, "big");
-    var three = try w.run(.python, "for i in range(3): open(f'f{i}', 'wb').write(b'x' * 600_000)", L);
+    // a pause after each file: the quota is re-measured every 50 ms, and three quick writes could finish
+    // (exit 0) before the first measurement, so the test raced the clock under load (2026-12-09)
+    var three = try w.run(.python, "import time\nfor i in range(3):\n    open(f'f{i}', 'wb').write(b'x' * 600_000)\n    time.sleep(0.5)", L);
     defer three.deinit(t.allocator);
     try t.expect(three.exit_code != 0 and three.quota_full); // killed mid-run, past the quota
     var more = try w.run(.bash, "echo x > g", L);
     defer more.deinit(t.allocator);
     try t.expect(more.exit_code != 0 and more.quota_full);
-    var rm = try w.run(.bash, "rm f0 f1 f2 g", L); // still allowed: deleting
+    var rm = try w.run(.bash, "rm -f f0 f1 f2 g", L); // still allowed: deleting (-f: the kill may come before f2)
     defer rm.deinit(t.allocator);
     try t.expect(rm.exit_code == 0 and rm.quota_full);
     var ok = try w.run(.bash, "echo x > g && echo ok", L);
