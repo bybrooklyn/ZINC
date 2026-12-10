@@ -473,6 +473,56 @@ test "Claude Code's billing-header system block is dropped" {
     try std.testing.expect(std.mem.indexOf(u8, text, "<|im_start|>system\nBe brief.<|im_end|>") != null);
 }
 
+test "every text part of a message reaches the prompt, in order, exactly as sent (all three APIs)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The pi failure: an OpenAI tool result in two text parts. Parts concatenate with no
+    // invented separator; a part that needs a newline carries it (here part 0 does).
+    var p = try encode(a, .openai, try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"ls\"}},{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{}}\"}}}}]}},{{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{{\"type\":\"text\",\"text\":{f}}},{{\"type\":\"text\",\"text\":{f}}}]}}]}}", .{ std.json.fmt("Script completed\nWall time 0.2 seconds\nOutput:\n", .{}), std.json.fmt("<console_output>\ntotal 40\n", .{}) }), .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<|im_start|>tool\nScript completed\nWall time 0.2 seconds\nOutput:\n<console_output>\ntotal 40\n\n<|im_end|>") != null);
+    // plain-string parts, and Responses-style types on the OpenAI wire, do the same
+    p = try encode(a, .openai, "{\"messages\":[{\"role\":\"tool\",\"content\":[\"head-\",{\"type\":\"output_text\",\"text\":\"tail\"}]}]}", .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<|im_start|>tool\nhead-tail\n<|im_end|>") != null);
+    // Anthropic: a tool_result whose content is [text, text] (Claude Code's shape)
+    p = try encode(a, .anthropic, try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"bash\",\"input\":{{}}}}]}},{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{{\"type\":\"text\",\"text\":{f}}},{{\"type\":\"text\",\"text\":\"second\"}}]}}]}}]}}", .{std.json.fmt("first \n", .{})}), .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<|im_start|>tool\nfirst \nsecond\n<|im_end|>") != null);
+    // Responses: input_text/output_text parts of a message and a function_call_output array
+    p = try encode(a, .responses,
+        \\{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"wo"},{"type":"input_text","text":"rd"}]},{"type":"function_call","call_id":"c","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":[{"type":"output_text","text":"out-"},{"type":"output_text","text":"put"}]}]}
+    , .{});
+    const rt = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, rt, "<|im_start|>user\nword<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rt, "<|im_start|>tool\nout-put\n<|im_end|>") != null);
+    // assistant text + tool_use history renders byte-identically (golden case already pins
+    // one; here the text itself is in two parts)
+    p = try encode(a, .anthropic,
+        \\{"messages":[{"role":"assistant","content":[{"type":"text","text":"Read"},{"type":"text","text":"ing."},{"type":"tool_use","id":"t","name":"read","input":{"path":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"body"}]}]}
+    , .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<think></think>Reading.<tool_call>") != null);
+}
+
+test "no text part is ever dropped: fuzz-style sweep over part counts and shapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rnd = std.Random.Xoshiro256.init(0x1234_5678_9abc_def0);
+    for (0..300) |_| {
+        const nparts = 1 + @as(usize, @intCast(rnd.random().int(u8) % 5));
+        var parts_json: std.ArrayList(u8) = .empty;
+        var want: std.ArrayList(u8) = .empty;
+        for (0..nparts) |i| {
+            const frag = try std.fmt.allocPrint(a, "<p{d}:{d}>", .{ i, rnd.random().int(u8) });
+            try parts_json.print(a, "{s}{{\"type\":\"text\",\"text\":{f}}}", .{ if (i > 0) "," else "", std.json.fmt(frag, .{}) });
+            try want.appendSlice(a, frag);
+        }
+        const body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"tool\",\"content\":[{s}]}}]}}", .{parts_json.items});
+        const p = try encode(a, .openai, body, .{});
+        const t = try p.text(a);
+        try std.testing.expect(std.mem.indexOf(u8, t, want.items) != null);
+    }
+}
+
 test {
     _ = @import("chat_resume_test.zig");
 }

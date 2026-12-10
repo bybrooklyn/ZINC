@@ -55,7 +55,11 @@ pub fn imagePart(o: Obj) Error!?Part {
     return .{ .text = "", .image = url[comma + 1 ..] };
 }
 
-/// Message content as its text and image parts. Audio and files are not supported.
+/// Message content as its text and image parts, in order, exactly as sent: parts are
+/// concatenated with no separator (a part that needs a newline carries it; see the
+/// multi-part test in chat.zig). Text-bearing types: OpenAI "text", Responses
+/// "input_text"/"output_text", Anthropic "text" (nested tool_result content too).
+/// Audio and files are not supported.
 fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
     const val = v orelse return &.{};
     var list: std.ArrayList(Part) = .empty;
@@ -74,7 +78,7 @@ fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
                     try list.append(a, .{ .text = try std.fmt.allocPrint(a, "Loaded tool: {s}\n", .{str(o, "tool_name") orelse "?"}) });
                     continue;
                 }
-                if (!std.mem.eql(u8, kind, "text")) return Error.UnsupportedContent;
+                if (!isText(kind)) return Error.UnsupportedContent;
                 try list.append(a, .{ .text = str(o, "text") orelse "" });
             },
             else => return Error.UnsupportedContent,
@@ -86,6 +90,32 @@ fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
         },
     }
     return list.items;
+}
+
+pub fn isText(kind: []const u8) bool {
+    const map = std.StaticStringMap(void).initComptime(.{ .{ "text", {} }, .{ "input_text", {} }, .{ "output_text", {} } });
+    return map.get(kind) != null;
+}
+
+/// All text parts of a content value, in order, joined exactly as sent (no separator):
+/// a string is itself; an array contributes every string item and every text-bearing
+/// object's `text` (`text`/`input_text`/`output_text`; images contribute nothing).
+/// An image-only or malformed array yields "" here: this only feeds budget/url picks,
+/// never the prompt, which chat.zig renders part by part.
+pub fn flattenText(a: std.mem.Allocator, v: ?Value) ![]u8 {
+    const val = v orelse return a.dupe(u8, "");
+    var out: std.ArrayList(u8) = .empty;
+    switch (val) {
+        .null => {},
+        .string => |s| try out.appendSlice(a, s),
+        .array => |arr| for (arr.items) |item| switch (item) {
+            .string => |s| try out.appendSlice(a, s),
+            .object => |o| if (isText(str(o, "type") orelse "")) try out.appendSlice(a, str(o, "text") orelse ""),
+            else => {},
+        },
+        else => {},
+    }
+    return try out.toOwnedSlice(a);
 }
 
 fn reasoningPart(a: std.mem.Allocator, value: Value) Error!Part {

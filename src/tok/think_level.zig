@@ -3,6 +3,7 @@
 //! switching levels keeps cached prefixes.
 const std = @import("std");
 const Obj = std.json.ObjectMap;
+const msgs = @import("chat_msgs.zig");
 
 pub const Level = union(enum) { auto, off, tokens: usize };
 
@@ -103,7 +104,8 @@ pub fn fromRequest(root: Obj) Level {
     return parse(effort) orelse .auto;
 }
 
-/// The text of the request's last user message (OpenAI, Anthropic or Responses shapes).
+/// The text of the request's last user message (OpenAI, Anthropic or Responses shapes):
+/// main's borrowed first-text-part view, kept for existing callers/tests.
 pub fn lastUser(root: Obj) []const u8 {
     if (root.get("input")) |in| if (in == .string) return in.string;
     const list = root.get("messages") orelse root.get("input") orelse return "";
@@ -120,6 +122,24 @@ pub fn lastUser(root: Obj) []const u8 {
         return "";
     }
     return "";
+}
+
+/// All text parts of the last user message, in order (chat_msgs.flattenText).
+/// Always owned: the caller frees the result with `a` whatever shape it was.
+pub fn lastUserAlloc(a: std.mem.Allocator, root: Obj) ![]u8 {
+    if (root.get("input")) |in| if (in == .string) return a.dupe(u8, in.string);
+    const list = root.get("messages") orelse root.get("input") orelse return a.dupe(u8, "");
+    if (list != .array) return a.dupe(u8, "");
+    var i = list.array.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = list.array.items[i];
+        if (m != .object or !std.mem.eql(u8, str(m.object, "role") orelse "", "user")) continue;
+        // every text part, exactly as sent (chat_msgs.flattenText): never just the first;
+        // flattenText always allocates, so the result is owned even for a bare string
+        return msgs.flattenText(a, m.object.get("content"));
+    }
+    return a.dupe(u8, "");
 }
 
 /// Only the user's typed words of the last user message: documents-first parts
@@ -283,10 +303,13 @@ test "API fields map to levels" {
         try std.testing.expectEqualDeep(c.want, fromRequest(v.value.object));
     }
     const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
-        \\{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":[{"type":"text","text":"c"}]}]}
+        \\{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]}]}
     , .{});
     defer v.deinit();
     try std.testing.expectEqualStrings("c", lastUser(v.value.object));
+    const got = try lastUserAlloc(std.testing.allocator, v.value.object);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("cd", got);
     const typed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Attached file secret.txt]\\nSECRETFILE\\n\\n\"},{\"type\":\"text\",\"text\":\"search for zig\"}]}]}", .{});
     defer typed.deinit();
     var tarena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -297,4 +320,15 @@ test "API fields map to levels" {
     defer cc.deinit();
     try std.testing.expectEqualStrings("write a game in rust", try typedUser(tarena.allocator(), cc.value.object));
     try std.testing.expectEqual(@as(usize, high / 2), adaptive(try typedUser(tarena.allocator(), cc.value.object)));
+    // owned on every shape: bare-string input and a missing user turn must free cleanly
+    const bare = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"input\":\"hello\"}", .{});
+    defer bare.deinit();
+    const owned_in = try lastUserAlloc(std.testing.allocator, bare.value.object);
+    defer std.testing.allocator.free(owned_in);
+    try std.testing.expectEqualStrings("hello", owned_in);
+    const noun = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
+    defer noun.deinit();
+    const owned_none = try lastUserAlloc(std.testing.allocator, noun.value.object);
+    defer std.testing.allocator.free(owned_none);
+    try std.testing.expectEqualStrings("", owned_none);
 }

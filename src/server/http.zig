@@ -32,6 +32,7 @@ const settings_api = @import("settings_api.zig");
 const prompt_srv = @import("prompt_srv.zig");
 const warm_prompt = @import("warm_prompt.zig");
 const turn_mode = @import("turn_mode.zig");
+const capture_mod = @import("capture.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 
@@ -148,6 +149,9 @@ pub const ServerConfig = struct {
     home: ?[]const u8 = null,
     /// POST /zinc/admin/restart (serve re-execs itself); null: 501.
     restart: settings_api.Restart = null,
+    /// Seeded from the environment when serving (ZINC_CAPTURE_DIR, capture.zig); null in tests
+    /// that do not set it. Empty: no capture.
+    capture_dir: ?[]const u8 = null,
     /// This computer for the system prompt's runtime block (runtime_info.machine); "" none.
     machine: []const u8 = "",
     /// Conversation compaction (compact.zig); `at` 0 turns it off.
@@ -873,10 +877,12 @@ pub const Prompt = struct {
     ids: []u32,
     thinking: bool,
     images: [][]u8 = &.{}, // base64, one per <|image_pad|> in ids
+    rendered: []u8 = &.{}, // chat.encode text for these ids (capture; freed in deinit)
     headers_sent: bool = false, // a stream's headers went out before the image encode
 
     pub fn deinit(p: Prompt, alloc: std.mem.Allocator) void {
         alloc.free(p.ids);
+        alloc.free(p.rendered);
         for (p.images) |im| alloc.free(im);
         alloc.free(p.images);
     }
@@ -993,7 +999,9 @@ pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.
         d.* = try alloc.dupe(u8, s);
         n += 1;
     }
-    return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off, .images = images };
+    const rendered = try prompt.text(alloc);
+    errdefer alloc.free(rendered);
+    return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off, .images = images, .rendered = rendered };
 }
 
 // A read EOF can be a client half-close. Only cancel on a socket error or hangup.
@@ -1540,6 +1548,12 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const raw_out = if (cfg.tokenizer) |tok| blk: {
             var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
             defer prompt.deinit(alloc);
+            if (cfg.capture_dir) |cd| if (cfg.io) |cio| blk2: {
+                var ca = std.heap.ArenaAllocator.init(alloc);
+                defer ca.deinit();
+                capture_mod.capture(cio, ca.allocator(), cd, req, prompt.rendered);
+                break :blk2 {};
+            };
             thinking = prompt.thinking;
             // /v1: a client sending any sampling field gets no injected defaults;
             // one sending none gets default_sample over the mode defaults
@@ -2473,6 +2487,12 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         };
         defer prompt.deinit(alloc);
+        if (cfg.capture_dir) |cd| if (cfg.io) |cio| blk2: {
+            var ca = std.heap.ArenaAllocator.init(alloc);
+            defer ca.deinit();
+            capture_mod.capture(cio, ca.allocator(), cd, req, prompt.rendered);
+            break :blk2 {};
+        };
         var plan = planImages(alloc, cfg, tok, &prompt) catch |err| {
             reportChatFailure(fd, api.?, err, false, null);
             return;
@@ -4051,6 +4071,8 @@ test "streamed requests with a forced tool are constrained too" {
 
 test {
     _ = @import("agent.zig");
+    _ = @import("capture.zig");
+    _ = @import("harness_test.zig");
     _ = @import("agent_input.zig");
     _ = @import("agent_api.zig");
     _ = @import("tools_http.zig");

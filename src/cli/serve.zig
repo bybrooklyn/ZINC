@@ -482,6 +482,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .read_timeout_ms = read_timeout_s * 1000,
         .queue_timeout_ms = queue_timeout_s * 1000,
         .api_key = if (api_key) |k| (if (k.len > 0) k else null) else @import("running.zig").storedKey(io, arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) })),
+        .capture_dir = @import("../server/capture.zig").dirFromEnv(),
         .model_path = model_dir,
         .tensors_loaded = ckpt.map.count(),
         .model_file_bytes = ckpt.file_bytes,

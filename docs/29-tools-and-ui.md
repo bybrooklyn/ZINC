@@ -478,6 +478,11 @@ guards, no injected defaults (only fields it sent, over the neutral base).
   `GET /zinc/mcp/tools` lists the registered MCP tools.
 Existing: `/zinc/stats`, `/health`, `/props`, `/zinc/setup/*`.
 
+## Capture: harness fixtures (ZINC_CAPTURE_DIR)
+Set `ZINC_CAPTURE_DIR=DIR` when starting `zn serve` and each chat request is captured as a numbered pair in DIR: `NNNN.request.json` (the request body, authorization header and any `api_key`-style values redacted) and `NNNN.prompt.txt` (the prompt Zinc rendered from it). Best-effort: a failed capture never fails the request. Code: `src/server/capture.zig`.
+
+To add a fixture when a harness changes: point the harness at a serve started with `ZINC_CAPTURE_DIR`, reproduce the shape, then copy the pair into `src/server/testdata/harness/` — the request as a `fixtures.json` case (name, route, api, `request` string; needles in `expect_texts`/`expect_order`/`expect_absent`, `expect_effort`/`expect_think_tokens` where the request asks for thinking) and the rendered prompt as `<name>.prompt.txt` (byte-exact golden; no trailing newline beyond what Zinc renders). `src/server/harness_test.zig` replays every fixture through the real HTTP path on the tiny model and asserts, per fixture: the golden matches, each `expect_texts` needle occurs exactly once, `expect_order` needles appear in order, `expect_absent` needles never appear, and the thinking effort/budget match. Run it with `zig build test -Dtest-filter="harness fixtures"`; it runs in `test-all`.
+
 ## UI (ui/, hard fork, keep llama.cpp's look)
 Keep: chat with markdown/code rendering, conversation list + search, import/export, thinking selector,
 tools switch + auto/manual, stats panel, live reasoning preview, model settings (basics), admin, MCP,
