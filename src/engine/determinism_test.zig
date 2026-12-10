@@ -300,6 +300,7 @@ test "with cached experts decode is no further from the original experts than wi
     try w.init();
     defer w.deinit();
     bf16_experts = true; // the original weights: what both expert paths approximate
+    defer bf16_experts = false;
     const truth = try run(&w, null, null, 0, null);
     bf16_experts = false;
     defer gpa.free(truth);
@@ -340,6 +341,7 @@ fn residentGaps(seed: ?u64) ![2]f64 {
     const every = try ev;
     defer gpa.free(every);
     all_resident = true;
+    defer all_resident = false;
     const res = run(&w, gpu, null, 0, null);
     all_resident = false;
     const r = try res;
@@ -373,6 +375,7 @@ test "resident layers routed on the GPU decode exactly as when routed on the CPU
     const g = try run(&w, gpu, null, 0, null);
     defer gpa.free(g);
     qwen4.devstep.cpu_route = true;
+    defer qwen4.devstep.cpu_route = false;
     const h = run(&w, gpu, null, 0, null);
     qwen4.devstep.cpu_route = false;
     const cpu = try h;
@@ -405,6 +408,7 @@ test "a mixed-format file on the GPU: cached and resident layers stay as close a
     _ = try bpx.fillPlan(gpa, null, &w.model, null, null, &l.plan, false, &sink, null);
     try bpx.attach(&w.model, bytes);
     bf16_experts = true;
+    defer bf16_experts = false;
     const truth = try run(&w, null, null, 0, null);
     bf16_experts = false;
     defer gpa.free(truth);
@@ -414,6 +418,7 @@ test "a mixed-format file on the GPU: cached and resident layers stay as close a
     const every = try run(&w, gpu, null, 8, null);
     defer gpa.free(every);
     all_resident = true;
+    defer all_resident = false;
     const res = try run(&w, gpu, null, 0, null);
     all_resident = false;
     defer gpa.free(res);

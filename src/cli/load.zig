@@ -211,6 +211,8 @@ pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]c
 /// ~/.zinc/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
 /// has none, so it refuses that).
 pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    const saved_ram = engine.placement.ram_free;
+    defer engine.placement.ram_free = saved_ram;
     if (engine.placement.ram_free == null) engine.placement.ram_free = nonZero(availableRam(io));
     if (ckpt.experts) |e| {
         const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);

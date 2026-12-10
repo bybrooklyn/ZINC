@@ -6,6 +6,10 @@ const zinc = @import("zinc");
 const zn_exe = @import("zn_exe").zn_exe;
 const t = std.testing;
 
+comptime {
+    _ = zinc.testkit; // the runner's weak zinc_test_global must link here too
+}
+
 /// One token per printable ASCII byte, plus the chat template's control tokens.
 fn tokenizerJson(w: *std.Io.Writer) !void {
     try w.writeAll("{\"model\":{\"vocab\":{\"\\n\":10");

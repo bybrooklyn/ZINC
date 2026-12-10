@@ -81,6 +81,14 @@ fn parse(args: []const []const u8) ?Opts {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();

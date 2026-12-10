@@ -28,6 +28,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, lookup_adapt: ?bool) !u8 {
+    const saved_current = engine.placement.current;
+    const saved_mtp = engine.placement.mtp_pending;
+    const saved_cap = @import("../engine/attn_dev.zig").max_cap;
+    const saved_ram = engine.placement.ram_free;
+    const saved_ttft = engine.ttft.enabled;
+    defer {
+        engine.placement.current = saved_current;
+        engine.placement.mtp_pending = saved_mtp;
+        @import("../engine/attn_dev.zig").max_cap = saved_cap;
+        engine.placement.ram_free = saved_ram;
+        engine.ttft.enabled = saved_ttft;
+    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

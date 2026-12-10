@@ -46,6 +46,14 @@ pub fn wants(args: []const []const u8) bool {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
     var dir: ?[]const u8 = null;
     var path: ?[]const u8 = null;
     var probe: ?usize = null;

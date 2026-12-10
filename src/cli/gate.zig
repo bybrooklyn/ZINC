@@ -74,6 +74,14 @@ fn commit(io: std.Io, arena: std.mem.Allocator) []const u8 {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
     var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto" } = .{};
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var gpu_spec: gpu_opt.Spec = .{};

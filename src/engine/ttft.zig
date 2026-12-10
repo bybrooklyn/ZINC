@@ -15,8 +15,8 @@ var routed: [3]u64 = @splat(0); // streamed experts with tokens, of all streamed
 var info: struct { new: usize = 0, reused: usize = 0, chunks: usize = 0, path: []const u8 = "" } = .{};
 
 pub fn on() bool {
-    if (enabled == null) enabled = std.c.getenv("ZINC_TTFT_PROF") != null;
-    return enabled.?;
+    if (enabled) |e| return e;
+    return std.c.getenv("ZINC_TTFT_PROF") != null;
 }
 
 /// A request starts (its bytes are in): the clock starts, the phases are cleared.

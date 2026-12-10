@@ -48,6 +48,14 @@ fn isVal(pos: usize) bool {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
     var o: Opts = .{ .threads = @max(1, (std.Thread.getCpuCount() catch 2) / 2) };
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 2) {
@@ -328,6 +336,7 @@ test "qch-train: trains from a reference, writes <experts>.qch, which load then 
     _ = try load.experts(io, &ck2, &m2, try p(a, dir, "x.q4zb"), &log.writer);
     try std.testing.expect(m2.qch != null and m2.qch.?.r == 4);
     load.qch_off = true;
+    defer load.qch_off = false;
     _ = try load.experts(io, &ck2, &m2, try p(a, dir, "x.q4zb"), &log.writer);
     load.qch_off = false;
     try std.testing.expect(m2.qch == null);
