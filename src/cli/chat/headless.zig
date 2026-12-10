@@ -181,8 +181,11 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
     if (reg.list.items.len > 0) gv = vocab_zig.Vocab.init(gpa, eng.tok, eng.session.model.cfg.vocab_size) catch null;
     defer if (gv) |*v| v.deinit();
 
-    var message: []const u8 = x.o.prompt orelse "";
-    if (std.mem.eql(u8, message, "-")) { // -p -: the prompt is all of stdin
+    // the message run() already assembled: -p - arrives here as the piped stdin text
+    // (chat.zig skips its own stdin read for "-"), and -p TEXT with piped stdin has
+    // both joined. Only a bare "-" reaching here means stdin was never read.
+    var message: []const u8 = x.message;
+    if (std.mem.eql(u8, message, "-")) { // fallback: the prompt is all of stdin
         var buf: [4096]u8 = undefined;
         var r = std.Io.File.stdin().reader(io, &buf);
         message = try r.interface.allocRemaining(a, .limited(64 << 20));

@@ -32,13 +32,14 @@ pub const usage_text =
     \\               [--temp T] [--top-p P] [--top-k K] [--presence P] [--frequency P] [--repetition R] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only] [--verbose]
     \\               [--resume [ID]]
-    \\  Headless (harness-only, never on /v1 turns): -p/--prompt TEXT runs one task and exits
-    \\  (exit 0 on a final answer, non-zero on error/timeout); -p - reads the prompt from stdin.
+    \\  Headless (harness-only, never on /v1 turns): -p TEXT runs one task on the local
+    \\  engine and exits (exit 0 on a final answer, non-zero on error/timeout); -p - reads
+    \\  the prompt from stdin. A running server is not used for -p.
     \\  --output-format text|json|stream-json, --max-turns N, --allowed-tools a,b, --cwd DIR,
     \\  --timeout SEC (0: no timeout). Headless runs zn's built-in tools and MCP servers
     \\  (docs/29); --allowed-tools restricts them. JSON is one object; stream-json one event per line.
-    \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
-    \\  appended to --prompt). Otherwise an interactive session: /help lists the commands.
+    \\  --prompt TEXT (not -p) is a plain one-shot with no tools; with stdin piped, it is
+    \\  appended to --prompt. Otherwise an interactive session: /help lists the commands.
     \\  A running `zn serve` answers if there is one (its port: ZINC_PORT or the config);
     \\  --local, or any engine flag (--model ... --spec), loads the model here instead.
     \\  Conversations are saved with the server's (~/.zinc/conversations); --resume continues
@@ -86,6 +87,8 @@ const Opts = struct {
     timeout_s: f64 = 0,
     /// --no-tools: offer no built-ins (headless only)
     no_tools: bool = false,
+    /// `-p` (not `--prompt`): the headless tool-loop task; `--prompt` stays a plain one-shot
+    via_dash_p: bool = false,
 };
 
 fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
@@ -121,6 +124,7 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             if (i + 1 >= args.len) return null;
             i += 1;
             o.prompt = args[i];
+            o.via_dash_p = true;
             continue;
         }
         if (i + 1 >= args.len) return null;
@@ -166,6 +170,31 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     return o;
 }
 
+/// Where a `zn chat` invocation goes: `-p` is the headless task on the local engine
+/// (even with a server running); `--prompt` and piped stdin are plain one-shots the
+/// server may answer; anything else is interactive (or the server's REPL).
+pub const Route = enum { headless, one_shot_local, one_shot_remote_or_local, interactive };
+pub fn route(o: Opts, in_tty: bool, server_running: bool) Route {
+    _ = server_running;
+    if (o.via_dash_p) return .headless;
+    if (o.prompt != null or !in_tty) return .one_shot_remote_or_local;
+    return .interactive;
+}
+
+test "audit2: -p is headless-local; --prompt and piped stdin stay plain one-shots" {
+    var o: Opts = .{};
+    try std.testing.expectEqual(Route.interactive, route(o, true, false));
+    try std.testing.expectEqual(Route.one_shot_remote_or_local, route(o, false, true));
+    o.prompt = "hi";
+    try std.testing.expectEqual(Route.one_shot_remote_or_local, route(o, true, true)); // --prompt: server OK, plain
+    try std.testing.expectEqual(Route.one_shot_remote_or_local, route(o, true, false));
+    o.via_dash_p = true;
+    try std.testing.expectEqual(Route.headless, route(o, true, true)); // -p: local engine even with a server
+    try std.testing.expectEqual(Route.headless, route(o, false, false));
+    o.prompt = "-";
+    try std.testing.expectEqual(Route.headless, route(o, false, true));
+}
+
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -178,6 +207,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     };
     const in_tty = term.isTty(0);
     const out_tty = term.isTty(1);
+    const headless = o.via_dash_p; // -p only: --prompt stays a plain one-shot
     const one_shot = o.prompt != null or !in_tty;
     if (!one_shot and !out_tty) {
         try stderr.writeAll("zn chat: stdout is not a terminal; give --prompt or pipe the message in\n");
@@ -192,23 +222,26 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     filt.init(if (one_shot) stderr else stdout, if (one_shot) 2 else 1, &filt_buf);
     const log = filt.writer();
     var message: []const u8 = o.prompt orelse "";
-    if (!in_tty) {
+    if (!in_tty and !std.mem.eql(u8, message, "-")) { // -p -: stdin is the prompt (headless reads it)
         var buf: [4096]u8 = undefined;
         var r = std.Io.File.stdin().reader(io, &buf);
         const piped = try r.interface.allocRemaining(arena, .limited(64 << 20));
         const p = std.mem.trim(u8, piped, " \t\r\n");
         if (p.len > 0) message = if (message.len > 0) try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ message, p }) else p;
     }
-    if (one_shot and std.mem.trim(u8, message, " \t\r\n").len == 0) {
+    if (one_shot and std.mem.trim(u8, message, " \t\r\n").len == 0 and !std.mem.eql(u8, message, "-")) {
         try stderr.writeAll("zn chat: empty message\n");
         try stderr.flush();
         return @backingInt(config.ExitCode.usage);
     }
     const ctx: Ctx = .{ .io = io, .gpa = gpa, .arena = arena, .home = home, .o = o, .one_shot = one_shot, .out_tty = out_tty, .message = message, .stdout = stdout, .stderr = stderr };
-    if (!o.local) {
+    if (!o.local and !headless) {
         const t = running.target(io, arena, home);
         if (running.probe(arena, t.port) != null) return remote(ctx, t);
         try log.writeAll("zn chat: no server running; loading the model in this process\n");
+        try log.flush();
+    } else if (headless and !o.local) {
+        try log.writeAll("zn chat: -p runs on the local engine (a running server is not used)\n");
         try log.flush();
     }
 
@@ -305,8 +338,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         .trunk = if (gpu == null) "CPU" else if (dev != null) "GPU (resident decode)" else "GPU (per-matvec)",
         .mtp = o.mtp != null,
     };
-    if (one_shot and o.prompt != null) {
-        // headless: run the task with zn's tools (agent_turn.zig); needs the runtime
+    if (headless) {
+        // -p: one task on the local engine with zn's tools (agent_turn.zig); --output-format honored
         return ctx.driveHeadless(&c, &eng, &tok, &model);
     }
     return ctx.drive(&c);

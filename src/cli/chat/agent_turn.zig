@@ -51,11 +51,17 @@ pub const Agent = struct {
     /// Headless JSON events (or null): sink events for text, tool calls and results.
     events: ?*const fn (ctx: *anyopaque, ev: loop.Event) anyerror!void = null,
     events_ctx: *anyopaque = &.{},
-    /// The stop hook for one-shot runs: true stops generation (Ctrl+C / timeout).
+    /// The stop hook for one-shot runs: true stops generation (Ctrl+C / timeout). Checked
+    /// between tokens, after each prefill chunk, and between loop steps (after tool calls).
     stop_requested: ?*const fn (ctx: *anyopaque) bool = null,
     stop_ctx: *anyopaque = &.{},
     /// grpc-style outcome of the last turn, for stats and the exit code.
     last: GenStats = .{},
+
+    pub fn wantStop(a: Agent) bool {
+        const f = a.stop_requested orelse return false;
+        return f(a.stop_ctx);
+    }
 
     pub fn allowedName(a: Agent, name: []const u8) bool {
         const list = a.allowed orelse return true;
@@ -153,6 +159,9 @@ const Gen = struct {
 
     fn step(ctx: *anyopaque, arena: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const g: *Gen = @ptrCast(@alignCast(ctx));
+        // timeout (or Ctrl+C) between steps -- e.g. after a tool call just ran: stop
+        // before generating anything more; the partial reply stands (loop breaks on no calls)
+        if (g.a.wantStop()) return .{ .ids = &.{}, .calls = &.{}, .truncated = true };
         const e = g.a.eng;
         const s = e.session;
         if (prompt.len >= s.max_context) return error.ContextTooLong;
@@ -198,6 +207,10 @@ const Gen = struct {
         defer live.out.deinit(g.a.gpa);
         defer live.think.deinit(g.a.gpa);
         s.images = images;
+        // a long prefill stops between chunks too, not only between tokens (#4)
+        const saved_hook = s.st.chunk_hook;
+        s.st.chunk_hook = .{ .ctx = &live, .f = Live.onChunk };
+        defer s.st.chunk_hook = saved_hook;
         const n = s.generateStream(arena, prompt, max, im_end, e.params, &live, Live.onToken) catch |err|
             if (err == error.ClientDisconnected and live.stopped) 0 else return err;
         _ = n;
@@ -263,8 +276,16 @@ const Live = struct {
     }
 
     fn wantStop(l: *Live) bool {
-        const f = l.g.a.stop_requested orelse return false;
-        return f(l.g.a.stop_ctx);
+        return l.g.a.wantStop();
+    }
+
+    /// After each prefill chunk: a timeout (or Ctrl+C) stops the prefill like a client leaving.
+    fn onChunk(ctx: *anyopaque) anyerror!void {
+        const l: *Live = @ptrCast(@alignCast(ctx));
+        if (shutdown.requested() or l.wantStop()) {
+            l.stopped = true;
+            return error.ClientDisconnected;
+        }
     }
 
     fn onEvent(l: *Live, ev: sd.Event) !void {

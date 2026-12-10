@@ -31,15 +31,37 @@ const State = struct {
     seen: std.ArrayList([]const u8) = .empty,
     total: usize = 0,
     imports: usize = 0,
+    /// Directories a file may live under (real paths): the project (git root, or the cwd
+    /// without one) and home; anything else -- an escaping @import or symlink -- is refused.
+    roots: [][]const u8 = &.{},
 
-    /// Read (once per path) and sanitize a file; null when it cannot be read.
+    /// Read (once per real path) and sanitize a file; null when missing, outside `roots`
+    /// (by real path, so symlinks count), or unreadable.
     fn readFile(st: *State, path: []const u8) !?[]u8 {
-        for (st.seen.items) |s| if (std.mem.eql(u8, s, path)) return null;
-        try st.seen.append(st.a, path);
-        const raw = std.Io.Dir.cwd().readFileAlloc(st.io, path, st.a, .limited(read_cap)) catch return null;
-        return try sanitize(st.a, raw);
+        const real: []const u8 = blk: {
+            if (std.fs.path.isAbsolute(path)) break :blk std.Io.Dir.cwd().realPathFileAlloc(st.io, path, st.a) catch return null;
+            var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const n = std.Io.Dir.cwd().realPathFile(st.io, path, &b) catch return null;
+            break :blk try st.a.dupe(u8, b[0..n]);
+        };
+        for (st.seen.items) |s| if (std.mem.eql(u8, s, real)) return null;
+        try st.seen.append(st.a, real);
+        var ok = false;
+        for (st.roots) |r| if (beneath(r, real)) {
+            ok = true;
+            break;
+        };
+        if (!ok) return null;
+        const data = std.Io.Dir.cwd().readFileAlloc(st.io, real, st.a, .limited(read_cap)) catch return null;
+        return try sanitize(st.a, data);
     }
 };
+
+fn beneath(root: []const u8, path: []const u8) bool {
+    if (std.mem.eql(u8, root, path)) return true;
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    return root.len == 1 or path[root.len] == '/';
+}
 
 /// The instruction files for a session in `cwd` (absolute), oldest (farthest) first:
 /// ~/.config/zinc/AGENTS.md, ~/.claude/CLAUDE.md, then AGENTS.md and CLAUDE.md in each
@@ -47,6 +69,11 @@ const State = struct {
 pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8, cwd: []const u8) !Instructions {
     var st: State = .{ .a = a, .io = io };
     const dirs = try chain(a, io, cwd);
+    // allowed roots: the project (farthest dir of the chain), and home for its two files
+    var roots: std.ArrayList([]const u8) = .empty;
+    if (dirs.len > 0) if (realDir(a, io, dirs[0])) |rd| try roots.append(a, rd);
+    if (realDir(a, io, home)) |h| try roots.append(a, h);
+    st.roots = roots.items;
     try file(&st, try std.fmt.allocPrint(a, "{s}/.config/zinc/AGENTS.md", .{home}), 1);
     try file(&st, try std.fmt.allocPrint(a, "{s}/.claude/CLAUDE.md", .{home}), 1);
     for (dirs) |d| {
@@ -55,6 +82,13 @@ pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8, cwd: []const u8)
     }
     if (st.blocks.items.len == 0) return .{};
     return .{ .labels = st.labels.items, .text = try std.mem.join(a, "\n\n", st.blocks.items) };
+}
+
+/// The real path of a directory (for the containment roots); null when it does not resolve.
+fn realDir(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]const u8 {
+    var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().realPathFile(io, dir, &b) catch return null;
+    return a.dupe(u8, b[0..n]) catch null;
 }
 
 fn join(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
@@ -67,17 +101,30 @@ fn exists(io: std.Io, path: []const u8) bool {
     return s.kind == .file;
 }
 
+/// Any entry (a `.git` directory, or a worktree file) counts.
+fn hasEntry(io: std.Io, path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
+}
+
 /// `cwd` and each parent up to (and including) the first directory holding a `.git`
-/// entry, farthest first; without one, just `cwd`.
+/// entry, farthest first; without one, just `cwd` (never up to '/').
 fn chain(a: std.mem.Allocator, io: std.Io, cwd: []const u8) ![][]const u8 {
     var up: std.ArrayList([]const u8) = .empty;
     var dir: []const u8 = cwd;
+    var has_git = false;
     while (true) {
         try up.append(a, dir);
-        if (std.Io.Dir.cwd().statFile(io, try join(a, dir, ".git"), .{})) |_| break else |_| {}
+        if (hasEntry(io, try join(a, dir, ".git"))) {
+            has_git = true;
+            break;
+        }
         dir = parent(dir) orelse break;
     }
-    std.mem.reverse([]const u8, up.items);
+    if (!has_git) {
+        up.clearRetainingCapacity();
+        try up.append(a, cwd);
+    } else std.mem.reverse([]const u8, up.items);
     return up.items;
 }
 
@@ -230,6 +277,61 @@ test "caps: a long file is cut, the block is cut at the total cap" {
     try std.testing.expect(got.labels[0].truncated);
     try std.testing.expect(got.text.len <= max_file + 160);
     try std.testing.expect(std.mem.indexOf(u8, got.text, "[Instructions from ") != null);
+}
+
+test "audit1: escaping imports and a symlinked AGENTS.md are refused; no git stops at the cwd" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    const w = struct {
+        fn f(dir: std.Io.Dir, p: []const u8, data: []const u8) !void {
+            try dir.writeFile(std.testing.io, .{ .sub_path = p, .data = data });
+        }
+    }.f;
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo2/.git");
+    try tmp.dir.createDirPath(io, "plain/sub");
+    try w(tmp.dir, "outside.md", "SECRETKEY outside the repo");
+    const abs = try std.fmt.allocPrint(a, "{s}/outside.md", .{root});
+    try w(tmp.dir, "repo/AGENTS.md", try std.fmt.allocPrint(a, "repo rules\n@../outside.md\n@link.md\n@inside.md\n@{s}", .{abs}));
+    try w(tmp.dir, "repo/inside.md", "inside import");
+    try tmp.dir.symLink(io, "../outside.md", "repo/link.md", .{});
+    try tmp.dir.symLink(io, "../outside.md", "repo2/AGENTS.md", .{});
+    try w(tmp.dir, "plain/AGENTS.md", "at the git root");
+    try w(tmp.dir, "plain/sub/AGENTS.md", "sub only");
+    try w(tmp.dir, "AGENTS.md", "above the git root leak");
+    const nohome = try std.fmt.allocPrint(a, "{s}/nohome", .{root});
+
+    const got = try load(a, io, nohome, try std.fmt.allocPrint(a, "{s}/repo", .{root}));
+    try std.testing.expectEqual(@as(usize, 2), got.labels.len); // AGENTS.md + the inside import only
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "inside import") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "SECRETKEY") == null);
+
+    const evil = try load(a, io, nohome, try std.fmt.allocPrint(a, "{s}/repo2", .{root}));
+    try std.testing.expectEqual(@as(usize, 0), evil.labels.len);
+    try std.testing.expectEqualStrings("", evil.text);
+
+    // stops at the git root: plain/ holds .git, so nothing above it loads
+    try tmp.dir.createDirPath(io, "plain/.git");
+    const subcwd = try std.fmt.allocPrint(a, "{s}/plain/sub", .{root});
+    const plain = try load(a, io, nohome, subcwd);
+    try std.testing.expect(std.mem.indexOf(u8, plain.text, "sub only") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.text, "at the git root") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.text, "above the git root leak") == null);
+    const ch = try chain(a, io, subcwd);
+    try std.testing.expectEqual(@as(usize, 2), ch.len);
+    try std.testing.expect(std.mem.endsWith(u8, ch[0], "plain"));
+    try std.testing.expect(std.mem.endsWith(u8, ch[1], "plain/sub"));
+    // no .git anywhere up to '/': the chain is just the cwd, never up to '/'
+    const bare = "/definitely/no/git/here";
+    const bch = try chain(a, io, bare);
+    try std.testing.expectEqual(@as(usize, 1), bch.len);
+    try std.testing.expectEqualStrings(bare, bch[0]);
 }
 
 test "nothing found: no instructions" {

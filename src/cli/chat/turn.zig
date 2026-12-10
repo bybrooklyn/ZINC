@@ -252,14 +252,27 @@ pub const Engine = struct {
     }
 
     /// A cut reply's prompt and tokens, for `cont` (empty `ids`: nothing to continue).
+    /// `images` may alias `last_images` (a generation step passes its own): copy first.
     pub fn keepLast(e: *Engine, ids: []const u32, out: []const u32, images: []const Image, thinking: bool) void {
+        var saved: []Image = &.{};
+        if (images.len > 0) saved = e.gpa.dupe(Image, images) catch &.{};
         e.last_ids.clearRetainingCapacity();
         e.gpa.free(e.last_images);
         e.last_images = &.{};
-        if (ids.len == 0) return;
-        e.last_ids.appendSlice(e.gpa, ids) catch return;
-        e.last_ids.appendSlice(e.gpa, out) catch return e.last_ids.clearRetainingCapacity();
-        e.last_images = e.gpa.dupe(Image, images) catch &.{};
+        if (ids.len == 0) {
+            e.gpa.free(saved);
+            return;
+        }
+        e.last_ids.appendSlice(e.gpa, ids) catch {
+            e.gpa.free(saved);
+            return;
+        };
+        e.last_ids.appendSlice(e.gpa, out) catch {
+            e.last_ids.clearRetainingCapacity();
+            e.gpa.free(saved);
+            return;
+        };
+        e.last_images = saved;
         e.last_thinking = thinking;
     }
 

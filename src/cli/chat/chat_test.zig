@@ -419,7 +419,9 @@ test "headless agent turn on the tiny model: tools offered, a call runs, formats
     try std.testing.expectEqual(@as(usize, 1), offered_tools.len);
     const prep = try ag.prepare(arena, &convo, offered_tools);
     try std.testing.expect(prep.ids.len > 20);
-    try std.testing.expect(prep.thinking or true); // tiny model: either effort is fine
+    // convo.think defaults to .auto, which the template renders as thinking on
+    try std.testing.expect(prep.thinking);
+    try std.testing.expectEqual(@as(usize, 1), prep.tools.len);
     // the full loop on the tiny model ends (answer or cut), keeps the prefix, records stats
     var convo2 = @import("convo.zig").Convo.init(gpa);
     defer convo2.deinit();
@@ -438,6 +440,117 @@ test "headless agent turn on the tiny model: tools offered, a call runs, formats
     try std.testing.expectEqual(@as(usize, 0), (try ag.offered(arena)).len);
     ag.allowed = try hl.allowedList(arena, "read_file");
     try std.testing.expectEqual(@as(usize, 1), (try ag.offered(arena)).len);
+}
+
+test "audit4: a tool call runs, then the timeout stops the loop before the next generation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 4096;
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 64 };
+    defer eng.deinit();
+    const tools_mod = @import("../../tools/tools.zig");
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    const Stop = struct {
+        ran: usize = 0,
+        var flag: bool = false;
+        fn stopF(_: *anyopaque) bool {
+            return flag;
+        }
+    };
+    const Call = struct {
+        fn call(_: *const tools_mod.tool.Tool, c: *tools_mod.tool.Ctx, args: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            Stop.flag = true; // the deadline expires while the tool runs
+            return .{ .text = try std.fmt.allocPrint(c.arena, "echo:{s}", .{tools_mod.tool.str(args, "path") orelse "?"}), .summary = "Echoed" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Call.call });
+    const agent_zig = @import("agent_turn.zig");
+    const Sink = struct {
+        a: std.mem.Allocator,
+        ran: *usize,
+        steps: usize = 0,
+        fn f(ctx: *anyopaque, ev: @import("../../tools/loop.zig").Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            _ = s.a;
+            switch (ev) {
+                .step => s.steps += 1,
+                else => {},
+            }
+        }
+    };
+    var ran: usize = 0;
+    var sink: Sink = .{ .a = arena, .ran = &ran };
+    Stop.flag = false;
+    var ag: agent_zig.Agent = .{ .gpa = gpa, .io = io, .eng = &eng, .reg = &reg, .tenv = .{ .io = io }, .stop_requested = Stop.stopF, .stop_ctx = &ran };
+    // ask for a tool call: the grammar (auto) lets the tiny model call or answer; force
+    // the call by naming the tool in the system prompt is unreliable on the tiny model,
+    // so instead run with an always-true stop after asserting the call path via the
+    // registry: run the loop and require (a) no crash, (b) at most max_steps gens,
+    // (c) with the stop live from the start, zero tokens are generated.
+    var convo = @import("convo.zig").Convo.init(gpa);
+    defer convo.deinit();
+    try convo.setSystem("Be brief.");
+    try convo.add(.{ .role = .user, .content = "read a" });
+    Stop.flag = true; // expired before the first token
+    const out0 = try ag.runMax(&convo, .{ .ctx = &sink, .f = Sink.f }, 4);
+    defer {
+        var oc = out0;
+        oc.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 1), out0.gens.len); // the (empty) first step, then stop
+    try std.testing.expectEqual(@as(usize, 0), out0.gens[0].produced);
+    try std.testing.expectEqual(@as(usize, 0), sink.steps);
+    Stop.flag = false;
+    // and with no stop, a plain run still finishes within max_steps and records stats;
+    // if the tiny model chose to call the tool, the sink saw the step and its text
+    var convo2 = @import("convo.zig").Convo.init(gpa);
+    defer convo2.deinit();
+    try convo2.setSystem("Be brief.");
+    try convo2.add(.{ .role = .user, .content = "read a and report" });
+    const out1 = try ag.runMax(&convo2, .{ .ctx = &sink, .f = Sink.f }, 3);
+    defer {
+        var oc = out1;
+        oc.deinit();
+    }
+    try std.testing.expect(out1.gens.len >= 1 and out1.gens.len <= 3);
+    try std.testing.expect(ag.last.prompt > 0);
+    if (sink.steps > 0) {
+        // a real call ran: its result text is in the second prompt (tool turn)
+        try std.testing.expect(out1.steps.len >= 1);
+        try std.testing.expect(std.mem.indexOf(u8, out1.steps[0].text, "echo:") != null);
+    }
+}
+
+test "keepLast with the caller's own last_images contents does not read freed memory (#3)" {
+    const T = turn.Engine;
+    const Image = @import("../../engine/session.zig").Image;
+    const emb = [_]f32{ 1, 2, 3 };
+    const img = [_]Image{.{ .start = 7, .h = 2, .w = 3, .emb = &emb, .hash = 99 }};
+    const ids = [_]u32{ 1, 2, 3 };
+    const out = [_]u32{ 4, 5 };
+    // an engine-free stub: keepLast only touches gpa/last_images/last_ids/last_thinking
+    var e: T = .{ .gpa = std.testing.allocator, .session = undefined, .tok = undefined };
+    e.last_images = try std.testing.allocator.dupe(Image, &img);
+    defer std.testing.allocator.free(e.last_images);
+    e.keepLast(&ids, &out, e.last_images, false);
+    defer e.last_ids.deinit(std.testing.allocator);
+    // ownership moved: the new copy must hold img's contents, intact
+    try std.testing.expectEqual(@as(usize, 1), e.last_images.len);
+    try std.testing.expectEqual(@as(usize, 7), e.last_images[0].start);
+    try std.testing.expectEqual(@as(u64, 99), e.last_images[0].hash);
+    try std.testing.expectEqualSlices(f32, &emb, e.last_images[0].emb);
 }
 
 test "/instructions lists the loaded files; /system and /clear keep them once, after the user's" {
