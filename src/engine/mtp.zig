@@ -541,7 +541,7 @@ pub const Mtp = struct {
         const i = sampler.argmax(try self.draftLogits(state_hidden, token, pos));
         const out: u32 = if (self.vocab) |v| v[i] else @intCast(i);
         if (self.state.ptrace) {
-            predict_trace.mtpDraft(out, self.state.pos - 1, self.hidden(), if (predict_trace.draft_x_fresh) predict_trace.draft_x[0..self.decoder.cfg.hidden_size] else null);
+            predict_trace.mtpDraft(out, self.state.pos - 1, try self.hidden(), if (predict_trace.draft_x_fresh) predict_trace.draft_x[0..self.decoder.cfg.hidden_size] else null);
             predict_trace.draft_x_fresh = false;
         }
         return out;
