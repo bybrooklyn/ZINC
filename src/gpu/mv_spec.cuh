@@ -261,6 +261,27 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
         mvsBf16<C, T, skinnyRW<C / 8 / T, T, 2>()>(w, x, y, rows, n);                                                     \
     }
 
+// mvs_<fmt>_<C>_<T>_r<RW>: the one-row kernel with RW weight rows a group: x is read once
+// for them and each thread has RW times the weight loads in flight. rowsOut keeps every
+// row's sums the RW = 1 kernel's (same order, same tree), so the outputs are bit for bit.
+// The RW = 1 names above do not move: gpu.zig looks some up by name.
+#define MVS_RW_Q(C, T, RW)                                                                                                \
+    extern "C" __global__ void __launch_bounds__(256) mvs_q8q8_##C##_##T##_r##RW(const unsigned char *w,                  \
+                                                                                const signed char *xq, const float *xs,   \
+                                                                                float *y, unsigned rows) {                \
+        mvsQ8Q8<C, T, RW>(w, xq, xs, y, rows, 1);                                                                          \
+    }
+#define MVS_RW_G(C, T, RW)                                                                                                \
+    extern "C" __global__ void __launch_bounds__(256) mvs_q8g_##C##_##T##_r##RW(const unsigned char *w, const float *x,    \
+                                                                               float *y, unsigned rows) {                 \
+        mvsQ8G<C, T, RW>(w, x, y, rows, 1);                                                                                \
+    }
+#define MVS_RW_B(C, T, RW)                                                                                                \
+    extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T##_r##RW(const void *w, const float *x, float *y, \
+                                                                                 unsigned rows) {                         \
+        mvsBf16<C, T, RW>(w, x, y, rows, 1);                                                                               \
+    }
+
 // mvs_q6q8_<C>_<T> and mms_q6q8_<C>_<T>: MVS_Q's shapes over the q6g row (mvsQ6Q8)
 #define MVS_Q6(C, T)                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256) mvs_q6q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
@@ -274,21 +295,27 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
     }
 
 // Instances: descr.zig's widths x mv_spec.choices (a test checks the PTX has each).
-MVS_Q(256, 4) MVS_Q(256, 8) MVS_Q(256, 16)
-MVS_Q(512, 4) MVS_Q(512, 8) MVS_Q(512, 16) MVS_Q(512, 32)
-MVS_Q(2048, 8) MVS_Q(2048, 16) MVS_Q(2048, 32) MVS_Q(2048, 64) MVS_Q(2048, 128)
-MVS_Q(4096, 16) MVS_Q(4096, 32) MVS_Q(4096, 64) MVS_Q(4096, 128) MVS_Q(4096, 256)
-MVS_Q(8192, 32) MVS_Q(8192, 64) MVS_Q(8192, 128) MVS_Q(8192, 256)
+// MVS_Q2 adds the RW = 2 form, MVS_Q24 also q8q8's RW = 4 where N = C/16/T <= 2 (its
+// registers: v[RW][N] int4 + s[RW][N] + acc[R*RW]), MVS_B2 bf16's RW = 2. rwChoices
+// mirrors these.
+#define MVS_Q2(C, T) MVS_Q(C, T) MVS_RW_Q(C, T, 2) MVS_RW_G(C, T, 2)
+#define MVS_Q24(C, T) MVS_Q2(C, T) MVS_RW_Q(C, T, 4)
+#define MVS_B2(C, T) MVS_B(C, T) MVS_RW_B(C, T, 2)
+MVS_Q2(256, 4) MVS_Q24(256, 8) MVS_Q24(256, 16)
+MVS_Q2(512, 4) MVS_Q2(512, 8) MVS_Q24(512, 16) MVS_Q24(512, 32)
+MVS_Q2(2048, 8) MVS_Q2(2048, 16) MVS_Q2(2048, 32) MVS_Q24(2048, 64) MVS_Q24(2048, 128)
+MVS_Q2(4096, 16) MVS_Q2(4096, 32) MVS_Q2(4096, 64) MVS_Q24(4096, 128) MVS_Q24(4096, 256)
+MVS_Q2(8192, 32) MVS_Q2(8192, 64) MVS_Q2(8192, 128) MVS_Q24(8192, 256)
 MVS_Q6(256, 4) MVS_Q6(256, 8) MVS_Q6(256, 16)
 MVS_Q6(512, 4) MVS_Q6(512, 8) MVS_Q6(512, 16) MVS_Q6(512, 32)
 MVS_Q6(2048, 8) MVS_Q6(2048, 16) MVS_Q6(2048, 32) MVS_Q6(2048, 64) MVS_Q6(2048, 128)
 MVS_Q6(4096, 16) MVS_Q6(4096, 32) MVS_Q6(4096, 64) MVS_Q6(4096, 128) MVS_Q6(4096, 256)
 MVS_Q6(8192, 32) MVS_Q6(8192, 64) MVS_Q6(8192, 128) MVS_Q6(8192, 256)
-MVS_B(256, 4) MVS_B(256, 8) MVS_B(256, 16) MVS_B(256, 32)
-MVS_B(512, 4) MVS_B(512, 8) MVS_B(512, 16) MVS_B(512, 32) MVS_B(512, 64)
-MVS_B(2048, 16) MVS_B(2048, 32) MVS_B(2048, 64) MVS_B(2048, 128) MVS_B(2048, 256)
-MVS_B(4096, 32) MVS_B(4096, 64) MVS_B(4096, 128) MVS_B(4096, 256)
-MVS_B(8192, 64) MVS_B(8192, 128) MVS_B(8192, 256)
+MVS_B2(256, 4) MVS_B2(256, 8) MVS_B2(256, 16) MVS_B2(256, 32)
+MVS_B2(512, 4) MVS_B2(512, 8) MVS_B2(512, 16) MVS_B2(512, 32) MVS_B2(512, 64)
+MVS_B2(2048, 16) MVS_B2(2048, 32) MVS_B2(2048, 64) MVS_B2(2048, 128) MVS_B2(2048, 256)
+MVS_B2(4096, 32) MVS_B2(4096, 64) MVS_B2(4096, 128) MVS_B2(4096, 256)
+MVS_B2(8192, 64) MVS_B2(8192, 128) MVS_B2(8192, 256)
 
 // k_q6_unpack: q6g rows to the int8 rows uploadQ8 makes (the codes, the f16 scales, zero padding),
 // one block a row; the int8 GEMMs then read a q6 weight through a scratch copy
