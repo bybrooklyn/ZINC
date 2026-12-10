@@ -126,7 +126,9 @@ pub const Agent = struct {
             break :blk tools_settings.get().mode;
         };
         const tok: *const bpe.Tokenizer = if (a.eng_is_stub) undefined else a.eng.tok;
-        return .{ .tok = tok, .gen = .{ .ctx = gen orelse &.{}, .step = Gen.step }, .reg = a.reg, .tenv = &a.tenv, .mode = mode, .max_steps = max_steps };
+        // A harness path (local zn chat -p): the doom guard and the session
+        // repeat guard are on, as for every other harness turn.
+        return .{ .tok = tok, .gen = .{ .ctx = gen orelse &.{}, .step = Gen.step }, .reg = a.reg, .tenv = &a.tenv, .mode = mode, .max_steps = max_steps, .doom_guard = true };
     }
 
     /// `max_steps` 0: the registry's default (8).
@@ -234,6 +236,10 @@ const Gen = struct {
         defer live.out.deinit(g.a.gpa);
         defer live.think.deinit(g.a.gpa);
         s.images = images;
+        // harness turn: the repeat guard may end a looping reply
+        const saved_guard = s.guard_repeat;
+        s.guard_repeat = true;
+        defer s.guard_repeat = saved_guard;
         // a long prefill stops between chunks too, not only between tokens (#4)
         const saved_hook = s.st.chunk_hook;
         s.st.chunk_hook = .{ .ctx = &live, .f = Live.onChunk };

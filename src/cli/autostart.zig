@@ -45,14 +45,13 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, t: runni
     const serve_args = try a.alloc([]const u8, 2);
     serve_args[0] = "--model";
     serve_args[1] = dir;
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    const ok = try launch.ensureServerOpts(io, a, home, t.port, serve_args, &w, .{
+    // Straight to `out`: live progress, and no fixed buffer to overflow
+    // (a WriteFailed mid-launch would skip killing a timed-out server).
+    const ok = try launch.ensureServerOpts(io, a, home, t.port, serve_args, out, .{
         .exe_override = o.exe_override,
         .timeout_s = o.timeout_s,
         .poll_ms = o.poll_ms,
     });
-    try out.writeAll(w.buffered());
     try out.flush();
     if (ok) return true;
     const logp = try std.fmt.allocPrint(a, "{s}/.zinc/serve.log", .{home});

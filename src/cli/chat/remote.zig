@@ -26,6 +26,19 @@ pub const Remote = struct {
     /// the server's message for the last failed reply
     err_buf: [256]u8 = undefined,
     err_msg: []const u8 = "",
+    /// Stable per-process conversation id sent as zinc_conversation: without
+    /// it every harness turn names a fresh workspace/shell and "always"
+    /// approvals last one turn. Set by init/ensureConvId.
+    conv_id_buf: [24]u8 = undefined,
+    conv_id: []const u8 = "",
+
+    pub fn ensureConvId(r: *Remote) void {
+        if (r.conv_id.len > 0) return;
+        var seed: [8]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().random(&seed);
+        const n = std.mem.readInt(u64, &seed, .little);
+        r.conv_id = std.fmt.bufPrint(&r.conv_id_buf, "chatremote-{x:0>12}", .{n}) catch "chatremote-0";
+    }
 
     /// The server's defaults from /props (sampling, context, images).
     pub fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator, port: u16, key: ?[]const u8) !Remote {
@@ -69,7 +82,8 @@ pub const Remote = struct {
     }
 
     /// The request: sampling settings, then the conversation's own fields.
-    pub fn body(r: *const Remote, a: std.mem.Allocator, convo: *const Convo) ![]u8 {
+    pub fn body(r: *Remote, a: std.mem.Allocator, convo: *const Convo) ![]u8 {
+        r.ensureConvId();
         const c = try convo.toJson(a);
         var out: std.Io.Writer.Allocating = .init(a);
         const w = &out.writer;
@@ -77,7 +91,7 @@ pub const Remote = struct {
         const last = convo.last();
         const think = think_level.budget(convo.think, if (last) |m| m.content else "") orelse 0;
 
-        try w.print("{{\"stream\":true,{s}\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.answer() + think });
+        try w.print("{{\"stream\":true,{s}\"zinc_conversation\":\"{s}\",\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.conv_id, r.answer() + think });
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
         // send only the sampling fields the user set (given bits): per-turn defaults are the server's
         {
@@ -307,6 +321,9 @@ test "the request carries the settings and the conversation" {
     const b = try r.body(a, &c);
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, b, .{});
     try std.testing.expect(v.object.get("stream").?.bool);
+    // a stable zinc_conversation rides every turn (warm shells + approvals persist)
+    try std.testing.expect(v.object.get("zinc_conversation").?.string.len > 0);
+    const conv1 = v.object.get("zinc_conversation").?.string;
     // the answer's 99 and an auto thinking budget for a short message
     try std.testing.expectEqual(@as(i64, 99 + 512), v.object.get("max_tokens").?.integer);
     try std.testing.expect(v.object.get("thinking_budget") == null);
@@ -314,6 +331,7 @@ test "the request carries the settings and the conversation" {
     const b2 = try r.body(a, &c);
     const v2 = try std.json.parseFromSliceLeaky(std.json.Value, a, b2, .{});
     try std.testing.expectEqual(@as(i64, 399), v2.object.get("max_tokens").?.integer);
+    try std.testing.expectEqualStrings(conv1, v2.object.get("zinc_conversation").?.string); // stable across turns
     try std.testing.expectEqual(@as(i64, 300), v2.object.get("thinking_budget").?.integer);
     try std.testing.expectEqual(@as(i64, 7), v.object.get("seed").?.integer);
     try std.testing.expectEqual(@as(i64, 5), v.object.get("top_k").?.integer);

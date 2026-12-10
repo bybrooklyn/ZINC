@@ -456,26 +456,37 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         const t_execute = nowNs();
         var segs: std.ArrayList(Seg) = .empty;
         try segs.append(a, .{ .text = "<|im_end|>\n", .special = true });
-        // Streaming assumes calls run one after another: a parallel round
-        // (tools-instant) streams only in the serial path, never the parallel
-        // workers. `pending` chains this step's streamers; after a rollback
-        // the next call re-bases on `history` (pending is null again).
-        const use_stream = env.prefill != null and !env.parallel;
+        // Streaming assumes calls run one after another: a round is serial when
+        // parallel is off OR it has at most one call (a single harness call
+        // still streams while its tool runs). Serial rounds run through
+        // callOneFlag with the stream context, and each call's .step event
+        // and doom check fire right after that call (API event order).
+        const serial = !env.parallel or builtin.items.len <= 1;
         var pending: ?*Streamer = null;
         defer freeStreamers(&pending);
-        const called = blk: {
-            if (!env.parallel) {
-                const res = try a.alloc(Called, builtin.items.len);
-                for (builtin.items, res) |p, *c| c.* = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing, if (use_stream and !finishing) .{ .history = history, .pending = &pending } else null);
-                break :blk res;
-            }
-            break :blk try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
-        };
-        for (called, builtin.items) |s, p| {
+        // Once one call in a step does not stream, stop streaming for the
+        // step: later calls would re-base on [] and evict the session cache.
+        var streamable = env.prefill != null and serial and !finishing;
+        const called = if (serial) try a.alloc(Called, builtin.items.len) else try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
+        for (builtin.items, 0..) |p, ci| {
+            const s = if (serial) blk: {
+                const c = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing, if (streamable) .{ .history = history, .pending = &pending } else null);
+                if (pending) |cur| {
+                    if (!cur.began()) streamable = false;
+                }
+                break :blk c;
+            } else called[ci];
             var step = s.step;
             step.round = n;
             try steps.append(a, step);
-            try sink.send(.{ .step = step });
+            // A sink failure here must roll back the stream this step fed
+            // (the worker is already joined by callOneFlag; freeStreamers
+            // below joins again, harmlessly).
+            sink.send(.{ .step = step }) catch |e| {
+                if (pending) |_| if (env.prefill) |pf| pf.rollback(pf.ctx);
+                freeStreamers(&pending);
+                return e;
+            };
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
             // answer-now cancels must not count toward the doom streak (they never ran)
             const doom = !finishing and !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
@@ -684,11 +695,11 @@ const Streamer = struct {
     fn finish(s: *Streamer, text: []const u8, max_result: usize) void {
         if (s.join()) return;
         s.take();
-        const began = s.started;
+        const was_begun = s.started;
         const failed = s.bad or s.err != null;
         const emitted = s.bytes.items;
         s.lock.unlock();
-        if (!began) return;
+        if (!was_begun) return;
         if (failed) {
             s.fail();
             return;
@@ -733,6 +744,12 @@ const Streamer = struct {
         return s.bad or (s.err != null and s.started);
     }
 
+    fn began(s: *Streamer) bool {
+        s.take();
+        defer s.lock.unlock();
+        return s.started;
+    }
+
     fn fail(s: *Streamer) void {
         s.take();
         s.bad = true;
@@ -754,6 +771,7 @@ fn freeStreamers(pending: *?*Streamer) void {
     var cur = pending.*;
     while (cur) |s| {
         const prev = s.prev;
+        _ = s.join(); // never free buffers under a running worker thread
         s.deinit();
         cur = prev;
     }
@@ -909,7 +927,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
         const ea = e.arena.allocator();
         e.id = id;
         e.args = args;
-        e.ctx = .{ .arena = ea, .env = env.tenv, .conversation = conversation, .first_source = o.cites.next(), .turn = &o.cites, .reg = env.reg, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
+        e.ctx = .{ .arena = ea, .env = env.tenv, .conversation = conversation, .first_source = o.cites.next(), .turn = &o.cites, .reg = env.reg, .harness_warm = o.harness_warm, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
         if (env.parallel) {
             e.prog = .{ .g = guard, .id = id };
             e.ctx.progress = Prog.progress;
@@ -1044,9 +1062,11 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
     const t0 = nowMs();
     var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites, .reg = env.reg, .harness_warm = o.harness_warm, .prefetch = if (std.mem.eql(u8, t.name, "web_search")) env.tenv.prefetch else null };
+    // Function scope: ctx.progress_ctx points at prog for the whole call
+    // (a block-local would dangle once the tool runs).
+    var g: SinkGuard = .{ .sink = sink };
+    var prog: Prog = .{ .g = &g, .id = id };
     if (env.parallel) { // harness only (agent sets parallel from turn mode): progress lines + first-byte retry in the tool
-        var g: SinkGuard = .{ .sink = sink };
-        var prog: Prog = .{ .g = &g, .id = id };
         ctx.progress = Prog.progress;
         ctx.progress_ctx = &prog;
     }
@@ -1071,6 +1091,12 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     }
     // the grow ticket's slot is free while the tool runs (item 6)
     if (env.prefill) |pf| if (pf.release_for_tool) |rel| rel(pf.ctx);
+    // Worker started: failure to merge/clip must join it and roll back, never
+    // free its buffers under a running thread (freeStreamers also joins).
+    errdefer if (streamer) |s| {
+        _ = s.join();
+        if (s.began()) env.prefill.?.rollback(env.prefill.?.ctx);
+    };
     const raw: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
     const res = try tool.intoTurn(&o.cites, a, raw); // one number per page across the turn
     const text = try tool.clip(a, res.text, env.tenv.max_result);

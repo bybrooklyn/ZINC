@@ -55,6 +55,7 @@ const Run = struct {
 
     fn fetchWithKey(r: *Run, what: []const u8, key: []const u8, url: []const u8, o: web.Options, sink: ?*Task) ?web.Page {
         const page = web.getFlag(r.a, r.io, url, o, if (sink) |t| &t.abandoned else null) catch |e| {
+            if (e == error.Canceled) return null; // a losing racer: never a failure
             if (sink) |t| {
                 t.failed = true;
                 t.noteE(r.a, "{s} failed ({s})", .{ what, @errorName(e) });
@@ -126,8 +127,8 @@ const Task = struct {
     gap_ms: u64,
     kind: TaskKind,
     /// Set when the race ends: this engine abandons its wait (see web.getFlag:
-    /// the test Io is single-threaded, so Group.cancel cannot interrupt a
-    /// blocking ask — a real flag can).
+    /// Group.cancel cannot promptly interrupt a blocking fetch on another
+    /// thread — a real flag polled beside the wait can).
     abandoned: std.atomic.Value(bool) = .init(false),
     /// What `Found.engine` says (public instances: their host, as before).
     engine_name: ?[]const u8 = null,
@@ -198,14 +199,19 @@ fn race(r: *Run, tasks_in: []Task) !?Found {
     // Each engine asks on its own real thread and posts its index when done.
     // The caller takes answers as they land: the first with hits wins and the rest
     // are flagged abandoned and joined at once (nothing outlives the arena) —
-    // never waited for, never parsed. Real threads, not Io.Group: the test Io
-    // is single-threaded (init_single_threaded: no concurrency, no cancelation),
-    // so a Group task would run inline here and the hanging engine would block
-    // the queue for its whole timeout.
+    // never waited for, never parsed. Real threads, not Io.Group: grading the
+    // runner's Io (Io.Threaded) gives no cancelation that reaches a blocking
+    // fetch on another thread, so an abandoned flag polled beside the wait is
+    // the mechanism; a Group task would run to its own deadline instead.
     var qbuf: [8]usize = undefined;
     var q: std.Io.Queue(usize) = .init(&qbuf);
     var threads: [8]?std.Thread = @splat(null);
-    for (racers, 0..) |tk, k| threads[k] = std.Thread.spawn(.{}, askTask, .{ r, tk, k, &q }) catch null;
+    // A spawn failure must not leave a racer that never posts (q.getOne would
+    // block forever): run that ask inline instead, as before threads existed.
+    for (racers, 0..) |tk, k| {
+        threads[k] = std.Thread.spawn(.{}, askTask, .{ r, tk, k, &q }) catch null;
+        if (threads[k] == null) askTask(r, tk, k, &q);
+    }
     defer for (racers) |tk| tk.abandoned.store(true, .release);
     defer for (threads) |t| if (t) |th| th.join();
     var winner: ?*Task = null;
@@ -231,8 +237,13 @@ fn race(r: *Run, tasks_in: []Task) !?Found {
     }
     // Abandon whatever has not answered yet (the defers above are then no-ops:
     // answered engines ignore the flag; the joins wait only for the unwind).
+    // Join each thread once and null its handle, so the defer above cannot
+    // join it a second time.
     for (racers) |tk| tk.abandoned.store(true, .release);
-    for (threads) |t| if (t) |th| th.join();
+    for (&threads) |*t| if (t.*) |th| {
+        th.join();
+        t.* = null;
+    };
     // Notes in engine order, for every engine that answered or failed — a loser
     // that failed or answered empty keeps its note; an engine cancelled
     // mid-flight says nothing. Every answered engine's note survives, even a

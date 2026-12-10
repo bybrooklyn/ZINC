@@ -328,9 +328,15 @@ const Gen = struct {
         if (g.cfg.scheduler) |s| {
             const ga = s.gpa;
             const t = try ga.create(@import("lane.zig").Ticket);
-            errdefer ga.destroy(t);
+            // One owner per allocation: errdefers own t and owned0 until a
+            // path below hands them over (the scheduler's retire, or
+            // cancelGrow destroying t). On the timeout path cancelGrow has
+            // destroyed t, so disarm the t errdefer before returning.
+            var t_owned = true;
+            errdefer if (t_owned) ga.destroy(t);
             const owned0 = try ga.dupe(u32, prompt);
-            errdefer ga.free(owned0);
+            var owned0_owned = true;
+            errdefer if (owned0_owned) ga.free(owned0);
             t.* = .{ .prompt = owned0, .images = g.images, .max_tokens = 0, .stop_id = null, .params = .{}, .prng = .init(0), .grow_mode = true };
             g.grow_t = t;
             s.queue.submit(s.queue.ctx, t);
@@ -342,8 +348,10 @@ const Gen = struct {
                 t.lock.unlock();
                 if (done or err != null) break;
                 if (spins >= 200) {
+                    // cancelGrow owns t now (it destroys it); the scheduler
+                    // owns nothing yet, so owned0 is still ours to free.
                     g.cancelGrow();
-                    ga.free(owned0);
+                    t_owned = false;
                     return error.StreamRefused;
                 }
                 spins += 1;
@@ -354,17 +362,22 @@ const Gen = struct {
             const started = t.start;
             const admitted = t.admitted.load(.acquire);
             t.lock.unlock();
-            ga.free(owned0);
             if (err) |e| {
+                // Never admitted: errdefers free t and owned0; clear grow_t
+                // so no later cancelGrow touches the freed ticket.
                 g.grow_t = null;
-                ga.destroy(t);
                 return e;
             }
             if (!admitted) {
                 g.grow_t = null;
-                ga.destroy(t);
                 return error.StreamRefused;
             }
+            // Admitted: begin() already copied owned0 into t.owned (the
+            // scheduler's retire frees t.owned, never owned0), so free
+            // owned0 here; the scheduler owns t from here on.
+            owned0_owned = false;
+            ga.free(owned0);
+            t_owned = false;
             g.stream_fed += prompt.len -| started;
             return;
         }

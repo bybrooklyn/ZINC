@@ -261,3 +261,28 @@ test "race: an engine that sent keeps its slot; one cancelled unsent hands it ba
     try testing.expect(f.p.slot(io, tasks[1].key, gap_ms) == null); // sent: gap kept
     try testing.expect(f.p.slot(io, tasks[0].key, gap_ms) == null); // began: gap kept too
 }
+
+test "race: a cancelled loser is not marked failed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fx = .{};
+    const rs = [_]fake.Reply{
+        .{ .path = "/hang/", .hang = true },
+        .{ .path = "/ddg-ok/", .body = ddg_page },
+    };
+    f.s.replies = &rs;
+    try f.s.start();
+    defer f.s.stop();
+    var o = try f.opts(a, "/hang/?q=");
+    o.timeout_ms = 30_000;
+    var r = chain.testRun(a, o);
+    var tasks = [_]chain.TestTask{
+        .{ .what = "Hang", .url = try f.url(a, "/hang/?q=x"), .o = o, .gap_ms = 0, .kind = .ddg },
+        .{ .what = "DuckDuckGo", .url = try f.url(a, "/ddg-ok/?q=x"), .o = o, .gap_ms = 0, .kind = .ddg },
+    };
+    const got = try chain.testRace(&r, &tasks);
+    try testing.expect(got != null);
+    try testing.expect(!tasks[0].failed); // cancelled loser: never failed
+    try testing.expect(tasks[0].note_buf == null or std.mem.indexOf(u8, tasks[0].note_buf.?, "Canceled") == null);
+}

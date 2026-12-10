@@ -54,8 +54,13 @@ const Echo = struct {
 const Events = struct {
     a: std.mem.Allocator,
     log: std.ArrayList(u8) = .empty,
+    fctx: ?*const fn (ctx: *anyopaque, ev: loop.Event) anyerror!void = null,
+    fopaque: ?*anyopaque = null,
+    fail_on: ?[]const u8 = null,
     fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
         const e: *Events = @ptrCast(@alignCast(ctx));
+        if (e.fail_on) |w| if (ev == .step and std.mem.eql(u8, ev.step.name, w)) return error.Boom;
+        if (e.fctx) |fc| return fc(e.fopaque.?, ev);
         switch (ev) {
             .zinc => |z| try e.log.print(e.a, "{s}\n", .{z}),
             .client_call => |c| try e.log.print(e.a, "client {s} {s}\n", .{ c.name, c.arguments }),
@@ -111,6 +116,7 @@ const Rec = struct {
     begin_bases: std.ArrayList(usize) = .empty, // history len at each begin
     fed_at_rollback: usize = 0,
     fail_at: usize = 0,
+    fail_begin: bool = false,
     fed_n: usize = 0,
     cap_fed: usize = 0, // tokens fed by the stream under the cap test
     fn prefiller(r: *Rec) loop.Prefiller {
@@ -118,6 +124,7 @@ const Rec = struct {
     }
     fn begin(ctx: *anyopaque, _: std.mem.Allocator, history: []const u32, _: []const loop.Seg) anyerror!void {
         const r: *Rec = @ptrCast(@alignCast(ctx));
+        if (r.fail_begin) return error.Boom;
         r.begins += 1;
         r.begin_bases.append(std.heap.c_allocator, history.len) catch {};
     }
@@ -239,7 +246,8 @@ test "streamed prefill: driver failure rolls back; cap stops streaming; parallel
         try testing.expect(fed_text.len <= 40 + 8); // a token can straddle by <1 piece
         try testing.expect(std.mem.indexOf(u8, o.steps[0].text, "[... cut:") != null);
     }
-    // item 8: a parallel round never streams (serial path only)
+    // item 8 (corrected): a parallel env still streams a single-call round
+    // (serial); only a multi-call parallel round never streams.
     {
         var rec: Rec = .{};
         defer rec.deinit();
@@ -248,9 +256,23 @@ test "streamed prefill: driver failure rolls back; cap stops streaming; parallel
         const tenv: tool.Env = .{ .max_result = 1 << 20 };
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller(), .parallel = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), rec.begins);
+        try testing.expectEqual(@as(usize, 1), rec.finishes);
+        try testing.expect(o.steps[0].ok);
+    }
+    {
+        var rec: Rec = .{};
+        defer rec.deinit();
+        const slow2 = "<tool_call>\n<function=slow>\n</function>\n</tool_call>";
+        var script: Script = .{ .tok = &tok, .replies = &.{ slow_call ++ slow2, "done" } };
+        var ev: Events = .{ .a = a };
+        const tenv: tool.Env = .{ .max_result = 1 << 20 };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller(), .parallel = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 2), o.steps.len);
         try testing.expectEqual(@as(usize, 0), rec.begins);
         try testing.expectEqual(@as(usize, 0), rec.fed.items.len);
-        try testing.expect(o.steps[0].ok);
+        try testing.expect(o.steps[0].ok and o.steps[1].ok);
     }
 }
 
@@ -981,4 +1003,127 @@ test "description arg: ignored by the tool, carried on the step and the events" 
     try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"description\":\"Read the notes file\"") != null);
     const stored = try std.json.Stringify.valueAlloc(a, o.steps, .{});
     try testing.expect(std.mem.indexOf(u8, stored, "\"description\":\"Read the notes file\"") != null);
+}
+
+test "streamed prefill: parallel env with one call streams; a never-begun streamer stops the step's streaming" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    try reg.add(.{ .name = "warm_code", .description = "w", .schema = "{}", .call = StreamSlow.callWarm });
+    const warm_call = "<tool_call>\n<function=warm_code>\n</function>\n</tool_call>";
+    const tenv: tool.Env = .{ .max_result = 1 << 20 };
+    // parallel env, single call: must stream (the harness single-call fast path)
+    {
+        var rec: Rec = .{};
+        defer rec.deinit();
+        var script: Script = .{ .tok = &tok, .replies = &.{ slow_call, "done" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller(), .parallel = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), rec.begins);
+        try testing.expectEqual(@as(usize, 1), rec.finishes);
+        try testing.expect(rec.fed.items.len > 10);
+    }
+    // warm (never emits, never begins) then slow in the same step: the slow
+    // call must NOT begin on the never-begun streamer's empty base
+    {
+        var rec: Rec = .{};
+        defer rec.deinit();
+        var script: Script = .{ .tok = &tok, .replies = &.{ warm_call ++ slow_call, "done" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller(), .parallel = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 2), o.steps.len);
+        try testing.expectEqual(@as(usize, 0), rec.begins);
+        try testing.expectEqual(@as(usize, 0), rec.finishes);
+    }
+}
+
+const OrderRec = struct {
+    a: std.mem.Allocator,
+    seq: std.ArrayList(u8) = .empty,
+    fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+        const o: *OrderRec = @ptrCast(@alignCast(ctx));
+        switch (ev) {
+            .zinc => |z| {
+                if (std.mem.indexOf(u8, z, "\"tool_start\"") != null) try o.seq.append(o.a, 'S');
+                if (std.mem.indexOf(u8, z, "\"tool_end\"") != null) try o.seq.append(o.a, 'E');
+            },
+            .step => try o.seq.append(o.a, 'P'),
+            else => {},
+        }
+    }
+};
+
+test "serial step events interleave: each .step right after its call, before the next runs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    try reg.add(.{ .name = "other", .description = "o", .schema = "{}", .call = StreamSlow.callSlow });
+    const other_call = "<tool_call>\n<function=other>\n</function>\n</tool_call>";
+    const tenv: tool.Env = .{ .max_result = 1 << 20 };
+    var script: Script = .{ .tok = &tok, .replies = &.{ slow_call ++ other_call, "done" } };
+    var ord: OrderRec = .{ .a = a };
+    defer ord.seq.deinit(a);
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ord, .f = OrderRec.f });
+    defer o.deinit();
+    // S E P S E P: each step event right after its tool_end, before the next call
+    try testing.expectEqualStrings("SEPSEP", ord.seq.items);
+}
+
+test "a sink failure on .step after streaming rolls back and joins the worker" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    const tenv: tool.Env = .{ .max_result = 1 << 20 };
+    var rec: Rec = .{};
+    defer rec.deinit();
+    var script: Script = .{ .tok = &tok, .replies = &.{ slow_call, "done" } };
+    var ev: Events = .{ .a = a, .fail_on = "slow" };
+    try testing.expectError(error.Boom, loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller() }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f }));
+    // the streamed tokens were rolled back before the error escaped (never
+    // freed under a running worker)
+    try testing.expectEqual(@as(usize, 1), rec.rollbacks);
+}
+
+test "runRound carries harness_warm into the parallel ctx" {
+    const WarmSeen = struct {
+        fn call(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+            return .{ .text = try c.arena.dupe(u8, if (c.harness_warm) "warm" else "cold"), .summary = "s" };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "warm_code", .description = "w", .schema = "{}", .call = WarmSeen.call });
+    try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    const tenv: tool.Env = .{ .max_result = 1 << 20 };
+    const warm_call = "<tool_call>\n<function=warm_code>\n</function>\n</tool_call>";
+    const other_call = "<tool_call>\n<function=slow>\n</function>\n</tool_call>";
+    var script: Script = .{ .tok = &tok, .replies = &.{ warm_call ++ other_call, "done" } };
+    var ev: Events = .{ .a = a };
+    var o: loop.Outcome = .{ .arena = .init(testing.allocator), .harness_warm = true };
+    defer o.deinit();
+    try loop.runInto(&o, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .parallel = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    try testing.expectEqual(@as(usize, 2), o.steps.len);
+    try testing.expectEqualStrings("warm", o.steps[0].text);
 }
