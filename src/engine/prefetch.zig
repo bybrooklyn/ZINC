@@ -444,7 +444,10 @@ pub const Slot = struct {
         const partial = if (tier) |t| t.budget.load(.acquire) < t.total else false;
         const o = force orelse blk: {
             if (flag_is("ZINC_PREFETCH", "0")) return null; // the documented off switch, even with a tier
-            break :blk envOpts() orelse defaultOpts(partial, std.Thread.getCpuCount() catch 1, flag("ZINC_PREFETCH_OFF")) orelse return null;
+            // GPU routing / the GPU loop are a different strategy for the same misses: an automatic
+            // prefetcher would silently replace an explicit choice of theirs (only ZINC_PREFETCH=1 combines them)
+            const xr = @import("xroute.zig");
+            break :blk envOpts() orelse defaultOpts(partial, std.Thread.getCpuCount() catch 1, flag("ZINC_PREFETCH_OFF") or xr.on or xr.loop) orelse return null;
         };
         const c = &model.cfg;
         const L = model.layers.len;
