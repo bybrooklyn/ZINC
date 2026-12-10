@@ -109,6 +109,9 @@ pub fn devstep(gpa: std.mem.Allocator, gpu: ?*engine.Gpu, model: *const engine.M
 }
 
 test "item 3: gpu_fallback text is printed when the GPU is unavailable" {
+    // asks the hal for a GPU that does not exist on purpose; under ZINC_REQUIRE_GPU=1 the runner counts any
+    // refused GPU as a failure (testkit.gpuRefused), so it runs in the steps without that flag
+    if (@import("../testkit.zig").requireGpu()) return error.SkipZigTest;
     // setup() installs a plan in placement.current (plan.startup); restore it
     // (the test-runner guard fails a test that leaks it, like plan.zig's test).
     const before_p = engine.placement.current;
