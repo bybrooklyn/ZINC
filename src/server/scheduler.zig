@@ -396,7 +396,7 @@ pub const Scheduler = struct {
         return &s.slots.sessions[slot].?;
     }
 
-    fn begin(s: *Scheduler, t: *Ticket, slot: usize) !void {
+    pub fn begin(s: *Scheduler, t: *Ticket, slot: usize) !void {
         const ss = s.sessionOf(slot);
         ss.st.dev = null; // decode steps go through batch_dev
         ss.prefixes = &s.cache;
@@ -684,17 +684,26 @@ pub const Scheduler = struct {
     }
 
     /// Re-admit a parked grow ticket (its fed prefix is preserved); blocks
-    /// until a slot is free, as admission normally would. A ticket that was
-    /// never parked (parkGrows has not run, or it finished admitting after
-    /// the park was armed) is already back: `back` reads parked-and-not-
-    /// released, which also covers beginParked clearing both flags.
+    /// until a slot is free, as admission normally would. Under one lock:
+    /// never parked -> already back; parked but the slot was never released
+    /// (parkGrows has not run) -> cancel the park, already back; released ->
+    /// want_back and wait for unparkGrows/beginParked to clear both flags.
     pub fn reacquireGrow(s: *Scheduler, t: *Ticket) !void {
         t.take();
+        if (!t.parked) {
+            t.lock.unlock();
+            return; // never parked, or beginParked already brought it back
+        }
+        if (!t.slot_released) {
+            // the park never landed: cancel it here, so parkGrows (which
+            // skips want_back) cannot strand the ticket mid-wait below
+            t.parked = false;
+            t.want_back = false;
+            t.lock.unlock();
+            return;
+        }
         t.want_back = true;
-        const was_parked = t.parked;
-        const was_released = t.slot_released;
         t.lock.unlock();
-        if (!was_parked or !was_released) return; // never parked, or already back
         const io = s.io;
         while (true) {
             t.take();
@@ -754,7 +763,8 @@ pub const Scheduler = struct {
             }
             const slot = s.slots.pickIndex(t.prompt, t.images) catch {
                 if (t.cancel.load(.acquire)) {
-                    s.finish(t);
+                    s.retireReleased(t); // its slot is free: finish() would touch another request's session
+                    s.done(t, error.ClientDisconnected);
                     continue; // active shrank
                 }
                 i += 1;
@@ -762,7 +772,7 @@ pub const Scheduler = struct {
             };
             _ = s.active.orderedRemove(i);
             s.beginParked(t, slot) catch |e| {
-                s.slots.release(slot);
+                s.retireReleased(t);
                 s.done(t, e);
             };
         }
@@ -782,6 +792,26 @@ pub const Scheduler = struct {
             t.fed = r.start;
         }
         try ss.room(t.prompt.len, t.max_tokens);
+        // the stash belongs to the old slot: a rollback must restore THIS
+        // slot's reused end, not the old slot's state (finish() restores it)
+        if (t.stash) |sn| {
+            sn.deinit();
+            s.gpa.destroy(sn);
+            t.stash = null;
+        }
+        if (t.grow_mode) {
+            const sn = try s.gpa.create(Snapshot);
+            var inited = false;
+            errdefer {
+                if (inited) sn.deinit();
+                s.gpa.destroy(sn);
+            }
+            sn.* = try Snapshot.init(s.gpa, &ss.st);
+            inited = true;
+            try sn.save(&ss.st);
+            t.stash = sn;
+            t.stash_img_n = ss.img_hashes.items.len;
+        }
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
@@ -867,7 +897,32 @@ pub const Scheduler = struct {
         };
     }
 
+    /// Retire a ticket whose slot was already released (parked): free its
+    /// own state only, never the (possibly re-owned) old slot's session.
+    fn retireReleased(s: *Scheduler, t: *Ticket) void {
+        t.counts.deinit(s.gpa);
+        if (t.guard) |*g| g.deinit(s.gpa);
+        for (s.active.items, 0..) |x, i| if (x == t) {
+            _ = s.active.orderedRemove(i);
+            break;
+        };
+        _ = s.marks.remove(t);
+        if (t.rd) |r| r.deinit(s.gpa);
+        t.rd = null;
+        t.watch.deinit(s.gpa);
+        if (t.grow_mode) {
+            if (t.stash) |sn| {
+                sn.deinit();
+                s.gpa.destroy(sn);
+                t.stash = null;
+            }
+            t.grow.deinit(s.gpa);
+            t.owned.deinit(s.gpa);
+        }
+    }
+
     fn retire(s: *Scheduler, t: *Ticket) void {
+        if (t.slot_released) return s.retireReleased(t); // parked: the slot is not ours to touch
         const pd = @import("../engine/prefill_dev.zig");
         pd.dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
         pd.dropSel(&s.sessionOf(t.slot).st);

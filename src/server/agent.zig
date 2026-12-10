@@ -282,24 +282,37 @@ const Gen = struct {
     fn cancelGrow(g: *Gen) void {
         const t = g.grow_t orelse return;
         g.grow_t = null;
+        const ga = if (g.cfg.scheduler) |s| s.gpa else g.gpa;
         if (g.grow_released) {
-            // parked: ask back first so the scheduler retires it (releases
-            // its stash/buffers) instead of leaking a live ticket
             t.take();
-            t.want_back = true;
-            t.lock.unlock();
-            g.waitGrow(t);
-            const ga = g.schedGpa();
-            ga.destroy(t);
-            g.grow_released = false;
-            return;
+            if (t.parked and !t.slot_released) {
+                // the park never landed (parkGrows has not run): cancel it
+                // here and take the normal rollback path below
+                t.parked = false;
+                t.want_back = false;
+                t.lock.unlock();
+            } else if (t.parked and t.slot_released) {
+                // truly parked: retire without touching any slot, and set
+                // cancel too, so a tick that re-admits it finishes it at
+                // once instead of leaving it live (unparkGrows' error path
+                // made the same retire; finish() on a released slot would
+                // touch another request's session)
+                t.want_back = true;
+                t.cancel.store(true, .release);
+                t.lock.unlock();
+                g.waitGrow(t);
+                ga.destroy(t);
+                g.grow_released = false;
+                return;
+            } else {
+                t.lock.unlock(); // already back on a slot: normal rollback
+            }
         }
         t.take();
         t.rollback = true;
         t.lock.unlock();
         t.cancel.store(true, .release);
         g.waitGrow(t);
-        const ga = if (g.cfg.scheduler) |s| s.gpa else g.gpa;
         ga.destroy(t);
         g.grow_released = false;
     }
@@ -427,9 +440,11 @@ const Gen = struct {
         const g: *Gen = @ptrCast(@alignCast(ctx));
         g.stream_fed += ids.len;
         if (g.grow_t) |t| {
-            // grow appends are buffered while parked (the tool runs); the
-            // slot comes back at pfFinish, not per feed
+            // main's model: the slot comes back at the first output (and on
+            // each feed), so prefilling overlaps the rest of the tool run;
+            // park only while the tool is silent (release_for_tool, above)
             const ga = g.schedGpa();
+            if (g.grow_released) try g.reacquire();
             t.take();
             defer t.lock.unlock();
             try t.grow.appendSlice(ga, ids);

@@ -129,6 +129,93 @@ pub const long = blk: {
     break :blk p;
 };
 
+/// Admit one grow ticket on a held (no-tick) scheduler: begin() runs, its
+/// prompt is owned, and admission is signalled like pfTryBegin waits for.
+fn admitGrow(s: *Scheduler, prompt: []const u32) !*@import("lane.zig").Ticket {
+    const Ticket = @import("lane.zig").Ticket;
+    const t = try testing.allocator.create(Ticket);
+    errdefer testing.allocator.destroy(t);
+    const owned0 = try testing.allocator.dupe(u32, prompt);
+    errdefer testing.allocator.free(owned0);
+    t.* = .{ .prompt = owned0, .images = &.{}, .max_tokens = 0, .stop_id = null, .params = .{}, .prng = .init(0), .grow_mode = true };
+    try s.begin(t, try s.slots.pickIndex(prompt, &.{}));
+    testing.allocator.free(owned0); // begin() copied owned0 into t.owned
+    return t;
+}
+
+fn boundedWait(done: *std.atomic.Value(bool), timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (!done.load(.acquire)) {
+        if (waited >= timeout_ms) return false;
+        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+        waited += 5;
+    }
+    return true;
+}
+
+test "grow park: reacquire before parkGrows cancels the park (no hang)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    s.hold.store(true, .release); // no scheduler thread: parkGrows never runs
+    try s.start();
+    defer s.hold.store(false, .release);
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t); // arms parked; the slot is NOT released yet
+    // reacquire now: the old code returned with want_back set and waited forever
+    const reacq: *std.atomic.Value(bool) = try gpa.create(std.atomic.Value(bool));
+    defer gpa.destroy(reacq);
+    reacq.store(false, .release);
+    var slot_taken = false; // readable only after reacq fires (thread join orders it)
+    const Th = struct {
+        fn go(s2: *Scheduler, t2: *@import("lane.zig").Ticket, done: *std.atomic.Value(bool), taken: *bool) void {
+            s2.reacquireGrow(t2) catch {};
+            taken.* = slots_busy(s2.slots);
+            done.store(true, .release);
+        }
+        fn slots_busy(sl: *Slots) bool {
+            for (sl.busy) |b| if (b) return true;
+            return false;
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Th.go, .{ s, t, reacq, &slot_taken });
+    try testing.expect(boundedWait(reacq, 5000));
+    th.join();
+    try testing.expect(slot_taken); // the park was cancelled, the slot never left
+    t.take();
+    const flags = .{ t.parked, t.want_back, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ false, false, false }, flags);
+    // hold stays set: ticks below are called directly, never racing the loop
+    _ = s.tick(); // parkGrows must skip the cancelled park (slot_released stays false)
+    t.take();
+    const still = .{ t.parked, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([2]bool{ false, false }, still);
+    // retire cleanly: cancel, then tick (directly, hold still set) to done
+    t.cancel.store(true, .release);
+    var spins: usize = 0;
+    while (spins < 20000) : (spins += 1) {
+        _ = s.tick();
+        t.take();
+        const d = t.done;
+        t.lock.unlock();
+        if (d) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    t.take();
+    const finished = t.done;
+    t.lock.unlock();
+    try testing.expect(finished);
+    gpa.destroy(t);
+    try testing.expect(!slots.busy[0]);
+}
+
 fn check(on_gpu: bool) !void {
     const gpa = testing.allocator;
     var rig: Rig = undefined;

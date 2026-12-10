@@ -361,7 +361,7 @@ pub const Pool = struct {
             }
             return out.result;
         }
-        return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits, .emit = emit });
+        return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits, .emit = capEmit(a, emit, emit_cap) });
     }
 
     /// One warm attempt. Null: no shell could serve (pool full, matching shell busy).
@@ -822,6 +822,7 @@ const Emitter = struct {
     fed: usize = 0, // bytes handed to emit
     buf: std.ArrayList(u8) = .empty, // held back, not yet emitted
     marked: bool = false, // the end marker was seen (and dropped)
+    dead: bool = false, // a push failed: stop emitting (never a partial chunk)
 
     fn deinit(e: *Emitter, a: std.mem.Allocator) void {
         e.buf.deinit(a);
@@ -838,8 +839,14 @@ const Emitter = struct {
     /// everything but a tail that could be a marker straddling reads, and
     /// nothing from the marker on.
     fn push(e: *Emitter, a: std.mem.Allocator, chunk: []const u8) void {
-        if (e.emit == null or e.cap == 0 or e.marked or e.fed >= e.cap) return;
-        e.buf.appendSlice(a, chunk) catch return;
+        if (e.emit == null or e.cap == 0 or e.marked or e.dead or e.fed >= e.cap) return;
+        // a dropped chunk would make the emitted text a hole in the result:
+        // latch emission off instead (finish()'s prefix check then refuses)
+        e.buf.appendSlice(a, chunk) catch {
+            e.dead = true;
+            e.buf.clearRetainingCapacity();
+            return;
+        };
         // hold back only a tail that is itself a prefix of the marker (it may
         // straddle reads); a short burst smaller than the marker still streams
         var hold: usize = 0;
@@ -852,8 +859,10 @@ const Emitter = struct {
         }
         // the separator newline before the marker is ours, not the command's:
         // hold one trailing newline too, so it never streams; finish puts it
-        // back when no marker follows (the usual case)
-        if (hold == 0 and e.buf.items.len > 0 and e.buf.items[e.buf.items.len - 1] == '\n') hold = 1;
+        // back when no marker follows (the usual case). With a marker prefix
+        // held, the newline before that prefix is the separator candidate:
+        // hold it as well, or it streams before the marker completes.
+        if (e.buf.items.len > hold and e.buf.items[e.buf.items.len - hold - 1] == '\n') hold += 1;
         var safe = e.buf.items.len - hold;
         if (std.mem.indexOf(u8, e.buf.items, e.marker)) |at| {
             // the marker line is preceded by our separator newline: only drop
@@ -863,7 +872,11 @@ const Emitter = struct {
             if (safe > 0 and e.buf.items[safe - 1] == '\n') safe -= 1; // our separator
             e.marked = true;
         }
-        const n = @min(safe, e.cap - e.fed);
+        // cut like tool.capBytes: never inside a UTF-8 sequence, so the
+        // streamed text stays a prefix of the shown (clipped) text
+        var cand = @min(safe, e.cap - e.fed);
+        while (cand > 0 and cand < e.buf.items.len and (e.buf.items[cand] & 0xC0) == 0x80) cand -= 1;
+        const n = cand;
         if (n > 0) e.emit.?.put(e.buf.items[0..n]);
         e.fed += n;
         if (e.marked or e.fed >= e.cap) {
@@ -877,10 +890,13 @@ const Emitter = struct {
     /// (nothing when the marker was seen: push stopped before it, and the
     /// separator is ours), so emit sees exactly the stdout, capped.
     fn finish(e: *Emitter, final: []const u8) void {
-        if (e.emit == null or e.cap == 0 or e.marked) return;
+        if (e.emit == null or e.cap == 0 or e.marked or e.dead) return;
         const room = e.cap -| e.fed;
         if (room == 0) return;
-        const held = e.buf.items[0..@min(e.buf.items.len, room)];
+        // cap on a UTF-8 boundary, as in push (never inside a sequence)
+        var held_n = @min(e.buf.items.len, room);
+        while (held_n > 0 and held_n < e.buf.items.len and (e.buf.items[held_n] & 0xC0) == 0x80) held_n -= 1;
+        const held = e.buf.items[0..held_n];
         if (held.len == 0) return;
         if (final.len >= held.len and std.mem.eql(u8, final[final.len - held.len ..], held)) {
             e.emit.?.put(held);
@@ -891,6 +907,29 @@ const Emitter = struct {
 
 fn owned(a: std.mem.Allocator, items: []const u8) []u8 {
     return a.dupe(u8, items) catch @constCast(&[_]u8{});
+}
+
+/// Cap one-shot stdout like the warm path: `cap` bytes on a UTF-8 boundary
+/// (tool.capBytes), so streamed never overruns shown. A cap of 0 emits none.
+fn capEmit(arena: std.mem.Allocator, emit: ?Emit, cap: usize) ?Emit {
+    const e = emit orelse return null;
+    if (cap == 0) return null;
+    const Ctx = struct {
+        inner: Emit,
+        cap: usize,
+        fed: usize = 0,
+        fn put(ctx: *anyopaque, bytes: []const u8) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            if (c.fed >= c.cap) return;
+            var n = @min(bytes.len, c.cap - c.fed);
+            while (n > 0 and n < bytes.len and (bytes[n] & 0xC0) == 0x80) n -= 1;
+            if (n > 0) c.inner.put(bytes[0..n]);
+            c.fed += n;
+        }
+    };
+    const c = arena.create(Ctx) catch return null; // arena-lived, freed with the call
+    c.* = .{ .inner = e, .cap = cap };
+    return .{ .ctx = c, .f = Ctx.put };
 }
 
 /// A bash syntax error from the parse check: prompt, shell alive (died=false).
@@ -1388,4 +1427,47 @@ const py_driver =
 
 test {
     _ = @import("warm_test.zig");
+}
+
+test "emitter: byte at a time, marker split across writes, cap on a utf-8 boundary" {
+    const Sink = struct {
+        fn f(ctx: *anyopaque, bytes: []const u8) void {
+            const buf: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx));
+            buf.appendSlice(std.heap.c_allocator, bytes) catch {};
+        }
+    };
+    const a = std.testing.allocator;
+    // marker (33 bytes) fed one byte at a time: never reaches the sink;
+    // the separator newline before it is ours and is dropped too
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 1 << 20, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        for ("hello\n\n0123456789abcdef0123456789abcdef:42\n") |b| e.push(a, &.{b});
+        // the command's newline streams; our separator before the marker is
+        // dropped and the marker line itself never reaches the sink
+        try std.testing.expectEqualStrings("hello\n", got.items);
+    }
+    // no marker: finish hands back the held tail (the newline push held)
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 1 << 20, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        for ("ab\nc") |b| e.push(a, &.{b});
+        e.finish("ab\nc");
+        try std.testing.expectEqualStrings("ab\nc", got.items);
+    }
+    // multibyte over the cap: cut before the sequence, never inside it
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 3, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        e.push(a, "ab\xc3\xa9cd\xc3\xa9"); // cap 3 lands on the continuation byte
+        try std.testing.expectEqualStrings("ab", got.items);
+        e.finish("ab\xc3\xa9cd\xc3\xa9");
+        try std.testing.expectEqualStrings("ab", got.items);
+    }
 }
