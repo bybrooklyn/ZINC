@@ -290,3 +290,54 @@ test "k_mv_silu_q8_512 equals k_silu_mul_q then mvs_q8q8_512_32, bit for bit" {
     try testing.expectEqualSlices(u32, @ptrCast(got[0]), @ptrCast(got[1]));
     try testing.expect(!gpu.failed);
 }
+
+test "k_mix_qn equals k_mix then k_quant_x over n tokens, bit for bit" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return error.SkipZigTest; // (CUDA only)
+    const H = 2048;
+    const hc = 4;
+    const T = 16;
+    var prng = std.Random.DefaultPrng.init(0x313);
+    const rnd = prng.random();
+    const a = testing.allocator;
+    const ng = try a.alloc(f32, 2 * T * hc * H); // normed, then gate
+    defer a.free(ng);
+    for (ng) |*v| v.* = rnd.floatNorm(f32) * 2;
+    const dng = try gpu.allocF32(ng.len);
+    defer gpu.freeDev(dng);
+    try gpu.put(dng, ng);
+    var bufs: [2][3]hal.DevPtr = undefined; // per way: values, codes, scales
+    for (&bufs) |*b| b.* = .{ try gpu.allocF32(T * H), try gpu.allocF32(T * H / 4), try gpu.allocF32(T * H / 64) };
+    defer for (bufs) |b| for (b) |p| gpu.freeDev(p);
+    for ([_]u32{ 2, 3, T }) |nt| {
+        for (bufs, 0..) |b, way| {
+            var pn = dng;
+            var pg = dng + 4 * T * hc * H;
+            var o = b[0];
+            var q = b[1];
+            var s = b[2];
+            var hh: u32 = H;
+            var hcc: u32 = hc;
+            var nn = nt;
+            if (way == 0) {
+                var p = [_]?*anyopaque{ &pn, &pg, &o, &q, &s, &hh, &hcc, &nn };
+                try gpu.launch(try gpu.func("k_mix_qn"), .{ (H * nt / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+            } else {
+                var p = [_]?*anyopaque{ &pn, &pg, &o, &hh, &hcc, &nn };
+                try gpu.launch(try gpu.func("k_mix"), .{ (H * nt + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+                var cnt: u32 = H * nt;
+                var pq = [_]?*anyopaque{ &o, &q, &s, &cnt };
+                try gpu.launch(try gpu.func("k_quant_x"), .{ (H * nt / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &pq);
+            }
+        }
+        var got: [2][3][]f32 = undefined;
+        for (&got, bufs) |*g, b| for (g, b, [_]usize{ nt * H, nt * H / 4, nt * H / 64 }) |*o, p, len| {
+            o.* = try a.alloc(f32, len);
+            try gpu.get(o.*, p);
+        };
+        defer for (got) |g| for (g) |o| a.free(o);
+        for (0..3) |i| try testing.expectEqualSlices(u32, @ptrCast(got[1][i]), @ptrCast(got[0][i]));
+    }
+    try testing.expect(!gpu.failed);
+}

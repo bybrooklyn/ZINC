@@ -131,6 +131,7 @@ pub const Gpu = struct {
     bcap: usize = 0, // bytes of bq (bs: a sixteenth)
     bq_of: [4]usize = @splat(0), // x, cols, n and kind (0 int8, 1 F16) bq holds; mmDevEach reuses it
     bq_keep: bool = false,
+    bq_pre: bool = false, // rowsQ: a kernel wrote bq for the next multiply (one only)
     // int8 activations for int8 weights (dp4a): set by the device step
     act8: bool = false,
     /// bf16 GEMMs of 17+ tokens on the tensor cores (F16 activations): prefill_dev sets it;
@@ -958,13 +959,46 @@ pub const Gpu = struct {
     }
 
     /// mmDev of each ms[i] into ys[i], all on x: x goes to int8 once.
+    /// Members that went up together run as one skinny multiply (the plain step's launch).
     pub fn mmDevEach(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, ys: []const hal.DevPtr) !void {
-        self.bq_of = @splat(0); // (x may have changed since bq was made)
+        if (!self.bq_pre) self.bq_of = @splat(0); // (x may have changed since bq was made)
         defer self.bq_keep = false; // (on an error too: the next mmDev's x may differ)
-        for (ms, ys, 0..) |m, y, i| {
+        var i: usize = 0;
+        while (i < ms.len) {
             self.bq_keep = i > 0;
-            try self.mmDev(m, n, x, y);
+            if (try self.mmGroup(ms[i..], n, x, ys[i..])) |k| {
+                i += k;
+                continue;
+            }
+            try self.mmDev(ms[i], n, x, ys[i]);
+            i += 1;
         }
+    }
+
+    /// ms[0] and the members uploaded with it after it (2 to 4) in one mms_ launch, each
+    /// into its y; how many ran (null: none, run them one by one).
+    fn mmGroup(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, ys: []const hal.DevPtr) !?usize {
+        if (n < 2 or n > skinny_max or skinny_off or hal.metal or ms.len < 2) return null;
+        const r = self.run0(ms[0..@min(ms.len, 4)]) orelse return null;
+        if (r.n < 2) return null;
+        var out: Out = .{ .y = @splat(ys[r.n - 1]), .e = @splat(@intCast(r.rows)) };
+        var e: usize = 0;
+        for (0..r.n - 1) |j| {
+            out.y[j] = ys[j];
+            e += ms[j].rows;
+            out.e[j] = @intCast(e);
+        }
+        const keep = self.takeKeep(x, ms[0].cols, n);
+        return if (try self.skinnySpec(r.hit, ms[0].enc, r.rows, ms[0].cols, n, x, out, keep)) r.n else null;
+    }
+
+    /// Whether bq holds x's ([n][cols]) int8 copy for this multiply (mmDevEach, rowsQ);
+    /// either way the next multiply asks again.
+    fn takeKeep(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize) bool {
+        const keep = (self.bq_keep or self.bq_pre) and self.bq_of[0] == x and self.bq_of[1] == cols and self.bq_of[2] == n;
+        self.bq_keep = false;
+        self.bq_pre = false;
+        return keep;
     }
 
     /// Y[t] = m X[t] for n tokens, X [n][cols] and Y [n][rows] in VRAM; no copy, no wait.
@@ -1055,9 +1089,11 @@ pub const Gpu = struct {
         // enough 64-row x 32-token blocks to fill the GPU (zn bench gpu: 256x8192 at 256
         // tokens 1090 -> 152 us; 4x8192 is slower on the GEMM at any count)
         const blocks = (dec_rows + 63) / 64 * ((n + 31) / 32);
-        const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == m.cols and self.bq_of[2] == n;
-        self.bq_keep = false;
-        if (n <= skinny_max and !skinny_off and !hal.metal) return self.skinny(w, enc, m.rows, m.cols, n, x, y, keep);
+        const keep = self.takeKeep(x, m.cols, n);
+        if (n <= skinny_max and !skinny_off and !hal.metal) {
+            if (try self.skinnySpec(w, enc, m.rows, m.cols, n, x, .{ .y = @splat(y), .e = @splat(rows) }, keep)) return;
+            return self.skinny(w, enc, m.rows, m.cols, n, x, y, keep);
+        }
         // bf16 weights on the tensor cores: the tokens to F16 (scaled a row), F32 sums
         if (self.bf_tc and !w.q8 and enc == .bf16 and m.rows >= 32 and m.cols % 32 == 0 and !tc_off and !bf_tc_off and self.mod80 != null) {
             if (self.k_bf80 == null) self.k_bf80 = .{ (try self.func80("k_f16_rows")).?, (try self.func80("mm_bf16_tc80")).?, (try self.func80("mm_bf16_tc80s")).? };
@@ -1116,6 +1152,17 @@ pub const Gpu = struct {
         self.bq_of = .{ x, cols, n, 0 };
     }
 
+    /// Where a kernel that leaves x's ([n][cols]) int8 copy as quantRows does (k_group_rms_q,
+    /// k_rank_act_q, k_mix_qn, k_silu_mul_q) writes it, so the next multiply, which must be on
+    /// x and come before x changes, skips quantRows. Null: no int8 x here (or one row: mvDev).
+    pub fn rowsQ(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize) !?struct { xq: hal.DevPtr, xs: hal.DevPtr } {
+        if (!self.act8 or n < 2 or cols % 64 != 0 or hal.metal) return null;
+        try self.ensureBq(n * cols);
+        self.bq_of = .{ x, cols, n, 0 };
+        self.bq_pre = true;
+        return .{ .xq = self.bq, .xs = self.bs };
+    }
+
     /// bq of `bytes` or more, bs of a sixteenth (int8's scale per 64; F16's per token);
     /// prefill makes it before its first chunk.
     pub fn ensureBq(self: *Gpu, bytes: usize) !void {
@@ -1128,9 +1175,41 @@ pub const Gpu = struct {
         self.bcap = bytes;
     }
 
-    /// Y = W X for a few rows of X (rounds): the weights read once, each row summed as
-    /// mvHit sums one. Kernel and T go by the upload group's rows (plain steps run each
-    /// group whole), so a round's rows match plain steps' bit for bit.
+    /// Where an mms_ launch writes: up to 4 members of an upload group, rows [0, e[0]) to
+    /// y[0], [e[0], e[1]) to y[1] and so on (a matrix alone: e all its rows).
+    const Out = struct { y: [4]hal.DevPtr, e: [3]u32 };
+
+    /// Y = W X for a few rows of X (rounds) on the shape-specialized mms_ kernel: the weights
+    /// read once, each row summed as mvHit sums one. Kernel and T go by the upload group's
+    /// rows (plain steps run each group whole), so a round's rows match plain steps' bit for
+    /// bit. False: no such kernel here (nothing launched).
+    fn skinnySpec(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, out: Out, keep: bool) !bool {
+        var pw = w.dev;
+        var px = x;
+        var rows: u32 = @intCast(rows_n);
+        var nn: u32 = @intCast(n);
+        var o = out;
+        const key = @max(rows_n, w.group_rows); // the step's shape
+        const q8q8 = w.q8 and !w.fact and self.act8 and cols_n % 64 == 0;
+        const sf: ?spec.Fmt = if (q8q8) .q8q8 else if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        const fmt = sf orelse return false;
+        const k = (try self.specMulti(fmt, key, cols_n)) orelse return false;
+        if (prof.on) prof.shape(rows_n, cols_n);
+        const sh = spec.shapeMulti(fmt, rows_n, cols_n, k.t);
+        if (q8q8) {
+            try self.quantRows(x, cols_n, n, keep);
+            var pq = self.bq;
+            var ps = self.bs;
+            var p = [_]?*anyopaque{ &pw, &pq, &ps, &o.y[0], &o.y[1], &o.y[2], &o.y[3], &o.e[0], &o.e[1], &o.e[2], &rows, &nn };
+            try self.launch(k.f, sh.grid, sh.block, 0, &p);
+        } else {
+            var p = [_]?*anyopaque{ &pw, &px, &o.y[0], &o.y[1], &o.y[2], &o.y[3], &o.e[0], &o.e[1], &o.e[2], &rows, &nn };
+            try self.launch(k.f, sh.grid, sh.block, 0, &p);
+        }
+        return true;
+    }
+
+    /// skinnySpec's generic twin (mmw_ / mmb_), for shapes without an mms_ kernel.
     fn skinny(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr, keep: bool) !void {
         var pw = w.dev;
         var px = x;
@@ -1139,8 +1218,7 @@ pub const Gpu = struct {
         var cols: u32 = @intCast(cols_n);
         var nn: u32 = @intCast(n);
         var gl: u32 = w.gl;
-        const key = @max(rows_n, w.group_rows); // the step's shape
-        const warp = key >= warp_rows_min;
+        const warp = @max(rows_n, w.group_rows) >= warp_rows_min;
         const ggrid: [3]u32 = .{ if (warp) (rows + 7) / 8 else rows, (nn + 7) / 8, 1 };
         if (w.q6) { // mms_q6q8 at the T mms_q8q8 would take
             if (!self.act8 or cols_n % 64 != 0) return error.Q6NeedsAct8;
@@ -1153,26 +1231,14 @@ pub const Gpu = struct {
             const sh = spec.shapeMulti(.q6q8, rows_n, cols_n, k.t);
             return self.launch(k.f, sh.grid, sh.block, 0, &p);
         }
+        if (prof.on) prof.shape(rows_n, cols_n);
         if (w.q8 and !w.fact and self.act8 and cols_n % 64 == 0) {
             try self.quantRows(x, cols_n, n, keep);
             var pq = self.bq;
             var ps = self.bs;
-            if (prof.on) prof.shape(rows_n, cols_n);
-            if (try self.specMulti(.q8q8, key, cols_n)) |k| {
-                var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &nn };
-                const sh = spec.shapeMulti(.q8q8, rows_n, cols_n, k.t);
-                return self.launch(k.f, sh.grid, sh.block, 0, &p);
-            }
             var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             return self.launch(try self.skinnyFunc(.q8q8, warp), ggrid, .{ 256, 1, 1 }, 0, &p);
         }
-        const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
-        if (prof.on) prof.shape(rows_n, cols_n);
-        if (sf) |fmt| if (try self.specMulti(fmt, key, cols_n)) |k| {
-            var p = [_]?*anyopaque{ &pw, &px, &py, &rows, &nn };
-            const sh = spec.shapeMulti(fmt, rows_n, cols_n, k.t);
-            return self.launch(k.f, sh.grid, sh.block, 0, &p);
-        };
         const g: SkinnyFmt = if (w.q8) .q8 else switch (enc) {
             .bf16 => .bf16,
             .f16 => .f16,
@@ -1223,6 +1289,7 @@ pub const Gpu = struct {
     /// Free bq and bs (a raised prefill's: the next GEMM makes them at its own size).
     pub fn dropBq(self: *Gpu) void {
         self.bq_of = @splat(0);
+        self.bq_pre = false;
         B.free(self.bq);
         B.free(self.bs);
         self.bq = 0;
@@ -1754,8 +1821,8 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     if (hal.metal) return error.SkipZigTest;
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
-    // the fused mv_spec kernels (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_ple_core", "k_q6_unpack", "k_route_ref", "k_rows_scatter" };
+    // the fused mv_spec kernels, k_mix_qn and k_route_t (their unfused twins run on Vulkan)
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_ple_core", "k_q6_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {

@@ -123,6 +123,7 @@ pub const Dev = struct {
     step_id: u32 = 0, // that id
     am_part: Ptr = 0, // k_argmax stage one for one row: [argmax_split][2]
     am_ids: Ptr = 0, // k_argmax's id for one row (as f32 bits)
+    k_mix_qn: ?hal.Func = null, // prefill_dev.pre's k_mix_qn (CUDA only), looked up on use
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
@@ -176,6 +177,7 @@ pub const Dev = struct {
         d.step_id = 0;
         d.am_part = 0;
         d.am_ids = 0;
+        d.k_mix_qn = null;
         d.xr = null;
         d.xr_off = false;
         d.ple_state = null;
@@ -275,7 +277,9 @@ pub const Dev = struct {
         // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
         if (@import("descr.zig").match(c)) |m| {
             gpu.spec.model = m;
-        } else if (!@import("gpu_prec.zig").trunk_q6) {
+        } else if (!@import("gpu_prec.zig").trunk_q6 and c.numLayers() != 1) {
+            // a second device step on this GPU (the MTP head: one layer, no descriptor's pattern)
+            // keeps the main model's, or its rounds and steps would fall back to the generic matvecs
             gpu.spec.model = null;
         }
         if (!@import("builtin").is_test) std.debug.print("kernels: {s}\n", .{if (gpu.spec.model) |m| m.name else "generic"});
