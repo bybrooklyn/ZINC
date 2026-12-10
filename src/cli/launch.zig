@@ -29,7 +29,7 @@ pub const LaunchSpec = struct {
 pub fn agentEnv(a: std.mem.Allocator, agent: Agent, port: u16) ![]const [2][]const u8 {
     const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
     const v1 = if (agent != .claude) try std.fmt.allocPrint(a, "{s}/v1", .{base}) else base;
-    const arr = try a.alloc([2][]const u8, if (agent == .claude) 8 else 2);
+    const arr = try a.alloc([2][]const u8, if (agent == .claude) 9 else 2);
     if (agent == .claude) {
         const rows = [_][2][]const u8{
             .{ "ANTHROPIC_BASE_URL", base },
@@ -40,6 +40,7 @@ pub fn agentEnv(a: std.mem.Allocator, agent: Agent, port: u16) ![]const [2][]con
             .{ "ANTHROPIC_DEFAULT_SONNET_MODEL", zinc_model },
             .{ "ANTHROPIC_DEFAULT_OPUS_MODEL", zinc_model },
             .{ "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1" },
+            .{ "ANTHROPIC_CUSTOM_HEADERS", "X-Zinc-Think: auto" },
         };
         @memcpy(arr, &rows);
     } else {
@@ -356,7 +357,7 @@ pub fn specFor(agent: Agent) LaunchSpec {
     return switch (agent) {
         .claude => .{
             .binary = "claude",
-            .env_hint = "ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=zinc ANTHROPIC_MODEL=qwen4-35b-a3b ANTHROPIC_SMALL_FAST_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4-35b-a3b CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+            .env_hint = "ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=zinc ANTHROPIC_MODEL=qwen4-35b-a3b ANTHROPIC_SMALL_FAST_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4-35b-a3b ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4-35b-a3b CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ANTHROPIC_CUSTOM_HEADERS=X-Zinc-Think:auto",
             .default_url = "http://127.0.0.1:8080",
         },
         .codex => .{
@@ -710,12 +711,15 @@ test "pi gets --model zinc/<model> unless the user gave one; claude env is compl
     defer arena.deinit();
     const a = arena.allocator();
     const env = try agentEnv(a, .claude, 8080);
-    const want = [_][]const u8{ "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" };
+    const want = [_][]const u8{ "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "ANTHROPIC_CUSTOM_HEADERS" };
     try t.expectEqual(want.len, env.len);
     for (want, env) |w, kv| try t.expectEqualStrings(w, kv[0]);
     try t.expectEqualStrings("http://127.0.0.1:8080", env[0][1]);
     for (env[2..7]) |kv| try t.expectEqualStrings(zinc_model, kv[1]);
     try t.expectEqualStrings("1", env[7][1]);
+    // the Auto opt-in ride: Claude Code sends X-Zinc-Think: auto on every request
+    try t.expectEqualStrings("X-Zinc-Think: auto", env[8][1]);
+    try t.expect(std.mem.indexOf(u8, envHint(a, .claude, 8080) catch "", "ANTHROPIC_CUSTOM_HEADERS=X-Zinc-Think: auto") != null);
 }
 
 test "start-if-dead decision, serve spawn argv and --serve-args split" {

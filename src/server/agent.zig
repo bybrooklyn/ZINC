@@ -46,6 +46,8 @@ pub const Request = struct {
     /// API opt-in to built-ins: none (client tools only, no guard), search_only, all.
     /// A harness turn ignores this (the conversation's tools switch decides).
     tools_opt: turn_mode.ApiTools = .none,
+    /// API opt-in to Zinc Auto thinking (X-Zinc-Think: auto); harness turns always may.
+    think_auto: bool = false,
 };
 
 /// Whether this /v1/chat/completions request runs zn's tools: only on an explicit opt-in
@@ -63,6 +65,13 @@ pub fn optIn(alloc: std.mem.Allocator, req: []const u8) turn_mode.ApiTools {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     return turn_mode.classify(arena.allocator(), req).tools;
+}
+
+/// This API request's Auto-thinking opt-in (X-Zinc-Think: auto), for chatTurn.
+pub fn thinkOptIn(alloc: std.mem.Allocator, req: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    return turn_mode.classify(arena.allocator(), req).think_auto;
 }
 
 /// Built-ins a `search_only` opt-in may add: web search and fetch only.
@@ -135,7 +144,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
-    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg };
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto } };
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
     try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv, .user = try think_level.typedUser(a, root) }, sink);
@@ -202,6 +211,7 @@ const Gen = struct {
     gp: http.ReqGenParams,
     fd: ?libc.fd_t,
     reg: ?*const tools.tool.Registry = null,
+    turn: turn_mode.Turn = .{},
     /// How many of `tools` are the head; the rest is the loaded tail, rebuilt
     /// (not re-appended) each step so steps never duplicate it.
     head_tools: usize = 0,
@@ -242,7 +252,7 @@ const Gen = struct {
         var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
-        var think = try think_req.budget(a, g.tok, root, g.thinking);
+        var think = try think_req.budgetFor(a, g.tok, root, g.thinking, g.turn);
         if (sink.answer_now != null and think != null) think.?.answer_now = sink.answer_now;
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
@@ -322,7 +332,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     const opt = optIn(alloc, req);
     var out: Out = .{ .zinc_events = opt == .all, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
     // headers go out with the first event: a request refused before that gets its 4xx
-    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = opt }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers, http.frontFit());
+    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = opt, .think_auto = thinkOptIn(alloc, req) }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers, http.frontFit());
     defer o.deinit();
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
 }

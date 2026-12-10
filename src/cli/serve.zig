@@ -432,7 +432,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .scheduler = sched,
         .governor = if (g.thread != null) &g else null,
         .tokenizer = &tok,
-        .chat = .{ .ascii_only = ascii_only, .stable_effort = true, .drop_tools = &.{"memory_"} },
+        .chat = .{ .ascii_only = ascii_only, .stable_effort = true },
         .vision = if (vis) |*v| v else null,
         .image_max_pixels = image_px,
         .image_cache = &image_cache,

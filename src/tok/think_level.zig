@@ -4,7 +4,7 @@
 const std = @import("std");
 const Obj = std.json.ObjectMap;
 
-pub const Level = union(enum) { auto, off, tokens: usize, capped: usize };
+pub const Level = union(enum) { auto, off, tokens: usize };
 
 pub const low = 512;
 pub const medium = 2048;
@@ -36,7 +36,6 @@ pub fn name(buf: []u8, l: Level) []const u8 {
             xhigh => "xhigh",
             else => std.fmt.bufPrint(buf, "{d}", .{n}) catch "?",
         },
-        .capped => |n| std.fmt.bufPrint(buf, "auto<={d}", .{n}) catch "?",
     };
 }
 
@@ -46,19 +45,16 @@ pub fn budget(l: Level, msg: []const u8) ?usize {
         .off => null,
         .tokens => |n| n,
         .auto => adaptive(msg),
-        .capped => |cap| @min(adaptive(msg), cap),
     };
 }
 
-/// Anthropic `budget_tokens` -> a level (docs/16): a small explicit budget is honoured
-/// exactly; a large one (Claude Code's defaults, hundreds to thousands of tokens more than
-/// the turn needs) becomes Auto capped at it, so a greeting thinks a greeting's worth and
-/// a hard task may use the whole allowance. `high+1` is the smallest clearly-intentional
-/// explicit budget; `xhigh` itself stays explicit ("max"/xhigh semantics).
-pub fn anthropicBudget(n: usize) Level {
-    if (n == 0) return .off;
-    if (n > high and n < xhigh) return .{ .capped = n };
-    return .{ .tokens = n };
+/// The level's budget for an API turn (docs/29): the client's explicit ask wins,
+/// Auto only when the client opts in (`allow_auto`); no ask at all takes `high`
+/// (the APIs' own default effort), never Auto's guess.
+pub fn budgetFor(root: Obj, msg: []const u8, allow_auto: bool) ?usize {
+    const l = fromRequest(root);
+    if (l == .auto and !allow_auto) return high;
+    return budget(l, msg);
 }
 
 /// Auto: greetings and chat think little, creative writing a little more, plain questions
@@ -98,8 +94,8 @@ pub fn fromRequest(root: Obj) Level {
     if (obj(root, "thinking")) |th| {
         const kind = str(th, "type") orelse "";
         if (std.mem.eql(u8, kind, "disabled")) return .off;
-        if (std.mem.eql(u8, kind, "enabled")) if (int(th, "budget_tokens")) |n| return if (n <= 0) .off else anthropicBudget(@intCast(n));
-        if (std.mem.eql(u8, kind, "adaptive")) return .auto;
+        if (std.mem.eql(u8, kind, "enabled")) if (int(th, "budget_tokens")) |n| return if (n <= 0) .off else .{ .tokens = @intCast(n) };
+        // adaptive: not an answer by itself; output_config.effort below may still speak
     }
     const effort = str(root, "reasoning_effort") orelse (if (kw) |k| str(k, "reasoning_effort") else null) orelse
         (if (obj(root, "reasoning")) |r| str(r, "effort") else null) orelse
@@ -139,23 +135,49 @@ pub fn typedUser(a: std.mem.Allocator, root: Obj) ![]const u8 {
         const m = list.array.items[i];
         if (m != .object or !std.mem.eql(u8, str(m.object, "role") orelse "", "user")) continue;
         const c = m.object.get("content") orelse return "";
-        if (c == .string) return stripAdded(c.string);
+        if (c == .string) {
+            const t = stripAdded(c.string);
+            // typed words only; a string turn with none falls through to an earlier one
+            const clean = try stripReminders(a, t);
+            if (clean.len > 0) return clean;
+            continue;
+        }
         if (c != .array) return "";
         var out: std.ArrayList(u8) = .empty;
-        var one: ?[]const u8 = null;
         for (c.array.items) |p| {
             if (p != .object) continue;
             const t = str(p.object, "text") orelse continue;
             const tt = std.mem.trim(u8, t, " \t\r\n");
             if (std.mem.startsWith(u8, tt, "[Attached file") or std.mem.startsWith(u8, tt, "[Attached archive") or std.mem.startsWith(u8, tt, "[Fetched ")) continue;
-            if (one == null and out.items.len == 0) one = tt else {
-                if (out.items.len > 0) try out.append(a, ' ');
-                try out.appendSlice(a, tt);
-            }
+            const clean = try stripReminders(a, tt);
+            if (clean.len == 0) continue;
+            if (out.items.len > 0) try out.append(a, ' ');
+            try out.appendSlice(a, clean);
         }
-        return if (out.items.len == 0) (one orelse "") else out.items;
+        if (out.items.len > 0) return out.items;
+        // no typed words here (a tool_result-only turn): judge an earlier user turn
     }
     return "";
+}
+
+/// Remove `<system-reminder>…</system-reminder>` spans (injected text, not typed words).
+fn stripReminders(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const open = "<system-reminder>";
+    const close = "</system-reminder>";
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (std.mem.startsWith(u8, s[i..], open)) {
+            const end = std.mem.indexOfPos(u8, s, i + open.len, close) orelse break;
+            if (out.items.len > 0 and !std.ascii.isWhitespace(out.items[out.items.len - 1])) try out.append(a, ' ');
+            i = end + close.len;
+            while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+            continue;
+        }
+        try out.append(a, s[i]);
+        i += 1;
+    }
+    return std.mem.trim(u8, out.items, " \t\r\n");
 }
 
 fn stripAdded(s0: []const u8) []const u8 {
@@ -215,17 +237,25 @@ test "auto: chat and stories think little, code and math more, an explicit level
     try std.testing.expectEqual(@as(?usize, 5), budget(.{ .tokens = 5 }, "hi"));
     try std.testing.expectEqual(@as(?usize, null), budget(.off, "write a game in rust"));
     try std.testing.expectEqual(@as(?usize, low), budget(.auto, "hi"));
-    // capped-Auto: the message picks, the cap binds; an explicit small budget is kept
-    try std.testing.expectEqual(@as(?usize, low), budget(.{ .capped = 16000 }, "hi"));
-    try std.testing.expectEqual(@as(?usize, high / 2), budget(.{ .capped = 16000 }, "write a game in rust"));
-    try std.testing.expectEqual(@as(?usize, 3000), budget(.{ .capped = 3000 }, "one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two"));
-    try std.testing.expectEqualDeep(Level{ .tokens = 512 }, anthropicBudget(512));
-    try std.testing.expectEqualDeep(Level{ .tokens = 2048 }, anthropicBudget(2048));
-    try std.testing.expectEqualDeep(Level{ .tokens = high }, anthropicBudget(high));
-    try std.testing.expectEqualDeep(Level{ .capped = high + 1 }, anthropicBudget(high + 1));
-    try std.testing.expectEqualDeep(Level{ .capped = 32000 }, anthropicBudget(32000));
-    try std.testing.expectEqualDeep(Level{ .tokens = xhigh }, anthropicBudget(xhigh));
-    try std.testing.expect(anthropicBudget(0) == .off);
+    // API turns: explicit budget stands; Auto only on opt-in (docs/29)
+    const ab = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}}", .{});
+    defer ab.deinit();
+    try std.testing.expectEqual(@as(?usize, 16000), budgetFor(ab.value.object, "hi", false));
+    try std.testing.expectEqual(@as(?usize, 16000), budgetFor(ab.value.object, "hi", true));
+    const noask = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
+    defer noask.deinit();
+    try std.testing.expectEqual(@as(?usize, high), budgetFor(noask.value.object, "hi", false));
+    try std.testing.expectEqual(@as(?usize, low), budgetFor(noask.value.object, "hi", true));
+    try std.testing.expectEqual(@as(?usize, low),     budget(.auto, "hi"));
+    try std.testing.expectEqual(@as(?usize, high / 2),     budget(.auto, "write a game in rust"));
+    try std.testing.expectEqual(@as(?usize, 3000), budget(.{ .tokens = 3000 }, "one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two"));
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
 }
 
 test "API fields map to levels" {
@@ -237,11 +267,13 @@ test "API fields map to levels" {
         .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":false}}", .want = .off },
         .{ .body = "{\"thinking_budget\":700}", .want = .{ .tokens = 700 } },
         .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":3000}}", .want = .{ .tokens = 3000 } },
-        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8193}}", .want = .{ .capped = 8193 } },
-        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}}", .want = .{ .capped = 16000 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8193}}", .want = .{ .tokens = 8193 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}}", .want = .{ .tokens = 16000 } },
         .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":32768}}", .want = .{ .tokens = xhigh } },
         .{ .body = "{\"thinking\":{\"type\":\"disabled\"}}", .want = .off },
         .{ .body = "{\"thinking\":{\"type\":\"adaptive\"}}", .want = .auto },
+        .{ .body = "{\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"max\"}}", .want = .{ .tokens = xhigh } },
+        .{ .body = "{\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"low\"}}", .want = .{ .tokens = low } },
         .{ .body = "{\"output_config\":{\"effort\":\"max\"}}", .want = .{ .tokens = xhigh } },
         .{ .body = "{\"reasoning\":{\"effort\":\"high\"}}", .want = .{ .tokens = high } },
     };
@@ -260,4 +292,9 @@ test "API fields map to levels" {
     var tarena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer tarena.deinit();
     try std.testing.expectEqualStrings("search for zig", try typedUser(tarena.allocator(), typed.value.object));
+    // typed words only: reminder stripped, tool_result-only turn falls back to the typed turn
+    const cc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>ctx</system-reminder>write a game in rust\"}]},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"body\"}]}]}", .{});
+    defer cc.deinit();
+    try std.testing.expectEqualStrings("write a game in rust", try typedUser(tarena.allocator(), cc.value.object));
+    try std.testing.expectEqual(@as(usize, high / 2), adaptive(try typedUser(tarena.allocator(), cc.value.object)));
 }

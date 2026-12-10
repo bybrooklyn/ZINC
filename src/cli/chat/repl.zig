@@ -253,7 +253,7 @@ pub const Chat = struct {
             },
             .think => |t| switch (t orelse {
                 var b: [24]u8 = undefined;
-                try c.note("thinking {s}{s}, {s}", .{ think_level.name(&b, c.convo.think), if (c.convo.think == .tokens) " tokens at most" else if (c.convo.think == .capped) " tokens at most (auto)" else if (c.convo.think == .auto) " (a budget by the message)" else "", if (c.disp.show_thinking) "shown" else "collapsed" });
+                try c.note("thinking {s}{s}, {s}", .{ think_level.name(&b, c.convo.think), if (c.convo.think == .tokens) " tokens at most" else if (c.convo.think == .auto) " (a budget by the message)" else "", if (c.disp.show_thinking) "shown" else "collapsed" });
                 return true;
             }) {
                 .show, .hide => c.disp.show_thinking = t.? == .show,

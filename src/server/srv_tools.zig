@@ -37,21 +37,6 @@ fn str(o: Obj, key: []const u8) ?[]const u8 {
 const anthropic_refused = [_][]const u8{ "code_execution_", "tool_search_tool_", "mcp_toolset", "advisor_" };
 const responses_refused = [_][]const u8{ "file_search", "code_interpreter", "image_generation", "mcp" };
 
-/// Server tools zn does not run, quietly dropped from the prompt and grammar (not refused
-/// with a 400): Claude Code's `memory_YYYYMMDD` recall tools. Shown to the model, its calls
-/// could only fail Zinc-side (there is no memory service to answer them) and the client
-/// reported "N failed"; dropped, the client simply stops offering them. A `memory_*` entry
-/// the app also uses as a plain client tool (`input_schema` present) counts as a client tool.
-const dropped_prefixes = [_][]const u8{"memory_"};
-
-pub fn dropped(api: chat.Api, t: Value) bool {
-    if (api == .openai or t != .object) return false;
-    const ty = str(t.object, "type") orelse return false;
-    for (dropped_prefixes) |p| if (std.mem.startsWith(u8, ty, p))
-        return t.object.get("input_schema") == null and t.object.get("parameters") == null;
-    return false;
-}
-
 /// What a `tools` entry is: one of ours, a refused server tool, or neither (null).
 pub fn kindOf(api: chat.Api, t: Value) ?union(enum) { kind: Kind, refused } {
     if (t != .object) return null;
@@ -170,12 +155,8 @@ test "server-tool entries: kinds, limits, domains, refusals" {
     try std.testing.expectEqualStrings("b.com", r.fetch.domains.blocked[0]);
     try std.testing.expect((try P.of(a, .responses, "{\"tools\":[{\"type\":\"file_search\"}]}")).refused);
     try std.testing.expect(!(try P.of(a, .anthropic, "{\"tools\":[{\"type\":\"bash_20250124\",\"name\":\"bash\"}]}")).any());
-    // Claude Code's memory recall entry rides with the tools: dropped quietly, never refused,
-    // and a same-named client tool (input_schema present) stays a client tool
-    const mem = (try std.json.parseFromSliceLeaky(Value, a, "{\"type\":\"memory_20250818\",\"name\":\"memory\"}", .{}));
-    try std.testing.expect(dropped(.anthropic, mem));
-    const memc = (try std.json.parseFromSliceLeaky(Value, a, "{\"type\":\"memory_20250818\",\"name\":\"memory\",\"input_schema\":{\"type\":\"object\"}}", .{}));
-    try std.testing.expect(!dropped(.anthropic, memc));
+    // memory_20250818 is a client-executed Anthropic tool, not ours: never refused,
+    // never dropped (chat.zig supplies its built-in schema when none is sent)
     const mo = try P.of(a, .anthropic, "{\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\"}]}");
     try std.testing.expect(!mo.any() and !mo.refused);
 }

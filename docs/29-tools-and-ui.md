@@ -379,13 +379,16 @@ turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Fea
 | Tools guard system message | never | with the built-ins | inside the system prompt |
 | Pasted-URL prefetch | never | never | yes |
 | Read-ahead drafts, auto compaction | never | never | yes (compaction only when built) |
-| Thinking budget | client's, else Zinc Auto | same | settings `thinking` |
+| Thinking budget | client's explicit (`budget_tokens`/effort), else `high`; Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
 | Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
 
 Opting in to Zinc's tools, per request: `"zinc_tools": true` in the body or
 `X-Zinc-Tools: true` (all built-ins, `/v1/chat/completions` only; a 400 on messages/responses); or a standard server-tool entry — `web_search` /
 `web_fetch` (Anthropic `web_search_YYYYMMDD`, Responses `web_search`) for search+fetch only,
-bound by that entry's `max_uses`/domains. `zn chat` (remote) and the web UI are harness clients;
+bound by that entry's `max_uses`/domains. Opting in to Zinc Auto thinking (API turns only):
+`X-Zinc-Think: auto` on the request. Without it an API turn honours the client's explicit
+budget/effort exactly (no ask: `high`); with it, Zinc Auto judges the user's typed words.
+`zn claude` sends it (via `ANTHROPIC_CUSTOM_HEADERS` in the environment it sets). `zn chat` (remote) and the web UI are harness clients;
 nothing in settings turns these features on for an API client.
 - Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
   when it has nothing else to run, the tokens every new chat starts with (the template's first

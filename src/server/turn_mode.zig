@@ -15,6 +15,8 @@ pub const Turn = struct {
     mode: Mode = .api,
     tools: ApiTools = .none,
     api: ?chat.Api = null,
+    /// API opt-in to Zinc Auto thinking (`X-Zinc-Think: auto`); harness turns always may.
+    think_auto: bool = false,
 };
 
 /// What a turn may add to the client's own messages (the split, as a table).
@@ -26,11 +28,12 @@ pub const Features = struct {
     prefetch_urls: bool,
     read_ahead_drafts: bool,
     auto_compaction: bool,
+    auto_thinking: bool,
 };
 
 pub fn features(t: Turn) Features {
     return switch (t.mode) {
-        .harness => .{ .zinc_prompt = true, .runtime_block = true, .builtin_tools = true, .tool_guard = true, .prefetch_urls = true, .read_ahead_drafts = true, .auto_compaction = true },
+        .harness => .{ .zinc_prompt = true, .runtime_block = true, .builtin_tools = true, .tool_guard = true, .prefetch_urls = true, .read_ahead_drafts = true, .auto_compaction = true, .auto_thinking = true },
         .api => .{
             .zinc_prompt = false,
             .runtime_block = false,
@@ -39,6 +42,7 @@ pub fn features(t: Turn) Features {
             .prefetch_urls = false,
             .read_ahead_drafts = false,
             .auto_compaction = false,
+            .auto_thinking = t.think_auto,
         },
     };
 }
@@ -63,7 +67,21 @@ pub fn classify(a: std.mem.Allocator, req: []const u8) Turn {
         break :blk null;
     };
     if (api == null) return .{};
-    return .{ .mode = .api, .tools = apiTools(a, req), .api = api };
+    return .{ .mode = .api, .tools = apiTools(a, req), .api = api, .think_auto = thinkAuto(req) };
+}
+
+/// `X-Zinc-Think: auto` (zn claude sends it): the client opts in to Zinc Auto thinking.
+pub fn thinkAuto(req: []const u8) bool {
+    const head = std.mem.sliceTo(req, '\r');
+    var it = std.mem.splitSequence(u8, req[0 .. std.mem.indexOf(u8, req, "\r\n\r\n") orelse head.len], "\r\n");
+    _ = it.next();
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "x-zinc-think")) continue;
+        const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        return std.ascii.eqlIgnoreCase(v, "auto");
+    }
+    return false;
 }
 
 /// Body JSON, or null (bad/absent). Parsed in `a` (an arena at the call sites).
@@ -148,9 +166,15 @@ test "classify: conversations are harness, /v1 is API, opt-in is explicit only" 
     // a plain API turn adds nothing; an opt-in adds only the tools (and their guard);
     // a harness turn gets everything
     const plain = features(.{ .mode = .api });
-    try std.testing.expectEqual(Features{ .zinc_prompt = false, .runtime_block = false, .builtin_tools = false, .tool_guard = false, .prefetch_urls = false, .read_ahead_drafts = false, .auto_compaction = false }, plain);
+    try std.testing.expectEqual(Features{ .zinc_prompt = false, .runtime_block = false, .builtin_tools = false, .tool_guard = false, .prefetch_urls = false, .read_ahead_drafts = false, .auto_compaction = false, .auto_thinking = false }, plain);
     const opt = features(.{ .mode = .api, .tools = .all });
     try std.testing.expect(opt.builtin_tools and opt.tool_guard and !opt.zinc_prompt and !opt.runtime_block and !opt.prefetch_urls);
     const har = features(.{ .mode = .harness });
-    try std.testing.expect(har.zinc_prompt and har.runtime_block and har.builtin_tools and har.prefetch_urls and har.read_ahead_drafts and har.auto_compaction);
+    try std.testing.expect(har.zinc_prompt and har.runtime_block and har.builtin_tools and har.prefetch_urls and har.read_ahead_drafts and har.auto_compaction and har.auto_thinking);
+    // X-Zinc-Think: auto opts an API turn in to Zinc Auto; absent, never
+    const th = classify(a, "POST /v1/messages HTTP/1.1\r\nX-Zinc-Think: auto\r\n\r\n{}");
+    try std.testing.expect(th.think_auto and features(th).auto_thinking);
+    try std.testing.expect(thinkAuto("POST /v1/messages HTTP/1.1\r\nx-zinc-think: AUTO\r\n\r\n{}"));
+    try std.testing.expect(!thinkAuto("POST /v1/messages HTTP/1.1\r\nX-Zinc-Think: high\r\n\r\n{}"));
+    try std.testing.expect(!thinkAuto("POST /v1/messages HTTP/1.1\r\n\r\n{\"x-zinc-think\":\"auto\"}"));
 }

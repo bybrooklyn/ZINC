@@ -31,6 +31,7 @@ const conv_turn = @import("conv_turn.zig");
 const settings_api = @import("settings_api.zig");
 const prompt_srv = @import("prompt_srv.zig");
 const warm_prompt = @import("warm_prompt.zig");
+const turn_mode = @import("turn_mode.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 
@@ -643,7 +644,9 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
                     try self.out.appendSlice(self.alloc, idx_s);
                     try self.out.appendSlice(self.alloc, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"");
                     try appendJsonEscaped(self.alloc, &self.out, ev.data);
-                    try self.out.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
+                    try self.out.appendSlice(self.alloc, "\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, ",\"delta\":{\"type\":\"signature_delta\",\"signature\":\"zinc\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
                     try self.out.appendSlice(self.alloc, idx_s);
                     try self.out.appendSlice(self.alloc, "}\n\n");
                     self.block_idx += 1;
@@ -1455,7 +1458,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer lm.stops = .{};
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
-            var think = try think_req.budget(tools_arena.allocator(), tok, req_root, prompt.thinking);
+            var think = try think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn_mode.classify(tools_arena.allocator(), req));
             lm.think = if (think) |*b| b else null;
             defer lm.think = null;
             const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1560,13 +1563,12 @@ fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Re
 }
 
 /// The request's tools as one JSON array (Responses tools flattened), for typing call arguments.
+/// Every entry the prompt renders (chat.encode) is here too: prompt and grammar agree.
+/// (The tool-loop path strips/replaces server entries in agent_api.prepare instead.)
 fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap) ?std.json.Value {
     const r = root orelse return null;
     const list = chat.requestTools(arena, api, r) catch return null;
-    const srv = @import("srv_tools.zig");
-    var kept: std.ArrayList(std.json.Value) = .empty;
-    for (list) |t| if (srv.kindOf(api, t) == null and !srv.dropped(api, t)) kept.append(arena, t) catch return null;
-    return .{ .array = std.json.Array.fromOwnedSlice(arena, kept.items) };
+    return .{ .array = std.json.Array.fromOwnedSlice(arena, arena.dupe(std.json.Value, list) catch return null) };
 }
 
 fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
@@ -2402,7 +2404,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         };
         defer unconstrain(alloc, lm, active);
-        var think = think_req.budget(tools_arena.allocator(), tok, req_root, prompt.thinking) catch |err| {
+        var think = think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn_mode.classify(tools_arena.allocator(), req)) catch |err| {
             reportChatFailure(fd, api_now, err, hs, lm.last_fit);
             return;
         };
@@ -2622,6 +2624,10 @@ test "generated Anthropic blocks round-trip: prompt2 extends prompt1 by the gene
     const sse = try formatAnthropicSseWithThinking(alloc, "\n auditing\n</think>Got it - full audit. Let me first get oriented.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>", true);
     defer alloc.free(sse);
     try std.testing.expect(std.mem.indexOf(u8, sse, "\"signature\":\"\"") != null);
+    // buffered SSE emits signature_delta before content_block_stop (like srv_anthropic)
+    const sd = std.mem.indexOf(u8, sse, "\"type\":\"signature_delta\",\"signature\":\"zinc\"") orelse return error.MissingSignatureDelta;
+    const sto = std.mem.indexOfPos(u8, sse, sd, "event: content_block_stop") orelse return error.MissingStop;
+    try std.testing.expect(sd < sto);
     // the non-streamed round carries signature "zinc"; the client hands both back
     const json = try formatAnthropicResponseWithThinking(alloc, "\n auditing\n</think>Got it - full audit. Let me first get oriented.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>", true);
     defer alloc.free(json);
@@ -3853,6 +3859,26 @@ test "promptIds frees what it made when an allocation fails" {
         var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = i });
         if (promptIds(fa.allocator(), &tok, .openai, body, .{})) |p| p.deinit(fa.allocator()) else |_| {}
     }
+}
+
+test "prompt and grammar agree on every entry: toolsValue passes all, prompt renders all" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\"}},\"required\":[\"k\"]}},{\"type\":\"memory_20250818\",\"name\":\"memory\"},{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}";
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+    const tv = toolsValue(a, .anthropic, root).?;
+    const names = blk: { var ns: std.ArrayList([]const u8) = .empty; for (tv.array.items) |t| { const n = t.object.get("name").?.string; try ns.append(a, n); } break :blk ns.items; };
+    try std.testing.expectEqualStrings("lookup", names[0]);
+    try std.testing.expectEqualStrings("memory", names[1]);
+    try std.testing.expectEqual(@as(usize, 3), names.len); // web_search entry passes through too
+    const p = try chat.encode(a, .anthropic, body, .{});
+    const t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"name\": \"lookup\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"name\": \"memory\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"name\": \"web_search\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"required\": [\"command\", \"path\"]") != null);
 }
 
 test "streamed requests with a forced tool are constrained too" {

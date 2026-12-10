@@ -19,20 +19,7 @@ pub const Options = struct {
     /// The system turn's effort line says high whatever the effort (xhigh excepted): the
     /// level is a token budget then (think_level.zig), and changing it keeps the prefix.
     stable_effort: bool = false,
-    /// Drop the server tool entries in `drop_tools` (prefixes on `type`) from the prompt:
-    /// the server drops the same ones from its grammar, so prompt and grammar agree.
-    drop_tools: []const []const u8 = &.{},
 };
-
-/// A tool entry to drop: `type` starts with a prefix in `prefixes` and it carries no schema.
-fn droppedTool(t: Value, prefixes: []const []const u8) bool {
-    if (t != .object or prefixes.len == 0) return false;
-    const ty = t.object.get("type") orelse return false;
-    if (ty != .string) return false;
-    if (t.object.get("input_schema") != null or t.object.get("parameters") != null) return false;
-    for (prefixes) |p| if (std.mem.startsWith(u8, ty.string, p)) return true;
-    return false;
-}
 
 pub const Prompt = struct {
     segments: []const Segment,
@@ -79,6 +66,21 @@ const Builder = struct {
     }
 };
 
+/// Anthropic-defined server tools the client executes: their `type` names the
+/// built-in input schema when the entry carries none (never `"parameters": {}`).
+fn builtinSchema(t: std.json.ObjectMap) ?[]const u8 {
+    const ty = t.get("type") orelse return null;
+    if (ty != .string) return null;
+    const s = ty.string;
+    if (std.mem.startsWith(u8, s, "memory_"))
+        return "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"enum\": [\"view\", \"create\", \"str_replace\", \"insert\", \"delete\"]}, \"path\": {\"type\": \"string\"}, \"file_text\": {\"type\": \"string\"}, \"old_str\": {\"type\": \"string\"}, \"new_str\": {\"type\": \"string\"}, \"insert_line\": {\"type\": \"integer\"}, \"view_range\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"command\", \"path\"]}";
+    if (std.mem.startsWith(u8, s, "bash_"))
+        return "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}, \"run_in_background\": {\"type\": \"boolean\"}, \"dangerouslyDisableSandbox\": {\"type\": \"boolean\"}}, \"required\": [\"command\"]}";
+    if (std.mem.startsWith(u8, s, "text_editor_"))
+        return "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"enum\": [\"view\", \"create\", \"str_replace\", \"insert\", \"undo_edit\"]}, \"path\": {\"type\": \"string\"}, \"file_text\": {\"type\": \"string\"}, \"old_str\": {\"type\": \"string\"}, \"new_str\": {\"type\": \"string\"}, \"insert_line\": {\"type\": \"integer\"}, \"view_range\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"command\", \"path\"]}";
+    return null;
+}
+
 fn toolJson(a: std.mem.Allocator, api: Api, tool: Value) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (tool != .object) return error.InvalidRequest;
@@ -90,7 +92,7 @@ fn toolJson(a: std.mem.Allocator, api: Api, tool: Value) ![]const u8 {
         try out.appendSlice(a, ", \"description\": ");
         try pyjson.dumps(a, &out, t.get("description") orelse Value{ .string = "" });
         try out.appendSlice(a, ", \"parameters\": ");
-        if (t.get("input_schema")) |s| try pyjson.dumps(a, &out, s) else try out.appendSlice(a, "{}");
+        if (t.get("input_schema")) |s| try pyjson.dumps(a, &out, s) else if (builtinSchema(t)) |s| try out.appendSlice(a, s) else try out.appendSlice(a, "{}");
         try out.appendSlice(a, "}}");
     } else if (t.get("function")) |f| {
         const is_function = if (t.get("type")) |ty| ty == .string and std.mem.eql(u8, ty.string, "function") else false;
@@ -256,12 +258,7 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
         .low => "Reasoning effort is set to low.",
         .off => "Reasoning effort is set to off.",
     });
-    var tools = try requestTools(arena, api, root);
-    if (opts.drop_tools.len > 0) {
-        var kept: std.ArrayList(Value) = .empty;
-        for (tools) |t| if (!droppedTool(t, opts.drop_tools)) try kept.append(arena, t);
-        tools = kept.items;
-    }
+    const tools = try requestTools(arena, api, root);
     if (tools.len > 0) {
         try b.sp("\n\n");
         try toolsBlock(&b, if (api == .responses) .openai else api, tools);
@@ -478,6 +475,23 @@ test "Claude Code's billing-header system block is dropped" {
 
 test {
     _ = @import("chat_resume_test.zig");
+}
+
+test "schema-less Anthropic server tools get their built-in schema, never empty parameters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try encode(a, .anthropic, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\"},{\"type\":\"bash_20250124\",\"name\":\"bash\"},{\"type\":\"text_editor_20250728\",\"name\":\"str_replace_editor\"}]}", .{});
+    const t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"parameters\": {}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"name\": \"memory\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"required\": [\"command\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"command\": {\"type\": \"string\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"view_range\"") != null);
+    // a client-supplied schema still wins over the built-in
+    const q = try encode(a, .anthropic, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}]}", .{});
+    const tq = try q.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, tq, "\"x\": {\"type\": \"string\"}") != null);
 }
 
 test "multi-round Anthropic tool history renders exactly what was generated, each round" {
