@@ -2869,7 +2869,7 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer bad_tok.deinit();
     const bad_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
     const prompt = try promptIds(alloc, &bad_tok, .openai, bad_body ++ "}", .{});
-    defer alloc.free(prompt.ids);
+    defer prompt.deinit(alloc);
     try std.testing.expectEqualSlices(u32, &.{320}, prompt.ids);
     try std.testing.expectError(error.TokenOutOfRange, session.generate(alloc, prompt.ids, 1, null, .{}));
 
