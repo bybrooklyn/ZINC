@@ -208,6 +208,8 @@ pub const Gpu = struct {
         self.q8 = .{ try self.func("mv_warp_q8"), try self.func("mv_block_q8"), try self.func("mm_q8") };
         self.q8g = .{ try self.func("mv_warp_q8g"), try self.func("mv_block_q8g"), try self.func("mm_q8g") };
         self.spec.off = if (std.c.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else hal.vulkan(); // (none on Vulkan yet)
+        // ZINC_MVS_RW: most weight rows a matvec group takes (default 1: the plain kernels)
+        self.spec.max_rw = if (std.c.getenv("ZINC_MVS_RW")) |v| std.fmt.parseInt(u16, std.mem.span(v), 10) catch 1 else 1;
         self.loadTune();
         return self;
     }
@@ -1259,7 +1261,7 @@ pub const Gpu = struct {
         var cols: u32 = @intCast(cols_n);
         var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols };
         if (try self.specFor(.q8q8, rows_n, cols_n)) |k| {
-            const sh = spec.shape(rows_n, k.t);
+            const sh = spec.shape(rows_n, k.t, k.rw);
             return self.launch(k.f, sh.grid, sh.block, 0, params[0..5]);
         }
         if (rows_n >= warp_rows_min) return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
@@ -1290,7 +1292,7 @@ pub const Gpu = struct {
         if (!w.q8 or w.q6 or w.fact or w.gl != 6) return false;
         const H = up.rows / 4;
         const pk = (try self.specFor(.q8q8, up.rows, 256)) orelse return false;
-        if (pk.t != 16) return false; // (its sums are T = 16's)
+        if (pk.t != 16 or pk.rw != 1) return false; // (its sums are T = 16's, one row a group)
         const sl = (try self.slotFor(out, H)) orelse return false;
         if (self.hcum == null) self.hcum = self.func("k_hc_up_mix") catch {
             self.hcum_off = true;
@@ -1317,7 +1319,7 @@ pub const Gpu = struct {
         const w = self.findHit(down) orelse return false;
         if (!w.q8 or w.q6 or w.fact or w.gl != 6) return false;
         const pk = (try self.specFor(.q8q8, down.rows, 512)) orelse return false;
-        if (pk.t != 32) return false; // (its sums are T = 32's)
+        if (pk.t != 32 or pk.rw != 1) return false; // (its sums are T = 32's, one row a group)
         if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512") catch {
             self.siluq_off = true;
             return false;
@@ -1352,7 +1354,7 @@ pub const Gpu = struct {
         var py = y;
         var rows: u32 = @intCast(rows_n);
         var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows };
-        const sh = spec.shape(rows_n, k.t);
+        const sh = spec.shape(rows_n, k.t, k.rw);
         return self.launch(k.f, sh.grid, sh.block, 0, &params);
     }
 
@@ -1372,7 +1374,7 @@ pub const Gpu = struct {
         const np: usize = if (w.q8 and w.gl != 6) 6 else 5;
         const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         if (sf) |fmt| if (try self.specFor(fmt, rows_n, cols_n)) |k| {
-            const sh = spec.shape(rows_n, k.t);
+            const sh = spec.shape(rows_n, k.t, k.rw);
             return self.launch(k.f, sh.grid, sh.block, 0, params[0..4]);
         };
         if (rows_n >= warp_rows_min) {

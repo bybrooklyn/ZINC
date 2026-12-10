@@ -9,16 +9,19 @@ const sf = @import("../pack/safetensors.zig");
 test "every descriptor width has its kernels in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
         inline for (descr.all) |d| inline for (comptime d.widths()) |w| {
-            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| for (spec.choices(f, w)) |t| {
+            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| for (spec.choices(f, w)) |t| for (spec.rwChoices(f, w, t)) |rw| {
                 var buf: [64]u8 = undefined;
-                const name = try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}(", .{ @tagName(f), w, t });
+                const name = if (rw > 1)
+                    try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}_r{d}(", .{ @tagName(f), w, t, rw })
+                else
+                    try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}(", .{ @tagName(f), w, t });
                 try testing.expect(std.mem.indexOf(u8, ptx, name) != null);
             };
         };
     }
 }
 
-/// y for every T of a shape against the generic kernel: bit for bit at the default T.
+/// y for every T and RW of a shape against the generic kernel: bit for bit at the default T.
 fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: usize, cols: usize) !void {
     const raw = try a.alloc(u16, rows * cols);
     for (raw) |*v| v.* = sf.f32ToBf16(rnd.floatNorm(f32));
@@ -44,9 +47,12 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
     try gpu.get(want, y);
     gpu.spec.off = false;
     const k: spec.Key = .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols) };
-    for (spec.choices(fmt, cols)) |t| {
-        try gpu.spec.tuned.put(gpu.gpa, k, t);
-        _ = gpu.spec.funcs.remove(k);
+    const old = gpu.spec.max_rw;
+    defer gpu.spec.max_rw = old;
+    for (spec.choices(fmt, cols)) |t| for (spec.rwChoices(fmt, cols, t)) |rw| {
+        gpu.spec.max_rw = rw;
+        try gpu.spec.tuned.put(gpu.gpa, k, .{ .t = t, .rw = rw });
+        gpu.spec.funcs.clearRetainingCapacity();
         try gpu.mvDev(m, x, y);
         try gpu.get(got, y);
         // another order of the same sums: rounding of a sum of cols unit terms
@@ -54,7 +60,7 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
         for (want, got) |w, g| {
             if (t == spec.default(fmt, rows, cols)) try testing.expectEqual(w, g) else try testing.expectApproxEqAbs(w, g, tol + 1e-5 * @abs(w));
         }
-    }
+    };
 }
 
 test "specialized matvecs match the generic ones at the model's widths" {
