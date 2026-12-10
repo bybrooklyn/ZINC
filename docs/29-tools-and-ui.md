@@ -333,10 +333,13 @@ saved state (docs/28).
 
 Harness-only `zn chat` features (never on /v1 turns; docs/16): project instructions
 (AGENTS.md/CLAUDE.md) join the system prompt after Zinc's own, listed by `/instructions`;
-and headless `-p` runs the tool loop in-process (`src/cli/chat/agent_turn.zig` over
-`tools/loop.zig`, auto mode, grammar-constrained calls, `--allowed-tools`/`--no-tools`
-choosing the offered built-ins and MCP tools), rendered as text, one JSON object, or
-stream-json events (`src/cli/chat/headless.zig`). The guard prompt goes first, as on
+and headless `-p` runs the tool loop (`src/cli/chat/agent_turn.zig` over
+`tools/loop.zig`, honouring the user's approval setting — `--allowed-tools` is
+the explicit approval list for `-p` — with calls grammar-constrained only when
+the auto grammar is on; `--allowed-tools`/`--no-tools` choosing the offered
+built-ins and MCP tools), rendered as text, one JSON object, or
+stream-json events (`src/cli/chat/headless.zig`). Against a running server
+`-p` is a harness turn on it (conversations API); alone it loads locally. The guard prompt goes first, as on
 /v1 tool turns; a call needing approval errors instead of waiting.
 
 ## Read ahead while typing (src/server/draft.zig, scheduler.zig)

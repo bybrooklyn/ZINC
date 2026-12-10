@@ -513,8 +513,7 @@ test "audit4: a tool call runs, then the timeout stops the loop before the next 
     try std.testing.expectEqual(@as(usize, 0), out0.gens[0].produced);
     try std.testing.expectEqual(@as(usize, 0), sink.steps);
     Stop.flag = false;
-    // and with no stop, a plain run still finishes within max_steps and records stats;
-    // if the tiny model chose to call the tool, the sink saw the step and its text
+    // and with no stop, a plain run still finishes within max_steps and records stats
     var convo2 = @import("convo.zig").Convo.init(gpa);
     defer convo2.deinit();
     try convo2.setSystem("Be brief.");
@@ -526,11 +525,90 @@ test "audit4: a tool call runs, then the timeout stops the loop before the next 
     }
     try std.testing.expect(out1.gens.len >= 1 and out1.gens.len <= 3);
     try std.testing.expect(ag.last.prompt > 0);
-    if (sink.steps > 0) {
-        // a real call ran: its result text is in the second prompt (tool turn)
-        try std.testing.expect(out1.steps.len >= 1);
-        try std.testing.expect(std.mem.indexOf(u8, out1.steps[0].text, "echo:") != null);
-    }
+    // The tool-call path itself is driven deterministically below (scripted
+    // generator), not left to whether the tiny model chose to call.
+}
+
+test "audit4-fix: a scripted tool call runs, then the stop ends the loop before the next generation" {
+    // The stop check in agent_turn.Gen.step (wantStop between steps) is only
+    // meaningful after a real call: drive loop.runInto with a scripted
+    // generator whose first reply is a <tool_call>, the tool flips the stop
+    // flag as it runs (the deadline expiring), and assert the loop stops:
+    // one generation, one step, its echo text in the outcome, and no second
+    // generation is produced. The unconditional form of the old guarded
+    // `if (sink.steps > 0)` check.
+    const loop = @import("../../tools/loop.zig");
+    const tools_mod = @import("../../tools/tools.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tok = try tinyTokenizer(arena);
+    defer tok.deinit();
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    const Call = struct {
+        var stop_flag: *bool = undefined;
+        fn call(_: *const tools_mod.tool.Tool, ctx: *tools_mod.tool.Ctx, args: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            stop_flag.* = true; // the deadline expires while the tool runs
+            return .{ .text = try std.fmt.allocPrint(ctx.arena, "echo:{s}", .{tools_mod.tool.str(args, "path") orelse "?"}), .summary = "Echoed" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Call.call });
+    // a scripted generator in agent_turn.Gen.step's shape: stop checked first
+    // (returning an empty, truncated step), else the reply's <tool_call> out.
+    const Script = struct {
+        tok: *const @import("../../tok/bpe.zig").Tokenizer,
+        stop: *bool,
+        replies: []const []const u8,
+        n: usize = 0,
+        fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, _: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.stop.*) return .{ .ids = &.{}, .calls = &.{}, .truncated = true }; // Gen.step's guard
+            const text = s.replies[@min(s.n, s.replies.len - 1)];
+            s.n += 1;
+            var calls: std.ArrayList([]const u8) = .empty;
+            var rest = text;
+            while (std.mem.indexOf(u8, rest, "<tool_call>")) |at| {
+                const end = std.mem.indexOf(u8, rest, "</tool_call>").?;
+                try calls.append(a, rest[at + "<tool_call>".len .. end]);
+                rest = rest[end + "</tool_call>".len ..];
+            }
+            if (std.mem.indexOf(u8, text, "<tool_call>") != 0) try sink.send(.{ .content = std.mem.sliceTo(text, '<') });
+            const ids = try s.tok.encode(a, text);
+            _ = prompt;
+            return .{ .ids = ids, .calls = calls.items };
+        }
+    };
+    const Sink = struct {
+        steps: usize = 0,
+        fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .step => s.steps += 1,
+                else => {},
+            }
+        }
+    };
+    var stopped = false;
+    Call.stop_flag = &stopped;
+    var script: Script = .{ .tok = &tok, .stop = &stopped, .replies = &.{ "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>", "done" } };
+    const tenv: tools_mod.tool.Env = .{};
+    var sink: Sink = .{};
+    var o: loop.Outcome = .{ .arena = .init(gpa) };
+    defer o.deinit();
+    const prompt = try tok.encode(arena, "read a");
+    try loop.runInto(&o, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 8 }, .{ .prompt = prompt, .thinking = false, .conversation = "audit4-fix" }, .{ .ctx = &sink, .f = Sink.f });
+    // the call ran (unconditionally: the script guarantees it)
+    try std.testing.expectEqual(@as(usize, 1), sink.steps);
+    try std.testing.expectEqual(@as(usize, 1), o.steps.len);
+    try std.testing.expect(std.mem.indexOf(u8, o.steps[0].text, "echo:a") != null);
+    // and the stop, flipped by the tool, ended the loop before another
+    // generation: gens = the call round + the stopped empty step, no answer
+    try std.testing.expect(stopped);
+    try std.testing.expectEqual(@as(usize, 1), script.n);
+    try std.testing.expect(o.gens.len >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, o.content, "done") == null);
 }
 
 test "keepLast with the caller's own last_images contents does not read freed memory (#3)" {

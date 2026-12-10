@@ -11,6 +11,7 @@ const think_level = @import("../../tok/think_level.zig");
 const bpe = @import("../../tok/bpe.zig");
 const grammar_req = @import("../../tok/grammar_req.zig");
 const loop = @import("../../tools/loop.zig");
+const tools_settings = @import("../../tools/settings.zig");
 const tools_mod = @import("../../tools/tools.zig");
 const guard = @import("../../tools/guard.zig");
 const conv_mod = @import("convo.zig");
@@ -44,9 +45,20 @@ pub const Agent = struct {
     reg: *const tools_mod.tool.Registry,
     /// null: every registered tool; else the names from --allowed-tools.
     allowed: ?[]const []const u8 = null,
+    /// The user's tool approval mode (the saved settings, as serve reads them):
+    /// manual asks before a non-free call. A headless sink cannot ask (can_ask
+    /// false), so a manual call is denied by the loop, never run unapproved.
+    /// --allowed-tools is the explicit approval list for -p: a named tool is
+    /// pre-approved (see loopEnv's mode), an unnamed one is not even offered.
+    approval_mode: tools_settings.Mode = .auto,
+    /// Pin approval_mode over the saved setting (tests). Off in normal runs.
+    pin_mode: bool = false,
+    /// True only in the engine-free mode test: loopEnv then leaves tok unset.
+    eng_is_stub: bool = false,
     tenv: tools_mod.tool.Env,
-    /// Grammar-constrained tool calls (valid JSON, known names), built per step from the
-    /// offered tools; null vocab: a fresh trie per step.
+    /// Grammar-constrained tool calls when the auto grammar is switched on
+    /// (grammar_req.auto_tools, off by default), built per step from the offered
+    /// tools; null vocab: a fresh trie per step.
     grammar_vocab: ?*const grammar_req.Vocab = null,
     /// Headless JSON events (or null): sink events for text, tool calls and results.
     events: ?*const fn (ctx: *anyopaque, ev: loop.Event) anyerror!void = null,
@@ -82,8 +94,10 @@ pub const Agent = struct {
         const p = try chat_mod.encode(arena, .openai, body, .{ .ascii_only = a.eng.ascii_only, .stable_effort = true });
         var ids = try a.eng.tok.encodeSegments(arena, p.segments);
         const images = try a.eng.expandImages(arena, &ids, p.images);
-        // the images ride along in `last_images`, keyed to this prompt for later steps
+        // the images ride along in `last_images`, keyed to this prompt for later steps;
+        // free the previous copy before replacing it (it is gpa-owned, see turn.zig)
         const duped = try a.gpa.dupe(@import("../../engine/session.zig").Image, images);
+        a.gpa.free(a.eng.last_images);
         a.eng.last_images = duped;
         if (images.len > 0) a.eng.last_thinking = p.effort != .off;
         return .{ .ids = ids, .thinking = p.effort != .off, .tools = tools };
@@ -94,6 +108,25 @@ pub const Agent = struct {
     /// workspace; the reply's text is appended to `convo` by the caller.
     pub fn run(a: *Agent, convo: *conv_mod.Convo, sink: loop.Sink) !loop.Outcome {
         return a.runMax(convo, sink, 0);
+    }
+
+    /// The loop env for one turn: the user's approval setting, as agent.zig reads
+    /// it (tools.settings.get().mode) unless the caller pinned a mode or gave
+    /// --allowed-tools. When --allowed-tools names the offered tools, that
+    /// list is the explicit approval for -p, so named tools run (auto) and the
+    /// rest are not offered; with no list, the setting decides (manual denies
+    /// what nobody can approve). `gen` is the caller's generation state; null
+    /// (tests of the mode alone) leaves the generator unset.
+    pub fn loopEnv(a: *Agent, arena: std.mem.Allocator, gen: ?*Gen, tools_val: std.json.Value, max_steps: usize) loop.Env {
+        _ = arena;
+        _ = tools_val;
+        const mode: tools_settings.Mode = blk: {
+            if (a.allowed != null) break :blk .auto; // --allowed-tools: explicit approval
+            if (a.pin_mode) break :blk a.approval_mode;
+            break :blk tools_settings.get().mode;
+        };
+        const tok: *const bpe.Tokenizer = if (a.eng_is_stub) undefined else a.eng.tok;
+        return .{ .tok = tok, .gen = .{ .ctx = gen orelse &.{}, .step = Gen.step }, .reg = a.reg, .tenv = &a.tenv, .mode = mode, .max_steps = max_steps };
     }
 
     /// `max_steps` 0: the registry's default (8).
@@ -110,14 +143,7 @@ pub const Agent = struct {
         const last = convo.last();
         gen.cap = if (prep.thinking) think_level.budget(convo.think, if (last) |m| m.content else "") else null;
         gen.seed = a.eng.seed;
-        const env: loop.Env = .{
-            .tok = a.eng.tok,
-            .gen = .{ .ctx = &gen, .step = Gen.step },
-            .reg = a.reg,
-            .tenv = &a.tenv,
-            .mode = .auto,
-            .max_steps = if (max_steps > 0) max_steps else 8,
-        };
+        const env = a.loopEnv(arena, &gen, tools_val, if (max_steps > 0) max_steps else 8);
         const conv_id = try std.fmt.allocPrint(arena, "chat-{x:0>12}", .{convNonce()});
         var o: loop.Outcome = .{ .arena = .init(a.gpa) };
         errdefer o.deinit();
@@ -183,8 +209,9 @@ const Gen = struct {
         // a headless stop (timeout / Ctrl+C) ends this step like a client leaving:
         // Live.wantStop reads it between tokens; the chunk hook covers a long prefill
         // the same way turn.zig's Gen does (its flag is read in onToken too).
-        // grammar for the offered tools (valid JSON calls), as agent.zig does; choice
-        // "none" (the loop's last step) still constrains the reply to plain text.
+        // a tool grammar when one is switched on (grammar_req.auto_tools, off by
+        // default on main: calls are then unconstrained text the loop parses);
+        // choice "none" (the loop's last step) still constrains to plain text.
         var active: ?*grammar_req.Active = null;
         if (g.tools.len > 0 and e.session.constraint == null) {
             var root: std.json.ObjectMap = .empty;
@@ -237,9 +264,15 @@ const Gen = struct {
             .think_cut = if (budget) |*b| b.cut else false,
             .max = answer,
         };
+        // The loop keeps these slices (it concatenates the next prompt from
+        // them) and the contract is "allocate from arena": copy out of the
+        // gpa-owned live lists before the defers above free them.
+        const out_ids = try arena.dupe(u32, live.ids.items);
+        const out_calls = try arena.alloc([]const u8, live.calls.items.len);
+        for (live.calls.items, out_calls) |c, *o| o.* = try arena.dupe(u8, c);
         return .{
-            .ids = live.ids.items,
-            .calls = live.calls.items,
+            .ids = out_ids,
+            .calls = out_calls,
             .truncated = cut or live.dec.cut_tool,
             .reused = s.reused_tokens,
             .prompt_ns = usage.prompt_ns,
@@ -329,4 +362,64 @@ test "allowed tools filter the registry" {
     try std.testing.expect(ag.allowedName("run_code"));
     ag.allowed = null;
     try std.testing.expect(ag.allowedName("read_file"));
+}
+
+test "approval mode: the setting decides, --allowed-tools is the explicit approval" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reg: tools_mod.tool.Registry = .{ .gpa = std.testing.allocator };
+    defer reg.deinit();
+    const T = struct {
+        fn call(_: *const tools_mod.tool.Tool, _: *tools_mod.tool.Ctx, _: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            return .{ .text = "x" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "r", .schema = "{}", .call = T.call });
+    // engine-free: loopEnv reads only allowed/pin/approval_mode and the setting
+    var ag: Agent = .{ .gpa = a, .io = std.testing.io, .eng = undefined, .reg = &reg, .tenv = .{}, .eng_is_stub = true };
+    const gen: Gen = .{ .a = &ag, .run_arena = a, .tools = &.{}, .thinking = false };
+    var gen_mut = gen;
+    const no_tools: std.json.Value = .{ .array = .init(a) };
+    // no list, no pin: the saved setting (default auto) decides
+    try std.testing.expectEqual(tools_settings.get().mode, ag.loopEnv(a, &gen_mut, no_tools, 8).mode);
+    // pinned manual: honoured over the setting
+    ag.approval_mode = .manual;
+    ag.pin_mode = true;
+    try std.testing.expectEqual(tools_settings.Mode.manual, ag.loopEnv(a, &gen_mut, no_tools, 8).mode);
+    // --allowed-tools given: the explicit approval list for -p, so auto even
+    // when the setting (pinned here) is manual
+    ag.allowed = &.{"read_file"};
+    try std.testing.expectEqual(tools_settings.Mode.auto, ag.loopEnv(a, &gen_mut, no_tools, 8).mode);
+}
+
+test "prepare frees the previous last_images (#5)" {
+    // the real prepare on the tiny tokenizer (no image: expandImages returns
+    // empty): a previous gpa-owned last_images must be freed, or the testing
+    // allocator reports the leak at test end. Without the free in prepare
+    // this test's allocator accounting fails.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // a stub engine: tok/ascii_only only (prepare returns before expandImages
+    // when there are no images, and expandImages itself needs no vision here)
+    var tok = try @import("chat_test.zig").tinyTokenizer(a);
+    defer tok.deinit();
+    var eng: turn.Engine = .{ .gpa = gpa, .session = undefined, .tok = &tok };
+    defer eng.deinit();
+    const Image = @import("../../engine/session.zig").Image;
+    const imgs = try gpa.alloc(Image, 1);
+    imgs[0] = .{ .start = 1, .h = 1, .w = 1, .emb = &.{}, .hash = 7 };
+    eng.last_images = imgs;
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    var ag: Agent = .{ .gpa = gpa, .io = std.testing.io, .eng = &eng, .reg = &reg, .tenv = .{} };
+    var convo = conv_mod.Convo.init(gpa);
+    defer convo.deinit();
+    try convo.add(.{ .role = .user, .content = "hi" });
+    _ = try ag.prepare(a, &convo, &.{});
+    // prepare replaced last_images with a fresh empty copy; the old one is
+    // freed by prepare, the new one by eng.deinit above
+    try std.testing.expectEqual(@as(usize, 0), eng.last_images.len);
 }

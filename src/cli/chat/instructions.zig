@@ -31,28 +31,34 @@ const State = struct {
     seen: std.ArrayList([]const u8) = .empty,
     total: usize = 0,
     imports: usize = 0,
-    /// Directories a file may live under (real paths): the project (git root, or the cwd
-    /// without one) and home; anything else -- an escaping @import or symlink -- is refused.
-    roots: [][]const u8 = &.{},
+    /// The one root this session's files live under: the project (the git root,
+    /// or the cwd without one), as a real path. Imports of a project file stay
+    /// under it; the two home files are allowed only by exact real path, and
+    /// their own imports stay under home. Nothing else is ever read.
+    root: ?[]const u8 = null,
+    home: ?[]const u8 = null,
 
-    /// Read (once per real path) and sanitize a file; null when missing, outside `roots`
-    /// (by real path, so symlinks count), or unreadable.
-    fn readFile(st: *State, path: []const u8) !?[]u8 {
-        const real: []const u8 = blk: {
-            if (std.fs.path.isAbsolute(path)) break :blk std.Io.Dir.cwd().realPathFileAlloc(st.io, path, st.a) catch return null;
-            var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const n = std.Io.Dir.cwd().realPathFile(st.io, path, &b) catch return null;
-            break :blk try st.a.dupe(u8, b[0..n]);
-        };
+    /// Read (once per real path) and sanitize a file; null when missing, outside
+    /// the caller's root (by the opened file's real path, so a symlink or a
+    /// swapped file counts), or unreadable. The file is opened once and read
+    /// from that handle: no check-then-reopen.
+    fn readFile(st: *State, path: []const u8, allowed_root: ?[]const u8, exact: ?[]const u8) !?[]u8 {
+        const f = std.Io.Dir.cwd().openFile(st.io, path, .{}) catch return null;
+        defer f.close(st.io);
+        if ((f.stat(st.io) catch return null).kind != .file) return null; // no FIFOs/dirs
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const n = f.realPath(st.io, &pb) catch return null;
+        const real = pb[0..n];
         for (st.seen.items) |s| if (std.mem.eql(u8, s, real)) return null;
-        try st.seen.append(st.a, real);
-        var ok = false;
-        for (st.roots) |r| if (beneath(r, real)) {
-            ok = true;
-            break;
-        };
-        if (!ok) return null;
-        const data = std.Io.Dir.cwd().readFileAlloc(st.io, real, st.a, .limited(read_cap)) catch return null;
+        if (exact) |e| {
+            if (!std.mem.eql(u8, e, real)) return null;
+        } else if (allowed_root) |r| {
+            if (!beneath(r, real)) return null;
+        } else return null;
+        try st.seen.append(st.a, try st.a.dupe(u8, real));
+        var buf: [8192]u8 = undefined;
+        var rdr = f.readerStreaming(st.io, &buf);
+        const data = rdr.interface.allocRemaining(st.a, .limited(read_cap)) catch return null;
         return try sanitize(st.a, data);
     }
 };
@@ -69,16 +75,18 @@ fn beneath(root: []const u8, path: []const u8) bool {
 pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8, cwd: []const u8) !Instructions {
     var st: State = .{ .a = a, .io = io };
     const dirs = try chain(a, io, cwd);
-    // allowed roots: the project (farthest dir of the chain), and home for its two files
-    var roots: std.ArrayList([]const u8) = .empty;
-    if (dirs.len > 0) if (realDir(a, io, dirs[0])) |rd| try roots.append(a, rd);
-    if (realDir(a, io, home)) |h| try roots.append(a, h);
-    st.roots = roots.items;
-    try file(&st, try std.fmt.allocPrint(a, "{s}/.config/zinc/AGENTS.md", .{home}), 1);
-    try file(&st, try std.fmt.allocPrint(a, "{s}/.claude/CLAUDE.md", .{home}), 1);
+    // each file's own root: project files (and their imports) under the project
+    // root alone; home is never an allowed root for them. The two home files
+    // are allowed by exact path; only their own imports may use home.
+    if (dirs.len > 0) st.root = realDir(a, io, dirs[0]);
+    st.home = realDir(a, io, home);
+    // the exact expected real paths: home's real path joined to each name, so
+    // a symlink at that path resolves elsewhere and is refused when opened
+    try fileHome(&st, try std.fmt.allocPrint(a, "{s}/.config/zinc/AGENTS.md", .{home}), try join(a, st.home orelse home, ".config/zinc/AGENTS.md"), 1);
+    try fileHome(&st, try std.fmt.allocPrint(a, "{s}/.claude/CLAUDE.md", .{home}), try join(a, st.home orelse home, ".claude/CLAUDE.md"), 1);
     for (dirs) |d| {
-        try file(&st, try join(a, d, "AGENTS.md"), 1);
-        try file(&st, try join(a, d, "CLAUDE.md"), 1);
+        try file(&st, try join(a, d, "AGENTS.md"), .project, 1, null);
+        try file(&st, try join(a, d, "CLAUDE.md"), .project, 1, null);
     }
     if (st.blocks.items.len == 0) return .{};
     return .{ .labels = st.labels.items, .text = try std.mem.join(a, "\n\n", st.blocks.items) };
@@ -136,10 +144,18 @@ fn parent(p: []const u8) ?[]const u8 {
     return t[0..s];
 }
 
+/// Where a file lives, hence what may read it and what its imports may reach.
+const Origin = enum { project, home };
+
+/// One home file, allowed only at its exact expected real path.
+fn fileHome(st: *State, path: []const u8, exact: []const u8, depth: usize) !void {
+    try file(st, path, .home, depth, exact);
+}
+
 /// One file (and, at depth 1, its @imports) as a headed block; missing files add nothing.
-fn file(st: *State, path: []const u8, depth: usize) !void {
+fn file(st: *State, path: []const u8, origin: Origin, depth: usize, exact: ?[]const u8) !void {
     const a = st.a;
-    const raw = try st.readFile(path) orelse return;
+    const raw = (try st.readFile(path, st.root, exact)) orelse return;
     const clean = raw;
     var body: std.ArrayList(u8) = .empty;
     try body.appendSlice(a, clean);
@@ -167,15 +183,17 @@ fn file(st: *State, path: []const u8, depth: usize) !void {
             if (st.imports >= max_imports) break;
             st.imports += 1;
             const target = if (std.fs.path.isAbsolute(rest)) rest else try join(a, parent(path) orelse "/", rest);
-            try imported(st, target);
+            // a project file's imports stay under the project root; a home
+            // file's imports stay under home. Never the other way round.
+            try imported(st, target, if (origin == .project) st.root else st.home);
         }
     }
 }
 
 /// An @import: the file's (capped) text as its own headed block, no further expansion.
-fn imported(st: *State, path: []const u8) !void {
+fn imported(st: *State, path: []const u8, root: ?[]const u8) !void {
     const a = st.a;
-    const raw = try st.readFile(path) orelse return;
+    const raw = (try st.readFile(path, root, null)) orelse return;
     var clean: []u8 = raw;
     var truncated = clean.len > max_file;
     if (truncated) clean.len = max_file;
@@ -332,6 +350,59 @@ test "audit1: escaping imports and a symlinked AGENTS.md are refused; no git sto
     const bch = try chain(a, io, bare);
     try std.testing.expectEqual(@as(usize, 1), bch.len);
     try std.testing.expectEqualStrings(bare, bch[0]);
+}
+
+test "audit1-fix: a project import into home is refused (home is the parent of the repo)" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    const w = struct {
+        fn f(dir: std.Io.Dir, p: []const u8, data: []const u8) !void {
+            try dir.writeFile(std.testing.io, .{ .sub_path = p, .data = data });
+        }
+    }.f;
+    // home is the PARENT of the repo; a project AGENTS.md reaches for a key file
+    try tmp.dir.createDirPath(io, "home/repo/.git");
+    try tmp.dir.createDirPath(io, "home/.config/zinc");
+    try tmp.dir.createDirPath(io, "home/.claude");
+    try tmp.dir.createDirPath(io, "home/repo/.ssh");
+    try w(tmp.dir, "home/.ssh_key", "HOMEKEY home import target");
+    try w(tmp.dir, "home/repo/.ssh/id_ed25519", "PRIVATEKEY must never load");
+    try w(tmp.dir, "home/.config/zinc/AGENTS.md", "home zinc\n@../shared.md");
+    try w(tmp.dir, "home/.config/shared.md", "home shared import");
+    try w(tmp.dir, "home/.claude/CLAUDE.md", "home claude");
+    try w(tmp.dir, "home/repo/AGENTS.md", "repo rules\n@../.ssh/id_ed25519\n@~/.ssh_key\n@ok.md");
+    try w(tmp.dir, "home/repo/ok.md", "inside import");
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    const repo = try std.fmt.allocPrint(a, "{s}/home/repo", .{root});
+    const got = try load(a, io, home, repo);
+    // the key is refused even though it sits under home (the old all-of-$HOME
+    // root let it through) and so is any other home file a project file names;
+    // the project import inside the repo and the home files' own imports load.
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "PRIVATEKEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "HOMEKEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "inside import") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "home zinc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "home shared import") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "home claude") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "repo rules") != null);
+    // a home file replaced by a symlink to the key is refused (exact path):
+    // the opened file's real path is the key, not ~/.claude/CLAUDE.md.
+    try tmp.dir.deleteFile(io, "home/.claude/CLAUDE.md");
+    try tmp.dir.symLink(io, "../repo/.ssh/id_ed25519", "home/.claude/CLAUDE.md", .{});
+    // the literal @~/.ssh_key line above: '~' is a relative name under the
+    // repo, so it never resolved; the absolute form is exercised below.
+    const abs_key = try std.fmt.allocPrint(a, "{s}/home/.ssh_key", .{root});
+    try w(tmp.dir, "home/repo/CLAUDE.md", try std.fmt.allocPrint(a, "repo claude\n@{s}", .{abs_key}));
+    const got2 = try load(a, io, home, repo);
+    try std.testing.expect(std.mem.indexOf(u8, got2.text, "PRIVATEKEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got2.text, "HOMEKEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got2.text, "home claude") == null);
 }
 
 test "nothing found: no instructions" {

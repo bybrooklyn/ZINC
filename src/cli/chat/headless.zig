@@ -75,6 +75,7 @@ pub const Headless = struct {
             .zinc => |z| try h.zinc(z),
             .client_call => |c| try h.line(.{ .type = "tool_call", .name = c.name, .arguments = c.arguments }),
             .step => |s| try h.line(.{ .type = "tool_result", .name = s.name, .ok = s.ok, .summary = s.summary, .preview = s.preview, .ms = s.ms }),
+            .round_start, .round_end, .answer_now => {},
         }
     }
 
@@ -266,7 +267,7 @@ fn textSink(ctx: *anyopaque, ev: loop.Event) anyerror!void {
     switch (ev) {
         .reasoning => |s| try c.disp.sink().thinking(c.disp.sink().ctx, s),
         .content => |s| try c.disp.sink().text(c.disp.sink().ctx, s),
-        .zinc, .client_call, .step => {}, // tool chatter belongs on stderr; the status line covers it
+        .zinc, .client_call, .step, .round_start, .round_end, .answer_now => {}, // tool chatter belongs on stderr; the status line covers it
     }
 }
 

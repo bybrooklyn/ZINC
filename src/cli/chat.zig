@@ -23,6 +23,7 @@ const conv_setup = @import("conv_setup.zig");
 const Store = @import("../server/conv_store.zig").Store;
 const instructions_zig = @import("chat/instructions.zig");
 const headless_zig = @import("chat/headless.zig");
+const hc = @import("hclient.zig");
 const tools_mod = @import("../tools/tools.zig");
 
 pub const usage_text =
@@ -32,9 +33,10 @@ pub const usage_text =
     \\               [--temp T] [--top-p P] [--top-k K] [--presence P] [--frequency P] [--repetition R] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only] [--verbose]
     \\               [--resume [ID]]
-    \\  Headless (harness-only, never on /v1 turns): -p TEXT runs one task on the local
-    \\  engine and exits (exit 0 on a final answer, non-zero on error/timeout); -p - reads
-    \\  the prompt from stdin. A running server is not used for -p.
+    \\  Headless (harness-only, never on /v1 turns): -p TEXT runs one task and exits
+    \\  (exit 0 on a final answer, non-zero on error/timeout); -p - reads the prompt
+    \\  from stdin. With a `zn serve` running, -p uses it as a harness turn (one model
+    \\  in RAM, not two); with none it loads the model locally.
     \\  --output-format text|json|stream-json, --max-turns N, --allowed-tools a,b, --cwd DIR,
     \\  --timeout SEC (0: no timeout). Headless runs zn's built-in tools and MCP servers
     \\  (docs/29); --allowed-tools restricts them. JSON is one object; stream-json one event per line.
@@ -170,18 +172,20 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     return o;
 }
 
-/// Where a `zn chat` invocation goes: `-p` is the headless task on the local engine
-/// (even with a server running); `--prompt` and piped stdin are plain one-shots the
-/// server may answer; anything else is interactive (or the server's REPL).
-pub const Route = enum { headless, one_shot_local, one_shot_remote_or_local, interactive };
+/// Where a `zn chat` invocation goes. `-p` is the headless task: with a server
+/// running it uses the server as a harness turn (one model in RAM, not two;
+/// the conversations API is harness-mode, see server/turn_mode.zig), without
+/// one it loads the model locally. `--prompt` and piped stdin are plain
+/// one-shots the server may answer; anything else is interactive (or the
+/// server's REPL). run() acts on this: no dead decision function.
+pub const Route = enum { headless_remote, headless_local, one_shot_remote_or_local, interactive };
 pub fn route(o: Opts, in_tty: bool, server_running: bool) Route {
-    _ = server_running;
-    if (o.via_dash_p) return .headless;
+    if (o.via_dash_p) return if (server_running and !o.local) .headless_remote else .headless_local;
     if (o.prompt != null or !in_tty) return .one_shot_remote_or_local;
     return .interactive;
 }
 
-test "audit2: -p is headless-local; --prompt and piped stdin stay plain one-shots" {
+test "audit2: -p uses a running server as a harness turn, else loads locally" {
     var o: Opts = .{};
     try std.testing.expectEqual(Route.interactive, route(o, true, false));
     try std.testing.expectEqual(Route.one_shot_remote_or_local, route(o, false, true));
@@ -189,10 +193,13 @@ test "audit2: -p is headless-local; --prompt and piped stdin stay plain one-shot
     try std.testing.expectEqual(Route.one_shot_remote_or_local, route(o, true, true)); // --prompt: server OK, plain
     try std.testing.expectEqual(Route.one_shot_remote_or_local, route(o, true, false));
     o.via_dash_p = true;
-    try std.testing.expectEqual(Route.headless, route(o, true, true)); // -p: local engine even with a server
-    try std.testing.expectEqual(Route.headless, route(o, false, false));
+    try std.testing.expectEqual(Route.headless_remote, route(o, true, true)); // -p with a server: harness turn on it
+    try std.testing.expectEqual(Route.headless_local, route(o, false, false)); // -p alone: load locally
+    try std.testing.expectEqual(Route.headless_remote, route(o, false, true));
     o.prompt = "-";
-    try std.testing.expectEqual(Route.headless, route(o, false, true));
+    try std.testing.expectEqual(Route.headless_remote, route(o, false, true));
+    o.local = true;
+    try std.testing.expectEqual(Route.headless_local, route(o, false, true)); // --local wins over the server
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
@@ -235,14 +242,27 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         return @backingInt(config.ExitCode.usage);
     }
     const ctx: Ctx = .{ .io = io, .gpa = gpa, .arena = arena, .home = home, .o = o, .one_shot = one_shot, .out_tty = out_tty, .message = message, .stdout = stdout, .stderr = stderr };
-    if (!o.local and !headless) {
-        const t = running.target(io, arena, home);
-        if (running.probe(arena, t.port) != null) return remote(ctx, t);
-        try log.writeAll("zn chat: no server running; loading the model in this process\n");
-        try log.flush();
-    } else if (headless and !o.local) {
-        try log.writeAll("zn chat: -p runs on the local engine (a running server is not used)\n");
-        try log.flush();
+    // the route decides (route() above, exercised by its test): -p with a
+    // server running is a harness turn on that server; -p alone loads locally.
+    const target = running.target(io, arena, home);
+    const server_up = !o.local and running.probe(arena, target.port) != null;
+    switch (route(o, in_tty, server_up)) {
+        .headless_remote => {
+            try log.writeAll("zn chat: -p runs on the running server (harness turn)\n");
+            try log.flush();
+            return remoteHeadless(ctx, target);
+        },
+        .headless_local => {
+            try log.writeAll("zn chat: -p runs on the local engine (no server running)\n");
+            try log.flush();
+        },
+        .one_shot_remote_or_local, .interactive => {
+            if (!o.local) {
+                if (server_up) return remote(ctx, target);
+                try log.writeAll("zn chat: no server running; loading the model in this process\n");
+                try log.flush();
+            }
+        },
     }
 
     const model_dir = o.dir orelse try load.defaultModelDir(io, arena, home);
@@ -339,7 +359,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         .mtp = o.mtp != null,
     };
     if (headless) {
-        // -p: one task on the local engine with zn's tools (agent_turn.zig); --output-format honored
+        // -p with no server: one task on the local engine with zn's tools
+        // (agent_turn.zig); --output-format honored. With a server, run()
+        // routed to remoteHeadless above and never loads a model here.
         return ctx.driveHeadless(&c, &eng, &tok, &model);
     }
     return ctx.drive(&c);
@@ -453,6 +475,255 @@ fn remote(x: Ctx, t: running.Target) !u8 {
     c.info = .{ .model = if (r.model_path.len > 0) r.model_path else "(server)" };
     return x.drive(&c);
 }
+
+/// `zn chat -p` against a running server: one harness turn (the conversations
+/// API classifies as harness in server/turn_mode.zig, so the server adds its
+/// prompt, tools and guard exactly as for a local -p) in the chosen
+/// --output-format. The local project instructions fold into the turn's
+/// settings.instructions (same harness-only place the web UI puts them). The
+/// server's own tool approval mode decides; --allowed-tools cannot name tools
+/// the server does not offer, and the names it does are only ever offered.
+fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
+    const a = x.arena;
+    const io = x.io;
+    const deadline = headless_zig.Deadline.init(io, x.o.timeout_s);
+    // the local instructions, loaded exactly as a local -p loads them;
+    // --system prepends to them below
+    var instructions: []const u8 = "";
+    {
+        const cwd = x.o.cwd orelse blk: {
+            var buf: [4096]u8 = undefined;
+            _ = std.c.getcwd(&buf, buf.len) orelse break :blk x.home;
+            break :blk try a.dupe(u8, std.mem.sliceTo(&buf, 0));
+        };
+        const got = try instructions_zig.load(a, io, x.home, cwd);
+        instructions = got.text;
+    }
+    // the message: -p - already resolved to stdin text in run(); only a bare
+    // "-" reaching here means stdin was never read
+    var message: []const u8 = x.message;
+    if (std.mem.eql(u8, message, "-")) {
+        var buf: [4096]u8 = undefined;
+        var r = std.Io.File.stdin().reader(io, &buf);
+        message = try r.interface.allocRemaining(a, .limited(64 << 20));
+    }
+    const msg = std.mem.trim(u8, message, " \t\r\n");
+    if (msg.len == 0) {
+        try x.stderr.writeAll("zn chat: empty message\n");
+        try x.stderr.flush();
+        return @backingInt(config.ExitCode.usage);
+    }
+    // a fresh conversation just for this task (stored server-side, as chat does)
+    const created = hc.fetch(a, "POST", t.port, "/zinc/conversations", t.key, "{}", 10) catch |e| {
+        try x.stderr.print("zn chat: the server refused a new conversation: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    if (created.status == 401) {
+        try x.stderr.writeAll("zn chat: the server refused: Unauthorized (set ZINC_API_KEY)\n");
+        return 1;
+    }
+    if (created.status != 200) {
+        try x.stderr.print("zn chat: the server refused a new conversation (status {d})\n", .{created.status});
+        return 1;
+    }
+    const cid = blk: {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, created.body, .{}) catch break :blk null;
+        if (v != .object) break :blk null;
+        const idv = v.object.get("id") orelse break :blk null;
+        break :blk if (idv == .string) idv.string else null;
+    } orelse {
+        try x.stderr.writeAll("zn chat: the server's reply named no conversation\n");
+        return 1;
+    };
+    // the turn's settings: the user's flags, the local instructions folded in,
+    // tools gated by --no-tools (the server's saved settings still apply)
+    var settings: std.json.ObjectMap = .empty;
+    if (instructions.len > 0) try settings.put(a, "instructions", .{ .string = instructions });
+    if (x.o.no_tools) try settings.put(a, "tools", .{ .bool = false });
+    if (x.o.system) |s| try settings.put(a, "instructions", .{ .string = try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ s, instructions }) });
+    if (x.o.think) |th| {
+        // --think maps to the server's thinking names (auto/off/low/medium/high/xhigh)
+        const lv = @import("../tok/think_level.zig").parse(th) orelse {
+            try x.stderr.print("zn chat: --think: {s}\n", .{th});
+            return @backingInt(config.ExitCode.usage);
+        };
+        const name: []const u8 = switch (lv) {
+            .auto => "auto",
+            .off => "off",
+            .tokens => |n| if (n <= 255) "low" else if (n <= 1024) "medium" else if (n <= 8192) "high" else "xhigh",
+        };
+        try settings.put(a, "thinking", .{ .string = name });
+    }
+    // stream the turn, rendering in the chosen format; the deadline stops the
+    // request by hanging up (the server ends the turn, keeps the partial reply)
+    var hl: headless_zig.Headless = .{ .fmt = x.o.out_format, .out = x.stdout, .gpa = x.gpa };
+    var acc: RemoteAcc = .{ .hl = &hl, .deadline = deadline, .io = io };
+    acc.a = acc.arena_state.allocator();
+    const body = blk: {
+        var outer: std.json.ObjectMap = .empty;
+        try outer.put(a, "content", .{ .string = msg });
+        try outer.put(a, "settings", .{ .object = settings });
+        break :blk try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = outer }, .{});
+    };
+    const path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{cid});
+    const fd = hc.connect(t.port, 600) orelse {
+        try x.stderr.writeAll("zn chat: the server stopped answering\n");
+        return 1;
+    };
+    defer _ = std.c.close(fd);
+    try hc.send(a, fd, "POST", t.port, path, t.key, body);
+    acc.run(fd) catch |e| {
+        if (deadline.expired(io)) {
+            const usage = headless_zig.Usage{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens };
+            if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, .timeout);
+            try x.stderr.writeAll("zn chat: timeout\n");
+            return 1;
+        }
+        try x.stderr.print("zn chat: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    defer acc.deinit();
+    const oc: headless_zig.Outcome = if (deadline.expired(io)) .timeout else if (acc.truncated) .truncated else if (acc.failed) .error_reply else .ok;
+    const usage = headless_zig.Usage{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens, .prefill_ns = acc.prefill_ns, .decode_ns = acc.decode_ns, .truncated = oc == .truncated };
+    if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, oc);
+    return if (oc == .ok) 0 else 1;
+}
+
+/// Reading a conversations turn's SSE reply for remoteHeadless: deltas to the
+/// headless sink, timings/zinc events to the usage and outcome. Hanging up on
+/// the deadline ends the turn server-side (its /stop semantics: the partial
+/// reply is kept); the client just stops reading.
+const RemoteAcc = struct {
+    hl: *headless_zig.Headless,
+    deadline: headless_zig.Deadline,
+    io: std.Io,
+    arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    a: std.mem.Allocator = undefined,
+    text: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    prompt: usize = 0,
+    reused: usize = 0,
+    tokens: usize = 0,
+    prefill_ns: u64 = 0,
+    decode_ns: u64 = 0,
+    truncated: bool = false,
+    failed: bool = false,
+    err_msg: []const u8 = "",
+
+    fn deinit(r: *RemoteAcc) void {
+        r.text.deinit(r.a);
+        r.reasoning.deinit(r.a);
+        r.arena_state.deinit();
+    }
+
+    fn run(r: *RemoteAcc, fd: std.c.fd_t) !void {
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(r.a);
+        var buf: [8192]u8 = undefined;
+        var head = false;
+        var status: u16 = 0;
+        while (true) {
+            if (r.deadline.expired(r.io)) return error.Timeout;
+            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, 100) == 0) continue;
+            const n = std.c.read(fd, &buf, buf.len);
+            if (n <= 0) break;
+            try pending.appendSlice(r.a, buf[0..@intCast(n)]);
+            if (!head) {
+                const at = std.mem.indexOf(u8, pending.items, "\r\n\r\n") orelse continue;
+                status = hc.status(pending.items);
+                if (status == 401) return error.Unauthorized;
+                if (status != 200) return error.ServerRefused;
+                head = true;
+                pending.replaceRangeAssumeCapacity(0, at + 4, &.{ });
+            }
+            while (std.mem.indexOf(u8, pending.items, "\n\n")) |end| {
+                const done = try r.event(pending.items[0..end]);
+                pending.replaceRangeAssumeCapacity(0, end + 2, &.{ });
+                if (done) return;
+            }
+        }
+        if (!head) return error.ServerRefused;
+        return error.StreamEnded;
+    }
+
+    fn event(r: *RemoteAcc, ev: []const u8) !bool {
+        var lines = std.mem.splitScalar(u8, ev, '\n');
+        var is_zinc = false;
+        while (lines.next()) |l| {
+            if (std.mem.startsWith(u8, l, "event: zinc")) is_zinc = true;
+            if (std.mem.startsWith(u8, l, "data: ")) {
+                const d = l[6..];
+                if (std.mem.eql(u8, d, "[DONE]")) return true;
+                const v = std.json.parseFromSliceLeaky(std.json.Value, r.a, d, .{}) catch continue;
+                if (v != .object) continue;
+                if (is_zinc) {
+                    // tool_start/tool_end ride as zinc events: forward them in
+                    // stream-json (the headless sink writes the line); a
+                    // tool_approval here means the server's manual mode asked
+                    // and nobody can answer: surface it as a failed outcome
+                    if (std.mem.indexOf(u8, d, "\\\"tool_approval\\\"") != null) {
+                        r.failed = true;
+                        r.err_msg = "a tool call needs approval; headless mode cannot ask";
+                        continue;
+                    }
+                    if (r.hl.fmt == .stream_json) try r.hl.sink().send(.{ .zinc = d });
+                    continue;
+                }
+                if (v.object.get("error")) |e| {
+                    r.failed = true;
+                    if (e == .object) if (e.object.get("message")) |m| if (m == .string) {
+                        r.err_msg = m.string;
+                    };
+                    continue;
+                }
+                if (v.object.get("timings")) |t| if (t == .object) r.timings(t.object);
+                const ch = v.object.get("choices") orelse continue;
+                if (ch != .array or ch.array.items.len == 0 or ch.array.items[0] != .object) continue;
+                const c = ch.array.items[0].object;
+                if (c.get("finish_reason")) |f| if (f == .string and std.mem.eql(u8, f.string, "length")) {
+                    r.truncated = true;
+                };
+                const delta = c.get("delta") orelse continue;
+                if (delta != .object) continue;
+                if (delta.object.get("reasoning_content")) |t| if (t == .string) {
+                    try r.reasoning.appendSlice(r.a, t.string);
+                    try r.hl.sink().send(.{ .reasoning = t.string });
+                };
+                if (delta.object.get("content")) |t| if (t == .string) {
+                    try r.text.appendSlice(r.a, t.string);
+                    if (r.hl.fmt == .stream_json) try r.hl.sink().send(.{ .content = t.string });
+                };
+            }
+        }
+        return false;
+    }
+
+    fn timings(r: *RemoteAcc, t: std.json.ObjectMap) void {
+        const num = struct {
+            fn f(v: ?std.json.Value) ?f64 {
+                const x = v orelse return null;
+                return switch (x) {
+                    .float => |fl| fl,
+                    .integer => |iv| @floatFromInt(iv),
+                    else => null,
+                };
+            }
+            fn asUsize(v: ?std.json.Value) usize {
+                const x = f(v) orelse return 0;
+                return @intFromFloat(@max(0, x));
+            }
+        };
+        const new: usize = num.asUsize(t.get("prompt_n"));
+        r.reused = num.asUsize(t.get("cache_n"));
+        r.prompt = new + r.reused;
+        r.tokens = num.asUsize(t.get("predicted_n"));
+        const pms = num.f(t.get("prompt_ms")) orelse 0;
+        const dms = num.f(t.get("predicted_ms")) orelse 0;
+        r.prefill_ns = @intFromFloat(@max(0, pms * 1e6));
+        r.decode_ns = @intFromFloat(@max(0, dms * 1e6));
+    }
+};
 
 test {
     _ = @import("chat/text.zig");
