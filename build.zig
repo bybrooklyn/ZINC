@@ -285,10 +285,31 @@ pub fn build(b: *std.Build) void {
     T.tier("test-e2e", "End-to-end tier: forked serve, eval, shutdown", &.{"e2e"}, true);
     T.tier("test-all", "Every test: the push gate", &.{"all"}, true);
 
+    // The matvec instances are generated from the descriptors (mv_gen.zig); the PTX steps
+    // take the generated list as an input, and check-mvspec fails when it is stale.
+    const mvspec = b.addExecutable(.{
+        .name = "gen-mvspec",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gen_mv_spec.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "mvspec", .module = b.createModule(.{ .root_source_file = b.path("src/gen_mv_spec.zig") }) },
+            },
+        }),
+    });
+    const mvspec_run = b.addRunArtifact(mvspec);
+    b.step("gen-mvspec", "Generate src/gpu/mv_spec_instances.inc from the model descriptors").dependOn(&mvspec_run.step);
+    const mvspec_check = b.addRunArtifact(mvspec);
+    mvspec_check.addArg("--check");
+    b.step("check-mvspec", "Fail if src/gpu/mv_spec_instances.inc is stale").dependOn(&mvspec_check.step);
+
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
     nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
     nvcc.addFileInput(b.path("src/gpu/mv_spec.cuh"));
+    nvcc.addFileInput(b.path("src/gpu/mv_spec_instances.inc"));
     nvcc.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
     nvcc.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
     nvcc.addFileInput(b.path("src/gpu/vision.cu"));
@@ -304,6 +325,7 @@ pub fn build(b: *std.Build) void {
     clang.addArg(b.fmt("--cuda-path={s}", .{env.get("CUDA_PATH") orelse "/opt/cuda"}));
     clang.addFileArg(b.path("src/gpu/matvec.cu"));
     clang.addFileInput(b.path("src/gpu/mv_spec.cuh"));
+    clang.addFileInput(b.path("src/gpu/mv_spec_instances.inc"));
     clang.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
     clang.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
     clang.addFileInput(b.path("src/gpu/vision.cu"));
