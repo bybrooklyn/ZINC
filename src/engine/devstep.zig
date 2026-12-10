@@ -1263,9 +1263,13 @@ pub fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
 }
 
 /// The VRAM expert cache for bitplane experts: the startup plan's size (placement.zig), else
+/// The VRAM expert cache for bitplane experts: the startup plan's size (placement.zig), else
 /// what VRAM is left keeping 700 MB, at most 3 GB (ZINC_XCACHE_MB sets it; 0 turns it off).
 /// Its size decides which experts run on the GPU, not the logits (xexact.cuh replays the
-/// CPU's kernels); the default is whole 256 MB steps, and it is printed.
+/// CPU's kernels); the default is whole 256 MB steps and min_slots a layer (placement's
+/// measurement), and it is printed. The adaptive runtime (xadapt) may later grow 1-7
+/// slots; the built cache never does on its own. `zn bench xcache` should price 1-7
+/// slots on the real model before any of this becomes a default.
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
@@ -1310,13 +1314,18 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
 }
 
 /// The plan's cache, shrunk if VRAM is short now of the mirror's and MTP head's room
-/// still to come (the desktop may have grown since).
-fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, nres: usize, per: u64) u64 {
+/// still to come (the desktop may have grown since). Pure arithmetic on (plan, free,
+/// nres, per, slot) so tests can check plan-vs-built agreement without a GPU.
+fn plannedMb(p: placement.Plan, free: u64, nres: usize, per: u64, slot: u64, layers: usize) u64 {
     const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + nres * per;
-    const mb = @min(p.xcache_mb, (gpu.freeVram() -| keep) >> 20) / 256 * 256;
+    const mb = @min(p.xcache_mb, (free -| keep) >> 20) / 256 * 256;
+    if (nres >= layers) return 0;
+    return if ((mb << 20) / slot / (layers - nres) >= placement.min_slots) mb else 0;
+}
+
+fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, nres: usize, per: u64) u64 {
     const slot = xcache.XCache.slotBytesBits(model.cfg.hidden_size, model.cfg.moe_inter, bpx.widest(model));
-    if (nres >= model.layers.len) return 0;
-    return if ((mb << 20) / slot / (model.layers.len - nres) >= placement.min_slots) mb else 0;
+    return plannedMb(p, gpu.freeVram(), nres, per, slot, model.layers.len);
 }
 
 /// Layers whose experts all go to VRAM (ZINC_XRES_LAYERS, else the plan's), as many as
@@ -1338,4 +1347,35 @@ pub fn allResident(gpu: *const Gpu, model: *const Model) bool {
         if (l.gdn) |g| if (gpu.find(g.qkv) == null or gpu.find(g.out) == null) return false;
     }
     return true;
+}
+
+test "plan and planned() agree on what is built (min_slots, 256 MB steps)" {
+    const t = std.testing;
+    const MiB: u64 = 1 << 20;
+    const slot: u64 = 1_359_872;
+    const per = slot * 256;
+    // generous free VRAM: the built cache is the plan's, slots >= min_slots
+    {
+        const p = placement.plan(placement.qwen4, 4400 * MiB, null, .{ .ctx = 32768 });
+        const built = plannedMb(p, 4400 * MiB, p.xres_layers, per, slot, 40);
+        try t.expectEqual(p.xcache_mb, built);
+        if (built > 0) try t.expect(built * MiB / slot / (40 - p.xres_layers) >= placement.min_slots);
+    }
+    // tight now (desktop grew): built is the plan shrunk to whole 256 MB steps, or 0
+    // below min_slots - never a 1-7 slot cache (that is xadapt's adaptive path alone)
+    {
+        const p = placement.plan(placement.qwen4, 4400 * MiB, null, .{ .ctx = 32768 });
+        for ([_]u64{ 3000 * MiB, 3500 * MiB, 4000 * MiB }) |free| {
+            const built = plannedMb(p, free, p.xres_layers, per, slot, 40);
+            try t.expect(built == 0 or built % 256 == 0);
+            try t.expect(built <= p.xcache_mb);
+            if (built > 0) try t.expect(built * MiB / slot / (40 - p.xres_layers) >= placement.min_slots);
+        }
+    }
+    // the adaptive plan (1-7 slots) is never what devstep builds: planned() zeroes it
+    {
+        const pa = placement.plan(placement.qwen4, 4250 * MiB, null, .{ .ctx = 32768, .adaptive = true });
+        try t.expect(pa.xcache_slots >= 1 and pa.xcache_slots < placement.min_slots);
+        try t.expectEqual(@as(u64, 0), plannedMb(pa, 4250 * MiB, pa.xres_layers, per, slot, 40));
+    }
 }

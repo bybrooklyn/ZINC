@@ -266,9 +266,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
-    // name big other VRAM users when the plan left the expert cache at 0 slots (the
-    // owner's startup): Discord/a browser's GPU process, with a one-line tip
-    if (gpu != null and engine.placement.current != null and engine.placement.current.?.xcache_mb == 0) {
+    // name big other VRAM users when the BUILT cache starts at 0 slots (not the plan's
+    // number: devstep may have shrunk it, or kept it empty for the adapter to grow)
+    const built_empty = if (dev) |d| (if (d.xc) |x| x.quota == 0 else true) else false;
+    if (gpu != null and built_empty) {
         const vu = @import("vram_users.zig");
         const users = vu.topUsers(io, arena, 3);
         for (users) |u| {
@@ -622,7 +623,7 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
         .floor_cg = load.floor_cg,
         .floor = load.floor_bytes,
         .vram_free = if (has_gpu) S.vram else null,
-        .vram_keep = engine.placement.headroom + (300 << 20),
+        .vram_keep = gov.Governor.headroom_bytes, // 512 MiB: matches the shrink watermark (gov/vram)
         .vram_adapt = if (adapt) |a| a.hook() else null,
         .idle = blk: {
             idle_state = .{ .caches = caches.items };

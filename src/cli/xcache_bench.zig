@@ -93,7 +93,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     return 0;
 }
 
-/// VRAM the plan leaves unused past its 256 MB steps and min_slots (the experts could have it).
+/// VRAM the plan leaves unused past its 256 MB steps and min_slots (the experts could have it;
+/// the adaptive runtime's 1-7 slot / 64 MB-grain growth is xadapt's, not the plan's).
 fn leftover(p: placement.Plan) u64 {
     const v = p.vram orelse return 0;
     const used = p.trunk_bytes + placement.headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + (p.xcache_mb << 20);

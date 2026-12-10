@@ -34,7 +34,7 @@ pub const Options = struct {
     floor_cg: ?@import("../sys/cgroup.zig").Cg = null,
     floor: u64 = 0,
     vram_free: ?*const fn () ?u64 = null,
-    vram_keep: u64 = 1 << 30, // placement.headroom + a margin
+    vram_keep: u64 = 512 << 20, // free below this is critical; the cache shrinks below it in one poll
     root: []const u8 = "", // fake /proc (tests)
     psi_trigger: bool = true,
     period_ms: u32 = 2000,
@@ -65,6 +65,8 @@ const Snap = struct {
 };
 
 pub const Governor = struct {
+    /// The shrink watermark (gov/vram.zig Config.headroom): vram_keep's default.
+    pub const headroom_bytes: u64 = 512 << 20;
     io: std.Io,
     o: Options,
     cfg: ladder.Config = .{},
@@ -300,9 +302,16 @@ pub const Governor = struct {
         }
     }
 
-    /// Free VRAM's level against `vram_keep`.
+    /// Free VRAM's level against `vram_keep` (here the 512 MiB headroom): below it the
+    /// cache is already shrinking, so critical is transient, not permanent at the level.
     fn vramLevel(g: *const Governor, free: u64) Level {
         return if (free < g.o.vram_keep) .critical else if (free < 2 * g.o.vram_keep) .tight else .ok;
+    }
+
+    /// The level string for /health at a given free figure (0 keep: always ok).
+    pub fn vramLevelAt(keep: u64, free: u64) Level {
+        if (keep == 0) return .ok;
+        return if (free < keep) .critical else if (free < 2 * keep) .tight else .ok;
     }
 
     /// The state as a JSON object, for /health and the stats endpoint.
@@ -350,4 +359,14 @@ pub fn nowMs() u64 {
 test {
     _ = @import("governor_test.zig");
     _ = @import("vram.zig");
+}
+
+test "vram_level is not permanently critical at the 512 MiB headroom" {
+    const MiB: u64 = 1 << 20;
+    try std.testing.expectEqual(Level.critical, Governor.vramLevelAt(Governor.headroom_bytes, 300 * MiB));
+    try std.testing.expectEqual(Level.tight, Governor.vramLevelAt(Governor.headroom_bytes, 512 * MiB));
+    try std.testing.expectEqual(Level.tight, Governor.vramLevelAt(Governor.headroom_bytes, 700 * MiB));
+    try std.testing.expectEqual(Level.ok, Governor.vramLevelAt(Governor.headroom_bytes, 1024 * MiB));
+    try std.testing.expectEqual(Level.ok, Governor.vramLevelAt(Governor.headroom_bytes, 2048 * MiB));
+    try std.testing.expectEqual(Level.ok, Governor.vramLevelAt(0, 0));
 }

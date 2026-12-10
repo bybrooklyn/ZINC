@@ -25,6 +25,46 @@ pub fn parseSmi(a: std.mem.Allocator, out: []const u8, own: u32) ![]User {
     return list.toOwnedSlice(a);
 }
 
+fn stripSuffix(s: []const u8, suf: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, s, suf)) s[0 .. s.len - suf.len] else s;
+}
+
+fn tokenize(line: []const u8) std.mem.TokenIterator(u8, .any) {
+    return std.mem.tokenizeAny(u8, line, ", \t|");
+}
+
+/// Default-table lines: "|    0      N/A  N/A   3076     C   ... |" (pid = 2nd numeric,
+/// type = 1st token after the pid, memory = last numeric-ish token before it).
+/// Rows in the Processes section only (caller passes that slice).
+pub fn parseDefaultTable(a: std.mem.Allocator, out: []const u8, own: u32) ![]User {
+    var list: std.ArrayList(User) = .empty;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |l| {
+        if (std.mem.indexOfScalar(u8, l, '|') == null) continue;
+        var toks: [16][]const u8 = undefined;
+        var n: usize = 0;
+        var last: []const u8 = "";
+        var it = tokenize(l);
+        while (it.next()) |tok| : (n += 1) {
+            if (n < toks.len) toks[n] = tok;
+            last = tok;
+        }
+        if (n < 5) continue;
+        const pid = std.fmt.parseInt(u32, toks[3], 10) catch continue; // GPU GI CI PID ...
+        const mibtok = last;
+        const mib = std.fmt.parseInt(u64, mibtok, 10) catch blk: {
+            // "1127MiB" as one token
+            const t = stripSuffix(stripSuffix(mibtok, "MiB"), "MB");
+            break :blk std.fmt.parseInt(u64, t, 10) catch continue;
+        };
+        if (pid == own or mib == 0) continue;
+        const ty = toks[4];
+        _ = ty; // G and C both count: either holds VRAM the cache could use
+        try list.append(a, .{ .pid = pid, .mib = mib, .name = "" });
+    }
+    return list.toOwnedSlice(a);
+}
+
 fn procName(io: std.Io, a: std.mem.Allocator, pid: u32) []const u8 {
     if (os.darwin) {
         var buf: [4096]u8 = undefined;
@@ -54,14 +94,47 @@ fn procName(io: std.Io, a: std.mem.Allocator, pid: u32) []const u8 {
 /// Below this MiB another process is not worth naming (desktop compositors etc. always hold some).
 pub const min_mib: u64 = 256;
 
+pub fn appendUser(a: std.mem.Allocator, users: []User, u: User) ![]User {
+    const out = try a.alloc(User, users.len + 1);
+    @memcpy(out[0..users.len], users);
+    out[users.len] = u;
+    if (users.len > 0) a.free(users);
+    return out;
+}
+
+/// Merge two lists by pid, max MiB (compute-apps + default-table rows for one process).
+pub fn mergeUsers(a: std.mem.Allocator, into: []User, extra: []const User) ![]User {
+    var out = into;
+    for (extra) |e| {
+        var found = false;
+        for (out) |*u| if (u.pid == e.pid) {
+            found = true;
+            u.mib = @max(u.mib, e.mib);
+        };
+        if (!found) out = try appendUser(a, out, e);
+    }
+    return out;
+}
+
 /// The biggest other VRAM users now (nvidia-smi compute apps joined with /proc names),
 /// ours excluded; at most `n`, biggest first, each >= min_mib. Empty when nothing answers.
 pub fn topUsers(io: std.Io, a: std.mem.Allocator, n: usize) []User {
-    const r = std.process.run(a, io, .{
+    const own: u32 = @intCast(std.c.getpid());
+    var users: []User = &.{};
+    // compute apps first (CUDA processes), then the default table's Processes section
+    // (graphics type-G users: Discord, browsers, compositors) - merged by pid, max MiB.
+    if (std.process.run(a, io, .{
         .argv = &.{ "nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
-    }) catch return &.{};
-    var users = parseSmi(a, r.stdout, @intCast(std.c.getpid())) catch return &.{};
+    })) |r| users = parseSmi(a, r.stdout, own) catch &.{} else |_| {}
+    if (std.process.run(a, io, .{
+        .argv = &.{"nvidia-smi"},
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
+    })) |r2| {
+        const extra = parseDefaultTable(a, r2.stdout, own) catch &.{};
+        defer if (extra.len > 0) a.free(extra);
+        users = mergeUsers(a, users, extra) catch users;
+    } else |_| {}
     errdefer a.free(users);
     for (users) |*u| u.name = procName(io, a, u.pid);
     std.mem.sort(User, users, {}, struct {
@@ -97,4 +170,29 @@ test "tip only for a big other user" {
     try std.testing.expect(tip(&.{.{ .pid = 1, .mib = min_mib - 1, .name = "x" }}) == null);
     const t = tip(&.{.{ .pid = 1, .mib = 1127, .name = "Discord" }}).?;
     try std.testing.expect(std.mem.indexOf(u8, t, "grows") != null);
+}
+
+test "default table: graphics (G) users named, own excluded, merged with compute apps" {
+    const a = std.testing.allocator;
+    const smi =
+        "| Processes:                                    |\n" ++
+        "|  GPU   GI   CI        PID   Type   Process name        GPU Memory |\n" ++
+        "|    0   N/A  N/A      3076      G   /usr/bin/discord        1127MiB |\n" ++
+        "|    0   N/A  N/A      4334      C   zn                         500MiB |\n" ++
+        "|    0   N/A  N/A      5555      G   /usr/bin/firefox         640MiB |\n";
+    const us = try parseDefaultTable(a, smi, 4334);
+    defer a.free(us);
+    try std.testing.expectEqual(@as(usize, 2), us.len);
+    try std.testing.expectEqual(@as(u32, 3076), us[0].pid);
+    try std.testing.expectEqual(@as(u64, 1127), us[0].mib);
+    try std.testing.expectEqual(@as(u32, 5555), us[1].pid);
+    // a compute-app row for the same pid merges (max MiB, one entry)
+    const merged = try mergeUsers(a, try parseSmi(a, "3076, 900\n", 4334), us);
+    defer a.free(merged);
+    try std.testing.expectEqual(@as(usize, 2), merged.len);
+    var d_mib: u64 = 0;
+    for (merged) |u| if (u.pid == 3076) {
+        d_mib = u.mib;
+    };
+    try std.testing.expectEqual(@as(u64, 1127), d_mib);
 }

@@ -497,7 +497,6 @@ test "adaptive only: a few hundred MB freed grows a few slots, not nothing (owne
     const ts = split(tiny, 320 * MiB, .{ .adaptive = true });
     try t.expect(ts.slots > 0 and ts.layers == 0);
 }
-}
 
 test "resident layers only past cache_first slots a layer" {
     try t.expectEqual(@as(usize, 0), residentFor(40 * 96, 40, 256, 96));

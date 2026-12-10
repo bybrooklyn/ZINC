@@ -206,11 +206,11 @@ test "adaptive VRAM: mocked free VRAM drives grow/shrink/hysteresis (owner incid
     a.z = sz;
     a.max_layers = 0; // slots only, as on the real model at this budget scale
     a.setCap(0);
+    // create() has no VRAM-dependent side effect: no budget yet, calm already elapsed
+    // (the first decide grows through Ctl.step, with ceiling/reserve/busy applied)
+    try t.expectEqual(xadapt.none, a.budget.load(.acquire));
     const now0 = @import("../gov/governor.zig").nowMs();
-    // clear create()'s real-VRAM seed: this test drives a mocked free source
-    a.budget.store(xadapt.none, .release);
-    a.ctl.want = 0;
-    a.ctl.calm_since = now0;
+    a.ctl.calm_since = now0; // this test drives its own clock from here
     // mocked free-VRAM source: pretend only 400 MiB is free, then ~1 GiB, then a taker
     a.decide(now0, 400 << 20);
     _ = a.work(true);
@@ -225,6 +225,17 @@ test "adaptive VRAM: mocked free VRAM drives grow/shrink/hysteresis (owner incid
     while (a.work(true)) {}
     try t.expect(x.quota > 0); // grew as VRAM freed
     const grown = x.quota;
+    const held_before_xpf = x.heldBytes();
+    // our own prefill ring grant is not pressure: free drops by the grant (1004-300=704
+    // still above headroom in the old math only if the ring is small; use a big ring so
+    // raw free falls below the 512 headroom - the cache must NOT shrink)
+    a.xpf_held.store(512 << 20, .release);
+    now += 250;
+    a.decide(now, (1004 - 512) << 20); // raw free 492 MiB (< headroom), effective 1004 MiB
+    _ = a.work(true);
+    try t.expectEqual(grown, x.quota); // the ring did not shrink the cache
+    try t.expectEqual(held_before_xpf, x.heldBytes());
+    a.xpf_held.store(0, .release);
     // free hovering in the hysteresis band: no change, no flap
     now += 250;
     a.decide(now, 560 << 20);

@@ -35,7 +35,7 @@ pub var borrow = false;
 /// What the cache leaves free of the unbuilt mirror while borrowing (its next growth).
 pub const borrow_keep: u64 = 64 << 20;
 
-pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, last_grow_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
+pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, reserve_mb: u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, last_grow_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
 
 pub const Stats = struct { grows: u64 = 0, shrinks: u64 = 0, oom: u64 = 0, last_shrink_us: u64 = 0, max_shrink_us: u64 = 0, last_freed: u64 = 0, last_grow: u64 = 0, published: u64 = 0, dropped: u64 = 0, last_quota: usize = 0, last_res: usize = 0 };
 
@@ -64,7 +64,9 @@ pub const Adapt = struct {
     ev: hal.Event = null,
     dev: ?*const @import("devstep.zig").Dev = null, // its attention mirror (reserve)
     st: Stats = .{},
-    noted_big_other: bool = false, // startup notice printed once (serve names other VRAM users)
+    /// Prefill ring bytes we granted (xpfGrant): our own allocation, not pressure - the
+    /// controller adds it back to free (see decide) while the ring is held.
+    xpf_held: std.atomic.Value(u64) = .init(0),
 
     pub fn create(gpa: std.mem.Allocator, x: *XCache, model: *const Model, nres: usize, cfg: vram.Config) !*Adapt {
         const a = try gpa.create(Adapt);
@@ -81,19 +83,11 @@ pub const Adapt = struct {
         a.held.store(x.heldBytes(), .monotonic);
         a.st.last_quota = x.quota;
         a.st.last_res = nres;
-        // seed from what fits now, so a transiently low free VRAM at startup is not a
-        // permanent 0: the controller grows it as VRAM frees (serve polls every 250 ms).
-        // Never shrink below what the startup plan already holds: the plan sized the trunk
-        // and mirror, this seed is only the cache's head start (ceiling applies once capped).
-        if (B.memInfo()) |m| {
-            const room = m.free -| (cfg.headroom + cfg.margin + a.reserve());
-            const room64 = room - room % @max(1, cfg.quantum);
-            a.ctl.want = x.heldBytes();
-            if (room64 >= cfg.grow_min) a.ctl.want = x.heldBytes() + room64;
-            a.ctl.calm_since = gov.nowMs();
-            a.free.store(m.free, .monotonic);
-            a.budget.store(a.ctl.want, .release);
-        }
+        // No VRAM-dependent seed: the controller grows from what is held on the first
+        // calm poll (serve's setCap has run by then, so ceiling/reserve/busy all apply).
+        // calm_since in the past: that first poll may grow at once, through Ctl.step.
+        a.ctl.want = x.heldBytes();
+        a.ctl.calm_since = gov.nowMs() -| cfg.calm_ms;
         x.after_step = .{ .ctx = a, .f = afterStep };
         return a;
     }
@@ -137,21 +131,16 @@ pub const Adapt = struct {
         a.budget.store(b, .release);
     }
 
-    /// Serve asked to name big other VRAM users at startup (the owner's 0-slot start):
-    /// kept for startup reporting; serve prints them itself.
-    pub fn noteOtherVramUser(a: *Adapt, printed: bool) void {
-        a.noted_big_other = printed;
-    }
-
     /// The governor thread, every poll: free VRAM in, a budget out. (free = the caller's
-    /// free-VRAM source; tests feed a mocked one.)
+    /// free-VRAM source; tests feed a mocked one.) Our own prefill ring (xpf_held) is added
+    /// back: it is already-granted VRAM, not another process's pressure, so it must not
+    /// shrink the cache it was granted beside.
     pub fn decide(a: *Adapt, now: u64, free: u64) void {
-        a.free.store(free, .monotonic);
+        const eff = free +| a.xpf_held.load(.monotonic);
+        a.free.store(eff, .monotonic);
         if (a.refused.swap(false, .acq_rel)) a.ctl.refused(now, a.held.load(.monotonic));
-        const b = a.ctl.step(.{ .now_ms = now, .free = free, .held = a.held.load(.monotonic), .reserve = a.reserve(), .ceiling = a.ceiling.load(.monotonic), .busy = a.busy.load(.monotonic) }) orelse return;
+        const b = a.ctl.step(.{ .now_ms = now, .free = eff, .held = a.held.load(.monotonic), .reserve = a.reserve(), .ceiling = a.ceiling.load(.monotonic), .busy = a.busy.load(.monotonic) }) orelse return;
         a.budget.store(b, .release);
-        const held_mb = a.held.load(.monotonic) / MiB;
-        if (b > a.held.load(.monotonic)) std.debug.print("zn: VRAM expert cache grows: budget {d} MB (free {d} MB)\n", .{ b / MiB, free / MiB }) else if (b < a.held.load(.monotonic)) std.debug.print("zn: VRAM expert cache shrinks: budget {d} MB (held {d} MB, free {d} MB)\n", .{ b / MiB, held_mb, free / MiB });
     }
 
     /// VRAM of ours still to come: the MTP head, and the attention mirror's planned room
@@ -167,7 +156,9 @@ pub const Adapt = struct {
     const Target = struct { layers: usize, slots: usize };
 
     fn target(a: *const Adapt, b: u64) Target {
-        const s = policy(a.z, b, a.w);
+        var w = a.w;
+        w.adaptive = true; // runtime budgets only: 1-7 slots in 64 MB grains (placement.Want)
+        const s = policy(a.z, b, w);
         const layers = if (a.w.xres_layers != null) a.nres else @min(s.layers, a.max_layers);
         const slots = if (a.w.xcache_mb != null or a.x.region.fixed) a.x.quota else s.slots;
         return .{ .layers = layers, .slots = slots };
@@ -322,6 +313,7 @@ pub const Adapt = struct {
             .budget_mb = if (b == none) null else b / MiB,
             .held_mb = a.held.load(.monotonic) / MiB,
             .free_mb = a.free.load(.monotonic) / MiB,
+            .reserve_mb = a.reserve() / MiB,
             .cache_mb = x.region.bytes() / MiB,
             .slab_mb = x.region.slab / MiB,
             .slots_a_layer = x.quota,
@@ -352,6 +344,13 @@ pub const Adapt = struct {
 
 /// hal.oom_hook: an allocation of ours was refused. On the step thread, outside a graph
 /// capture: give back its size plus 64 MB from the budget at once, so the caller can retry.
+/// Allocations that get no oomHook retry (listed so nobody assumes cover):
+/// - off the step thread (step_tid check): attn_dev's mirror pages, pf_attn's prefill
+///   buffers, xpf's ring, the xcache slabs themselves, vision's tower - a refusal there
+///   fails the request/call; the next governor poll shrinks the cache anyway.
+/// - during graph capture (gpu.mode != .direct): allocations inside a captured step.
+/// - on a thread that never ran a step (step_tid still 0): everything before decode.
+/// The hook itself only ever runs on the step thread, outside a capture, holding mu.
 pub fn oomHook(bytes: usize) bool {
     const a = active orelse return false;
     if (std.Thread.getCurrentId() != a.step_tid.load(.monotonic)) return false;
@@ -374,12 +373,26 @@ pub fn mirrorGrant(bytes: u64, keep: u64) void {
 }
 
 /// xpf.planner: prefill's expert ring gets free VRAM less 300 MB; if that is short of its
-/// least, the cache gives the rest back first (the governor regrows it after the calm).
+/// least, the cache gives the rest back first. The granted ring is recorded in xpf_held so
+/// the governor's next poll adds it back to free (our own grant is not pressure); the
+/// caller clears it when the ring is released (xpfSyncHeld after release/deinit, and on
+/// a grant that shrinks). The governor regrows the cache after the calm.
 pub fn xpfGrant(min: u64, want: u64) u64 {
+    const a = active;
     const avail = (if (B.memInfo()) |m| m.free else 0) -| (300 * MiB);
-    if (avail >= min) return @min(want, avail);
-    if (!oomHook(min - avail)) return avail;
-    return (if (B.memInfo()) |m| m.free else 0) -| (300 * MiB);
+    var got: u64 = undefined;
+    if (avail >= min) {
+        got = @min(want, avail);
+    } else if (oomHook(min - avail)) {
+        got = (if (B.memInfo()) |m| m.free else 0) -| (300 * MiB);
+    } else got = avail;
+    if (a) |ad| ad.xpf_held.store(got, .release);
+    return got;
+}
+
+/// Clear the prefill ring's held-bytes credit (xpf.release calls it; tests call it too).
+pub fn xpfRelease() void {
+    if (active) |a| a.xpf_held.store(0, .release);
 }
 
 test {
