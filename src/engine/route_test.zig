@@ -6,6 +6,8 @@ const Gpu = @import("gpu.zig").Gpu;
 const hal = @import("../gpu/hal.zig");
 
 fn gpuOrSkip() !*Gpu {
+    // k_route_ref_n (the serial reference) is CUDA's: Vulkan and Metal keep the old k_route
+    if (hal.vulkan() or hal.metal) return @import("../testkit.zig").skip("CUDA only (k_route_ref)", .{});
     return Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
 }
 

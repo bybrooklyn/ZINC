@@ -340,7 +340,7 @@ extern "C" __global__ void k_rms_w(const float *x, const float *w, float *out, u
     if (threadIdx.x == 0) {
         float ss = 0.f;
         for (unsigned i = 0; i < n; i++) ss = __fadd_rn(ss, __fmul_rn(x[i], x[i]));
-        inv = __fdiv_rn(1.f, sqrtf(__fadd_rn(__fdiv_rn(ss, (float)n), eps)));
+        inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float)n), eps))); // _rn: clang (sm_61) may approximate sqrtf
     }
     __syncthreads();
     const float iv = inv;
