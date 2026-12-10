@@ -202,7 +202,8 @@ test "zn gate on disk: exit 0 with the sets it has, 2 when the default four are 
     try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = tiny.model });
     try d.writeFile(io, .{ .sub_path = "refs/code.logits", .data = refs[0] });
     try d.writeFile(io, .{ .sub_path = "refs/prose.logits", .data = refs[1] });
-    try d.writeFile(io, .{ .sub_path = "two.json", .data = "{\"sets\":[\"code\",\"prose\"]}" });
+    try d.writeFile(io, .{ .sub_path = "two.json", .data = "{\"sets\":[\"code\",\"prose\"],\"max_ref_ppl\":1000000000000}" });
+    try d.writeFile(io, .{ .sub_path = "def.json", .data = "{\"max_ref_ppl\":1000000000000}" });
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const common = [_][]const u8{ "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--gpu", "off", "--threads", "2" };
 
@@ -217,6 +218,73 @@ test "zn gate on disk: exit 0 with the sets it has, 2 when the default four are 
     try testing.expectEqual(@as(usize, 2), doc.object.get("sets").?.array.items.len);
 
     out.clearRetainingCapacity();
+    // default thresholds: the tiny model's own perplexity here exceeds 100, so the
+    // stale-reference refusal fires before the missing-set verdict
     try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &common, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "refused") != null);
+    // with the refusal limit raised, the default four sets are wanted: tools/math fail it
+    out.clearRetainingCapacity();
+    const default_args = common ++ [_][]const u8{ "--thresholds", try join(a, root, "def.json") };
+    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &default_args, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "missing set 'tools': FAIL") != null);
+}
+
+fn join2(a: std.mem.Allocator, root: []const u8, sub: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ root, sub });
+}
+
+test "zn gate refuses a stale reference (absurd own perplexity) and buckets long sets" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var base: Tiny = undefined;
+    try Tiny.init(gpa, &base, 0);
+    defer base.deinit(gpa);
+    const fp = engine.xfile.fingerprint(&base.model);
+    var refs: [2][]u8 = undefined;
+    try saveRefs(gpa, &base.model, fp, &refs);
+    defer for (refs) |r| gpa.free(r);
+
+    const d = tmp.dir;
+    try d.createDirPath(io, "model");
+    try d.createDirPath(io, "refs");
+    try d.writeFile(io, .{ .sub_path = "model/config.json", .data = tiny.config });
+    try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = tiny.model });
+    try d.writeFile(io, .{ .sub_path = "refs/code.logits", .data = refs[0] });
+    try d.writeFile(io, .{ .sub_path = "refs/longprose.logits", .data = refs[1] });
+    try d.writeFile(io, .{ .sub_path = "strict.json", .data = "{\"sets\":[\"code\"],\"max_ref_ppl\":100}" });
+    try d.writeFile(io, .{ .sub_path = "loose.json", .data = "{\"sets\":[\"longprose\",\"longneedle\"],\"max_ref_ppl\":1000000000000}" });
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    // the tiny model's perplexity on its golden tokens is far past 100: refused, exit 3
+    const strict = [_][]const u8{ "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--thresholds", try join(a, root, "strict.json"), "--gpu", "off", "--threads", "2" };
+    // only the code set wanted, but every .logits in the dir is checked: refusal names a set
+    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &strict, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "refused") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "zn kld --save") != null);
+
+    // --long with a permissive limit: buckets appear, longneedle missing fails.
+    // loose.json names both long sets; the default --long sets apply only without --thresholds
+    out.clearRetainingCapacity();
+    const long_args = [_][]const u8{ "--long", "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--thresholds", try join(a, root, "loose.json"), "--json", try join(a, root, "long.json"), "--gpu", "off", "--threads", "2" };
+    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &long_args, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "[0-1k]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "missing set 'longneedle': FAIL") != null);
+    const json = try d.readFileAlloc(io, "long.json", a, .limited(1 << 20));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const sets = doc.object.get("sets").?.array.items;
+    try testing.expectEqual(@as(usize, 2), sets.len);
+    const bk = sets[0].object.get("buckets").?.array.items;
+    try testing.expect(bk.len >= 1);
+    try testing.expectEqualStrings("0-1k", bk[0].object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 42), bk[0].object.get("positions").?.integer);
+    _ = sets[0].object.get("ppl_ref_own").?.float;
+    _ = join2;
 }

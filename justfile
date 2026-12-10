@@ -201,6 +201,18 @@ gate: build
     set -o pipefail
     {{bin}} gate --model {{model}} --experts {{experts}} --refs {{gate_refs}} --thresholds tools/gate/thresholds.json --json {{gate_refs}}/report.json | tee {{gate_refs}}/report.txt
 
+# (real model) long-context gate references: BF16 logits over tools/gate/long*.txt (~1 MB a token, docs/04)
+gate-long-refs:
+    mkdir -p {{gate_refs}}-long
+    {{bin}} kld --model {{model}} --text tools/gate/long.txt --save {{gate_refs}}-long/longprose.logits --tokens 16384 || exit 1
+    {{bin}} kld --model {{model}} --text tools/gate/longneedle.txt --save {{gate_refs}}-long/longneedle.logits --tokens 32768 || exit 1
+
+# (real model) long-context gate: KL per position bucket on ~/.zinc/gate-long (docs/04)
+gate-long: build
+    #!/usr/bin/env bash
+    set -o pipefail
+    {{bin}} gate --long --model {{model}} --experts {{experts}} --refs {{gate_refs}}-long --json {{gate_refs}}-long/report.json | tee {{gate_refs}}-long/report.txt
+
 # (real model) long-context check: a fact hidden at DEPTH (0-1) in CHARS of text (~4 chars a token)
 needle chars="40000" depth="0.5": build
     python3 tools/needle.py {{chars}} {{depth}} > /tmp/zinc-needle.txt

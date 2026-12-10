@@ -1,6 +1,7 @@
 //! The gate's report: text for people, JSON for keeping.
 const std = @import("std");
 const check = @import("gate_check.zig");
+const kld = @import("kld.zig");
 
 /// What was measured, so a run can be repeated and compared.
 pub const Meta = struct {
@@ -52,6 +53,17 @@ fn writeSet(w: *std.Io.Writer, s: *const check.Set) !void {
         const op: []const u8 = if (c.higher) ">=" else "<=";
         try w.print("    {s:<20} {d:>9.5}  target {s}{d:.4}  fail past {d:.4}  {s}\n", .{ c.metric, c.value, op, c.limit.target, c.limit.fail, tag });
     }
+    for (s.buckets, s.bucket_checks, kld.buckets) |b, bc, bk| {
+        if (b.positions == 0) continue;
+        try w.print("    [{s}] {d} positions: KL mean {d:.5}, p99 {d:.5}; top-1 {d:.1}%, ppl {d:.3} -> {d:.3}\n", .{ bk.name, b.positions, b.kl_mean, b.kl_p99, 100 * b.top1, b.ppl_ref, b.ppl_got });
+        for (bc) |c| {
+            try w.print("      {s:<18} {d:>9.5}  target <={d:.4}  fail past {d:.4}  {s}\n", .{ c.metric, c.value, c.limit.target, c.limit.fail, switch (c.verdict) {
+                .pass => "PASS",
+                .miss => "MISS",
+                .fail => "FAIL",
+            } });
+        }
+    }
 }
 
 /// null for NaN or infinity (JSON has neither)
@@ -64,6 +76,17 @@ fn hex(a: std.mem.Allocator, f: ?u64) !?[]const u8 {
 }
 
 const JCheck = struct { metric: []const u8, value: ?f64, target: f64, fail: f64, higher_is_better: bool, verdict: []const u8 };
+const JBucket = struct {
+    name: []const u8,
+    positions: usize,
+    kl_mean: ?f64,
+    kl_p99: ?f64,
+    kl_max: ?f64,
+    top1: ?f64,
+    ppl_ref: ?f64,
+    ppl_got: ?f64,
+};
+
 const JSet = struct {
     name: []const u8,
     kind: []const u8,
@@ -79,14 +102,21 @@ const JSet = struct {
     ppl_ref: ?f64,
     ppl_got: ?f64,
     ppl_delta: ?f64,
+    ppl_ref_own: ?f64,
     nonfinite_positions: usize,
     checks: []JCheck,
+    buckets: []JBucket,
     verdict: []const u8,
 };
 
 fn jset(a: std.mem.Allocator, s: *const check.Set) !JSet {
     const cs = try a.alloc(JCheck, s.checks.len);
     for (s.checks, cs) |c, *j| j.* = .{ .metric = c.metric, .value = fin(c.value), .target = c.limit.target, .fail = c.limit.fail, .higher_is_better = c.higher, .verdict = @tagName(c.verdict) };
+    var bs: std.ArrayList(JBucket) = .empty;
+    for (s.buckets, kld.buckets) |b, bk| {
+        if (b.positions == 0) continue;
+        try bs.append(a, .{ .name = bk.name, .positions = b.positions, .kl_mean = fin(b.kl_mean), .kl_p99 = fin(b.kl_p99), .kl_max = fin(b.kl_max), .top1 = fin(b.top1), .ppl_ref = fin(b.ppl_ref), .ppl_got = fin(b.ppl_got) });
+    }
     const x = s.s;
     return .{
         .name = s.name,
@@ -103,8 +133,10 @@ fn jset(a: std.mem.Allocator, s: *const check.Set) !JSet {
         .ppl_ref = fin(x.ppl_ref),
         .ppl_got = fin(x.ppl_got),
         .ppl_delta = fin(x.ppl_got - x.ppl_ref),
+        .ppl_ref_own = fin(s.ref_ppl),
         .nonfinite_positions = x.nonfinite,
         .checks = cs,
+        .buckets = bs.items,
         .verdict = @tagName(s.verdict),
     };
 }

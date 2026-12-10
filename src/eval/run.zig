@@ -3,6 +3,7 @@ const std = @import("std");
 const client = @import("client.zig");
 const data = @import("data.zig");
 const coding = @import("coding.zig");
+const tasks = @import("tasks.zig");
 const math = @import("math.zig");
 const tools = @import("tools.zig");
 const recall = @import("recall.zig");
@@ -15,6 +16,7 @@ const Cat = @import("record.zig").Cat;
 pub const Opts = struct {
     data: []const u8 = "evals",
     coding: usize = 0, // items per category; 0: all
+    tasks: usize = 0,
     tools: usize = 0,
     math: usize = 0,
     recall: []const usize = &.{ 8192, 32768 }, // haystack sizes in tokens
@@ -112,6 +114,27 @@ pub fn runCoding(x: *Ctx) !Cat {
             continue;
         };
         try t.item(x, it.id, s.ok, r, r.content);
+    }
+    return t.done(x);
+}
+
+pub fn runTasks(x: *Ctx) !Cat {
+    var t = Tally.init(x, "tasks");
+    if (!sandbox.available(x.io, x.a)) {
+        t.cat.skipped = "bwrap or python3 unavailable";
+        return t.done(x);
+    }
+    const all = try data.load(tasks.Item, x.io, x.a, x.o.data, "tasks");
+    for (try data.pick(tasks.Item, x.a, all, x.o.tasks)) |it| {
+        const r = ask(x, try tasks.prompt(x.a, it), .{ .max_tokens = x.o.math_tokens }) catch |e| {
+            try t.failed(x, it.id, e);
+            continue;
+        };
+        const ok = tasks.score(x.io, x.a, it, r.content) catch |e| {
+            try t.failed(x, it.id, e);
+            continue;
+        };
+        try t.item(x, it.id, ok, r, r.content);
     }
     return t.done(x);
 }
@@ -222,6 +245,7 @@ pub fn runCompaction(x: *Ctx) ![]const Cat {
 pub fn every(x: *Ctx) ![]const Cat {
     var l: std.ArrayList(Cat) = .empty;
     if (x.o.wants("coding")) try l.append(x.a, try runCoding(x));
+    if (x.o.wants("tasks")) try l.append(x.a, try runTasks(x));
     if (x.o.wants("tools")) try l.append(x.a, try runTools(x));
     if (x.o.wants("recall")) for (x.o.recall) |s| try l.append(x.a, try runRecall(x, s));
     if (x.o.wants("math")) try l.append(x.a, try runMath(x));

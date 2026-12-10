@@ -179,7 +179,7 @@ test "zn eval against the tiny model, end to end" {
         o.* = r.stdout;
         if (r.term != .exited or r.term.exited != 0) std.debug.print("zn eval:\n{s}{s}\n", .{ r.stdout, r.stderr });
         try t.expect(r.term == .exited and r.term.exited == 0);
-        for ([_][]const u8{ "coding", "tools", "recall_1k", "math", "saved to" }) |w| try t.expect(std.mem.indexOf(u8, r.stdout, w) != null);
+        for ([_][]const u8{ "coding", "tasks", "tools", "recall_1k", "math", "saved to" }) |w| try t.expect(std.mem.indexOf(u8, r.stdout, w) != null);
         try t.expect(std.mem.indexOf(u8, r.stdout, "ERROR") == null);
     }
     try t.expect(std.mem.indexOf(u8, outs[0], "no earlier valid run") != null);
@@ -190,8 +190,10 @@ test "zn eval against the tiny model, end to end" {
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\n"));
     const rec = try std.json.parseFromSliceLeaky(zinc.eval_record.Record, a, body[0..std.mem.indexOfScalar(u8, body, '\n').?], .{ .ignore_unknown_fields = true });
     try t.expect(rec.valid);
-    try t.expectEqual(@as(usize, 4), rec.cats.len);
+    try t.expectEqual(@as(usize, 5), rec.cats.len);
     try t.expectEqual(@as(usize, 3), rec.cats[0].n); // coding: 3 items scored in the sandbox
+    try t.expectEqualStrings("tasks", rec.cats[1].name);
+    try t.expectEqual(@as(usize, 3), rec.cats[1].n); // tasks: 3 dry items (whole set picked evenly)
     try t.expect(rec.commit.len > 0);
     // every scored item has its reply in the trace
     const trace = try std.Io.Dir.cwd().readFileAlloc(io, rec.trace, a, .limited(1 << 20));

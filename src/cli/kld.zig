@@ -72,29 +72,99 @@ fn top5(x: []const f32) [5]usize {
     return t;
 }
 
+fn argmaxTop(x: []const f32) usize {
+    var best: usize = 0;
+    for (x, 0..) |v, i| {
+        if (v > x[best]) best = i;
+    }
+    return best;
+}
+
+pub const buckets = [_]struct { lo: usize, hi: usize, name: []const u8 }{
+    .{ .lo = 0, .hi = 1024, .name = "0-1k" },
+    .{ .lo = 1024, .hi = 4096, .name = "1-4k" },
+    .{ .lo = 4096, .hi = 16384, .name = "4-16k" },
+    .{ .lo = 16384, .hi = std.math.maxInt(usize), .name = "16k+" },
+};
+
+pub fn bucketOf(pos: usize) ?usize {
+    for (buckets, 0..) |b, i| {
+        if (pos >= b.lo and pos < b.hi) return i;
+    }
+    return null;
+}
+
 /// One comparison: the Report zn kld prints, plus top-5 agreement and non-finite logits.
 pub const Result = struct {
     rep: engine.kld.Report = .{},
     top5_has: usize = 0, // the reference's top token is in this model's top 5
     top5_shared: usize = 0, // sum of |top5(ref) & top5(got)|
     nonfinite: usize = 0, // positions with a NaN or infinite logit (kl() reads those as 0)
+    first_pos: usize = 0, // position of rep.kls[0] in the token stream (0 unless --skip/prefill)
+    bk: [buckets.len]std.ArrayList(f64) = @splat(.empty),
+    b_top1: [buckets.len]usize = @splat(0),
+    b_nll_ref: [buckets.len]f64 = @splat(0),
+    b_nll_got: [buckets.len]f64 = @splat(0),
 
     pub fn deinit(r: *Result, gpa: std.mem.Allocator) void {
         r.rep.deinit(gpa);
+        for (&r.bk) |*b| b.deinit(gpa);
     }
 
-    pub fn add(r: *Result, gpa: std.mem.Allocator, want: []const f32, got: []const f32, next: u32) !void {
+    pub fn addAt(r: *Result, gpa: std.mem.Allocator, want: []const f32, got: []const f32, next: u32, pos: usize) !void {
         for (got) |v| if (!std.math.isFinite(v)) {
             r.nonfinite += 1;
             break;
         };
-        try r.rep.add(gpa, want, got, next);
+        const kl_v = try r.rep.addKl(gpa, want, got, next);
         const a = top5(want);
         const b = top5(got);
         if (std.mem.indexOfScalar(usize, &b, a[0]) != null) r.top5_has += 1;
         for (a) |x| {
             if (std.mem.indexOfScalar(usize, &b, x) != null) r.top5_shared += 1;
         }
+        if (bucketOf(pos)) |bi| {
+            try r.bk[bi].append(gpa, kl_v);
+            if (argmaxTop(want) == argmaxTop(got)) r.b_top1[bi] += 1;
+            r.b_nll_ref[bi] += engine.kld.nll(want, next);
+            r.b_nll_got[bi] += engine.kld.nll(got, next);
+        }
+    }
+
+    /// Per-bucket summaries (sorts each bucket's KLs; the pooled reply stays usable).
+    pub fn bucketSummaries(r: *Result) [buckets.len]Summary {
+        var out: [buckets.len]Summary = @splat(.{});
+        for (&r.bk, &out, 0..) |*b, *s, bi| {
+            const k = b.items;
+            if (k.len == 0) continue;
+            std.mem.sort(f64, k, {}, std.sort.asc(f64));
+            var sum: f64 = 0;
+            for (k) |v| sum += v;
+            const n = k.len;
+            const nf: f64 = @floatFromInt(n);
+            s.* = .{
+                .positions = n,
+                .kl_mean = sum / nf,
+                .kl_median = k[n / 2],
+                .kl_p99 = k[(n * 99) / 100],
+                .kl_max = k[n - 1],
+                .top1 = @as(f64, @floatFromInt(r.b_top1[bi])) / nf,
+                .ppl_ref = @exp(r.b_nll_ref[bi] / nf),
+                .ppl_got = @exp(r.b_nll_got[bi] / nf),
+            };
+        }
+        return out;
+    }
+
+    /// Perplexity of the reference on its own text (its kls order does not matter).
+    pub fn refPpl(r: *const Result) f64 {
+        const n = r.rep.kls.items.len;
+        if (n == 0) return 0;
+        return @exp(r.rep.nll_ref / @as(f64, @floatFromInt(n)));
+    }
+
+    pub fn add(r: *Result, gpa: std.mem.Allocator, want: []const f32, got: []const f32, next: u32) !void {
+        try r.addAt(gpa, want, got, next, r.first_pos + r.rep.kls.items.len);
     }
 
     /// Pool `o` into `r`, for a figure over every position.
@@ -106,6 +176,12 @@ pub const Result = struct {
         r.top5_has += o.top5_has;
         r.top5_shared += o.top5_shared;
         r.nonfinite += o.nonfinite;
+        for (&r.bk, &o.bk, 0..) |*d, *s, bi| {
+            try d.appendSlice(gpa, s.items);
+            r.b_top1[bi] += o.b_top1[bi];
+            r.b_nll_ref[bi] += o.b_nll_ref[bi];
+            r.b_nll_got[bi] += o.b_nll_got[bi];
+        }
     }
 
     /// Report.print's figures (same percentiles) plus top-5. Sorts the KLs.
@@ -208,8 +284,9 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
         st.dev = dev;
         if (dev) |d| try d.push(st);
         const t = prefill_n - 1;
+        r.first_pos = t;
         @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
-        try r.add(gpa, want, lg, ids[t + 1]);
+        try r.addAt(gpa, want, lg, ids[t + 1], t);
         chunks.pos = prefill_n;
     }
     const started = startTime(progress);
@@ -218,7 +295,7 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
         for (0..rows.len / V) |i| {
             const t = chunks.pos - rows.len / V + i;
             @memcpy(std.mem.sliceAsBytes(want), ref[base + (t - chunks.first) * V * 4 ..][0 .. V * 4]);
-            try r.add(gpa, want, rows[i * V ..][0..V], ids[t + 1]);
+            try r.addAt(gpa, want, rows[i * V ..][0..V], ids[t + 1], t);
         }
         try tick(progress, started, chunks.pos, ids.len - 1);
     }

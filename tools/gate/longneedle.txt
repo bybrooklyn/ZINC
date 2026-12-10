@@ -1,0 +1,1284 @@
+# 01 — Decisions
+
+Every row is a decision we are building on. "Because" is the shortest honest reason. Rejected alternatives are kept so we do not re-litigate them.
+
+**Status 2026-12-07:** rows marked *Built:* record where the code went another way, with the measurement. Since 2026-12-06: the fast gate (`zn gate`, D15; the current experts fail it), a small VRAM expert cache (D18, D24), opt-in NVFP4 KV (D8), paged KV with prefix sharing in memory (D19, D23), and ZIR packages (D1, D22; docs/23). Rotation, allocation, QAT, the replay harness and recert are not built. See `10` sixth and seventh passes and `22`.
+
+## Settled
+
+| # | Decision | Because |
+|---|---|---|
+| D1 | **We own the weight format.** No llama.cpp / GGUF compatibility. | Every kernel, every layout, every bit allocation is ours to optimise. GGUF's block formats are a compromise across dozens of models. *Built:* own experts file (`Q4ZB`) beside the safetensors checkpoint; no `.qpk`. Since 2026-12-07 also a ZIR package (manifest + content-addressed shards, `zn zir build/verify`, docs/23) that `--model` loads. |
+| D2 | **No cloud QAT.** All training happens on this machine. | Your requirement. Also makes the pipeline reproducible and free to re-run. |
+| D3 | **Teacher = local BF16 [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED)**, streamed one block at a time. | Exact target base model (same `qwen4_moe` architecture: 40 layers, 30 GDN + 10 sparse attn, 256 experts top-8, 248,320 vocab; weight-only surgical edit including `lm_head.weight`, MTP/GDN intact). |
+| D4 | **Per-expert mixed precision, allocated by measured KLD**, not by routing frequency. | Uniform 2.0 bpw MoE: GPTQ 11.37 PPL → hierarchical allocation 6.90 PPL. But a 2026 study found routing-frequency proxies can *worsen* KLD (p99 0.44 → 0.49). Measure, don't guess. *Built:* uniform per tensor class, not per expert; importance-weighted scales (`zn calib`). No allocation yet. |
+| D5 | **8-level (3-bit) is the default expert width; 6-level (2.67-bit) for the cold tail.** | 6 levels only reaches 2.585 bpw on paper; byte-aligned it is 3 values/byte = 2.67 bpw with a 216-entry table needing two shuffles. 8 levels packs exactly 2/byte and maps to 3 clean bitplanes. Uniform senary would be **13.4 GB — 2.7 GB smaller than the 16.1 GB mixed pack** — but the mixed pack spends those bytes on 4-bit `down_proj` and 3-bit hot experts, which the mixed-precision evidence says is worth far more than the level count. The KV compression pays for the difference. *Built:* 3-bit BP3 gate_up for every expert; no senary tier. 2-bit (KL 0.394) and 2/3 mixed (0.312) measured too lossy. |
+| D6 | **Expert `down_proj` gets 4 bits; `gate`/`up` get 3.** | Both Unsloth's MLX recipe and the Strata packs independently spend extra precision on `down_proj`. It is the projection whose error lands directly in the residual stream. *Built:* yes. BP3 gate_up + Q4 down, 128-weight groups: KL 0.108, 12.97 GiB. |
+| D7 | **Trunk, embeddings, lm_head at 6 bits. Router at BF16.** | The router decides *which* 1.1B parameters run. A wrong route is catastrophic, not a rounding error. It is 21M parameters — free to keep exact. *Built:* trunk on GPU as bf16, or int8 (f16 scale per 64) when bf16 does not fit (KL 0.114 vs 0.110). Routers stay bf16. |
+| D8 | **KV cache at 4 bits** (rotated keys, per-channel; per-token values; fp16 sinks and recent window). | Your call, and the right one: 4-bit KV costs ≤0.03 nats in hybrid models, 2-bit risks the retrieval cliff. *Built:* **BF16 KV** (20 KiB a token) by default. NVFP4 KV is opt-in (`ZINC_KV=nvfp4`, 2026-12-07): 592 vs 2048 bytes a token and layer, mean KL ~1e-3 vs BF16 on the tiny model, not measured on the real model. No rotation, no fp16 window. |
+| D9 | **GDN recurrent state stays BF16.** | Quantizing it to 4 bits costs ~1 nat and drops GSM8K from 0.600 to 0.345 in published measurements. It is 32 MiB. There is no reason to touch it. *Built:* f32, ~60 MB. |
+| D10 | **Engram stays on NVMe** with a 3 GB hot-row cache in RAM. | 20B parameters at 4 bits is 10 GB — it would evict the experts. 16 row reads per token ≈ 30 µs from NVMe. Not a bottleneck. *Built:* PLE rows read in BF16 from the checkpoint mmap, `MADV_RANDOM` + row prefetch at step start (27 -> ~1 ms a token); no row cache. ZIR packages may store the rows as q8g128 or q4g32 (`--ple-codec`, docs/23); neither checked on the real model. |
+| D11 | **Hybrid: decode runs routed experts on the CPU and everything resident on the GPU; prefill runs entirely on the GPU.** | Prefill is compute-bound and the GPU is ~10× the CPU. Decode is bandwidth-bound and DDR5 (70 GB/s) beats PCIe (25 GB/s) for the 443 MB of experts each token needs — the GPU's 608 GB/s is unreachable for data that must cross PCIe first. *Built:* prefill runs the trunk batched on the GPU but routed experts on the CPU; decode as planned (trunk resident, `devstep.zig`). |
+| D12 | **`lm_head` must live in VRAM.** | It is 381 MB at 6 bits and must be read every single token. On CPU that is 5.4 ms — nearly as expensive as all 320 routed experts. On GPU it is 0.63 ms. *Built:* yes, bf16 or int8. |
+| D13 | **One storage layout per tensor class:** packed bitplane for 2/3-bit experts, nibble for 4-bit `down_proj`, bundled for 6-bit trunk/embeddings/`lm_head`. | Storing both bitplane and bundled copies of 21.5B expert weights would add +8.05 GB to RAM and disk (`10` C25). Packed 3-bit bitplanes are 48 B per 128 weights — identical wire size over PCIe to bundled 3-bit — and unpack cleanly in-register on both AVX-512 (`vpdpbusd`) and CUDA (`(p0 >> lane) & 1`). *Built:* bitplane (BP3) for gate_up, nibble (Q4) for down, packed in the kernels' 8-row tiles. The GPU reads routed experts only from the VRAM expert cache, in these same tiles (a fill is a copy; D18). |
+| D14 | **Calibration default: 1M tokens** (4 × 250K chunks), mixed code + prose, aligned to the deploy domain. `max` mode raises it to 4M if the time budget allows. | At 2 bits the calibration corpus matters far more than at 4 bits ("Beyond 4 Bits", 2026). Aligning calibration and training domain also speeds QAT convergence. *Amended 2026-12-04: this said 1.5M, which contradicted C9 in `10` — 1.5M tokens puts the run over the 30-minute promise.* *Built:* `zn calib` on any text; corpus size not fixed. |
+| D15 | **Ship gate is measured, not assumed.** A pack that fails the gate is never installed. | "Not worse" has to be enforceable. See `04-quality-pipeline.md`. *Built (2026-12-07):* `zn gate` judges KL, top-1 and top-5 over several reference sets against `04`'s thresholds, exit 3 on a hard fail. Nothing refuses to install on it; the current experts (KL 0.108) fail it. |
+| D16 | **No Domain LoRA.** Base pack only. | Explicitly out of scope per user direction; keeps the pack and runtime simpler and saves 1.5 GB of RAM/complexity. |
+| D17 | **Translation-first. QAT is an escalation, not a default.** | Mixed-precision PTQ at 3.5 bpw is strong (Q-Strata: 6.90 PPL at 2.0 bpw, no training). QAT buys 20–30% of the remaining KL and is the largest engineering lift in the project. Run it only if the gate fails. |
+| D18 | **A 2.2 GB VRAM expert cache, with hits on GPU and misses on CPU running concurrently.** | Reversed from an earlier rejection: I had assumed uniform routing. TurboQwenFare's real trace measures 45–50% hit rate from a 1 GiB cache holding only 6% of the pool. At 2.2 GB / 15.6% of the pool, 50–60% is defensible. *Built (2026-12-06):* `xcache.zig`, sized from free VRAM (`ZINC_XCACHE_MB`). On this desktop it holds 3–4 experts a layer and serves 14–22% of expert uses, no speedup above the noise (`21`). Routing measured as concentrated (`09` item 3). |
+| D19 | **Prefix snapshot store: content-addressed 256-token KV pages + GDN state, exact token-prefix hash, refcounted blobs, crash-safe manifests.** | TurboQwenFare measured 1,963× restore (27 ms vs 53.5 s) with a byte-identical continuation. At 1M our snapshot is ~5.3 GB: 2.7 s to write, 2.7 s to restore, versus 4–6 min of prefill. Also enables branch forking for free. *Built:* prompt snapshots in memory and on disk (`~/.zinc/cache`), keyed by the first tokens. Since 2026-12-07 the KV rows sit in 256-token refcounted pages, copy-on-write, and a snapshot forks the page tables (`kv/pages.zig`). In memory only: no content hash, no on-disk pages. |
+| D20 | **A routing-trace replay harness decides cache policy and cache quota, offline.** | Logs precision, recall, timeliness and wasted bytes separately. A prefetcher with 57% precision still added 56% traffic in their replay — only the harness catches that. The trace weights the calibration set but does **not** choose bit widths; KLD does (D4, `12`). *Built:* not built. |
+| D21 | **CUDA is the only backend built now, behind a 16-verb HAL. HIP is a documented port path, not a second codebase. Vulkan/OpenCL/Metal rejected.** | The format, the quality pipeline and the CPU oracles are already device-neutral. A Vulkan abstraction costs 2–4× on the hot path to reach hardware we do not own. `13`. *Built:* CUDA via the Driver API + PTX; ROCm/Intel stubs load at runtime with no kernels. |
+| D22 | **The pack is device-neutral; every per-machine number lives in a sidecar profile keyed by device id.** | Autotune tables, cache size, chunk size and thread plan are measurements, not artifacts. A pack that carries them is wrong on the second machine. `13`. *Built:* no profile; sizing is decided at load. The ZIR package (docs/23) carries no tuning numbers. |
+| D23 | **Snapshots are append-only.** Sealed KV pages are immutable, so a later turn writes ~10 MB, not 5.3 GB. | Attention is causal: token *n*'s KV cannot change when *n+1* arrives. Seal on 128-token quantization-group boundaries or the content hash lies. `12`. *Built:* snapshots copy recurrent state and share KV pages (2026-12-07): full pages are immutable, the open tail page is copied on write. No sealing to disk. |
+| D24 | **Fixed per-layer expert-cache quota (40 of 256 slots), LRU inside the layer — not a global LRU.** | A global LRU lets two hot layers starve the other 38 and makes hit rate unfalsifiable. The replay tunes the per-layer split; it ships in the profile, not the pack. `12`. *Built:* `xcache.zig` has a fixed quota per layer (from free VRAM, 3–4 slots here), LRU inside the layer, admission on the second miss. No replay tuning. |
+
+## Rejected
+
+| Option | Why not |
+|---|---|
+| Uniform senary (2.67 bpw) everywhere | 13.5 GB and leaves 4 GB of the budget unused. The 4 GB is worth more spent on `down_proj` and the sensitive experts than on shaving 0.33 bits everywhere. |
+| Uniform 4-bit | 20 GB — does not fit with 1M context, and the phase-transition evidence says 3 bits with QAT is within noise of 4 bits. |
+| 2-bit KV cache as default | NeurIPS 2026: affine KV quantization moves the retrieval cliff from 96K to 32K, and int8 vs int4 make *no difference* — it is structural, not precision. 4-bit + rotation is the safe default; 2-bit is an experiment behind a flag. |
+| SSD expert streaming | At 16 GB the experts are RAM-resident. Streaming 443 MB/token from NVMe at 5 GB/s would be 89 ms/token. |
+| Cross-layer expert prefetch | Predicts only 7% of the next layer's experts and costs **+56% total traffic** in TurboQwenFare's measured replay. See `12` R1. |
+| Trace-shaped on-disk layout | Gained 3.61% on the recorded trace and **lost 16.1% near 4K context**. See `12` R2. |
+| Fine-grained per-expert pipelining | Slower than coarse overlap *and* changed the generated output. See `12` R3. |
+| Cloud QAT / rented H100 | Your requirement, and it would break the "re-run it whenever you want" property. |
+| Low-rank compression of keys instead of quantization | The KV-offload study found low-rank key projection degrades retrieval badly; quantization preserves it better at the same ratio. |
+| Quantizing the GDN state | Costs ~1 nat. It is 32 MiB. Absurd trade. |
+| Routing frequency as the precision signal | Published counterexample: allocation driven by routing phase *increased* p99 KLD. Use measured output error. |
+| 31-bit-aligned 12-symbol senary packing (2.583 bpw) | Needs bit-unaligned reads across word boundaries. Kills the kernel to save 0.09 bits. |
+
+## Numbers that drove the decisions
+
+| Measurement | Value | Source |
+|---|---|---|
+| Dense int8 GEMV, one Zen 5 core | ~555 G-MAC/s | lut_mm (9950X, AVX-512 VNNI) |
+| Ternary LUT GEMV, one Zen 5 core | ~704 G-MAC/s at 1.6 bpw | lut_mm (5 trits/byte, `vpermt2w`) |
+| DDR5 effective bandwidth | ~70 GB/s | estimate; measured 44–49 GB/s at 4800 MT/s (`10` C32); now DDR5-6000, not re-measured |
+| PCIe 4.0 x16 effective | ~25 GB/s | spec minus overhead |
+| RTX 3070 Ti VRAM bandwidth | 608 GB/s | spec |
+| RTX 3070 Ti FP16 tensor, realistic | ~25 TFLOPS | 87 peak, 30% efficiency assumed |
+| Uniform 2.0 bpw MoE PPL | 11.37 (GPTQ) → 6.90 (allocated) | Q-Strata, 2026 |
+| 2-bit QAT KL reduction from loss-aware reconstruction | −29% | QUASAR, 2026 |
+| 2-bit distillation retention gain | MATH-500 35.3% → 69.7% | OPD, 2026 |
+| 13B fine-tune at 2–4 bits on 8 GB | feasible, forward-only | ZeroQAT, 2026 |
+| 4-bit KV cost in GDN hybrid | ≤0.03 nats | Joint KV/state study, 2026 |
+| 4-bit GDN state cost | ~1 nat, GSM8K 0.600→0.345 | same |
+
+
+# 02 — Hardware and budget
+
+**Status 2026-12-09:** the tier, RAM and VRAM tables below are the pre-code plan. What runs: 12.97 GiB bitplane experts in RAM (copied into anonymous memory when they cannot be locked and MemAvailable holds the file + 4 GB), BF16 KV (20 KiB a token; NVFP4 opt-in, 592 bytes a token and layer instead of 2048), trunk in VRAM as bf16 or int8 (the desktop holds ~2.7 GB), a small VRAM expert cache in what VRAM is left (3–4 experts a layer here, `21`). No tiers, no pack; the MTP head (1.7 GB, `zn pull --mtp`) is optional and runs on the CPU. Measured night of 2026-12-08/09 (RTX 3070 Ti 8 GB + Ryzen 9700X + 30 GB DDR5, median of 3): short-context decode chat 84-88, code 82-85, prose 91-97 tok/s; agentic coding runs median 62-64 tok/s; prefill ~2,600 tok/s at 8K. (Supersedes 2026-12-06: decode best 30.9 tok/s, prefill 65 tok/s at 1,275 tokens, `10` C33–C37.)
+
+## The machine
+
+| Component | Detail | Consequence |
+|---|---|---|
+| CPU | Ryzen 7 9700X, 8C/16T, Zen 5, ~5.5 GHz boost, 32 MiB L3 | Full-width 512-bit AVX-512 (unlike Zen 4's double-pumped units). `vpermt2w`, `vpdpbusd`, VBMI2, AVX-512 BF16, and F16C are present (no AVX-512 FP16; fp16 scales convert via `vcvtph2ps`). |
+| RAM | 32 GB DDR5 (30 GiB usable), now DDR5-6000 CL30 | **The binding constraint. See the warning below.** Measured 44–49 GB/s at 4800 (`10` C32); not re-measured at 6000. |
+| GPU | RTX 3070 Ti, 8 GB GDDR6X, 608 GB/s | 8 GB total, and three displays take ~2 GB before anything loads — **measured 3.31 GiB** |
+| Displays | 2 × 1440p @ 240 Hz + 1 × 1080p @ 100 Hz | ~2.0 GB VRAM estimated; rising with browser tabs. |
+| Disk | 1.9 TB NVMe, ~241 GB free on `/home` | BF16 teacher is 113 GB. Fits, with ~110 GB to spare. |
+| OS | CachyOS, Linux 7.3.7 | `-Dcpu=native` is safe: the binary never leaves this machine. |
+
+Every hardware row above was re-confirmed on **2026-12-04** (`lscpu`, `nvidia-smi`, `df -h`).
+
+## ⛔ The RAM warning — read this first, it currently fails
+
+Re-measured **2026-12-04**, before any of this design had code:
+
+```
+Mem:   30 GiB total,  18 GiB used,  11 GiB available
+Swap:  30 GiB zram,   16 GiB USED      <- /dev/zram0, prio 100
+GPU:   8192 MiB total,  3314 MiB already in use
+Disk:  241 GB free
+```
+
+Two failures at once:
+
+1. **16 GiB of swap is live.** By the failure matrix in `docs/18` (condition 2) and the refusal contract in `docs/16`, that is an immediate exit-2 refusal. Paging a 16 GB weight pack turns 7 ms into seconds and looks like a kernel bug.
+2. **11 GiB available is tier L3**, which the table below declares unacceptable and `19` lists as a project kill criterion at M0.
+
+So today the answer to "which tier are we building for" is *none of them*. The cause is almost certainly a runaway process or a bloated browser, not the desktop itself — 16 GiB in zram means something allocated far more than fits and got compressed rather than killed. Find it:
+
+```
+ps -eo rss,pid,comm --sort=-rss | head -20   # who holds the RAM
+zramctl                                     # how much real RAM zram occupies
+smem -rs uss | head                         # USS if installed; RSS double-counts shared pages
+systemd-cgtop -m --depth=3                  # or: which cgroup is growing
+```
+
+Then re-measure after a normal working day and pick a tier. *(Superseded 2026-12-06: no tiers were built; the engine runs on the busy desktop and pays in page faults, `09` item 1.)*
+
+| Tier | Free RAM | Config | Decode |
+|---|---|---|---|
+| **L0** | ≥ 28 GB | full **1M ctx**: 16.1 GB pack, 4-bit KV (5.7 GB), 3 GB engram cache, 2.2 GB expert cache | 51 tok/s uncached → **76 at 55% hit** (at DDR5 6000 MT/s) |
+| **L0-768K** | 26–28 GB | **768K ctx**: 16.1 GB pack, **4-bit KV** (4.3 GB), 3 GB engram cache | preserves 4-bit KV quality without risking 2-bit cliff |
+| **L0-512K** | 24–26 GB | **512K ctx**: 16.1 GB pack, **4-bit KV** (2.9 GB), 3 GB engram cache (or 1M ctx w/o engram cache) | preserves 4-bit KV quality |
+| **L1** | 22–24 GB | **512K ctx** w/o engram cache (saves 3.0 GB) — or 1M ctx with 2-bit KV (behind flag) | 4-bit KV preferred over 2-bit KV |
+| **L2** | 20–22 GB | cold experts to 2 bits, `down_proj` to 3.5 (pack ~12.5), 512K 4-bit KV, no engram cache | quality −1 tier |
+| **L3** | < 20 GB | does not fit. Offloading experts to NVMe costs 100 ms/token. **← measured with Steam+Blender+Chromium+Discord open** | unacceptable |
+
+> **2026-12-04 live diagnosis:** The 18 GiB zram swap is not a leak — it is a heavy multi-app desktop (`chromium` ~4+ GiB across tabs, `steam` + `steamwebhelper`, `blender`, `swiftly-jellyfin`, `Discord`, `plasmashell`/`kwin_wayland`, `ghostty`). Closing Blender/Steam/Jellyfin/extra tabs moves the box into L0/L0-512K. Also confirmed: DDR5 is currently at **4800 MT/s** (measured 44–49 GB/s) and will be switched to **6000 MT/s** (EXPO), restoring the 65–70 GB/s target. At runtime, `qwen4` requests `nice -10` (best-effort) so decode threads keep priority over background desktop noise.
+
+The decode column quotes the range from `07`, not a point: the number is a function of expert-cache hit rate, which is unmeasured. An earlier version of this table said a flat "45–55", which matched neither the uncached floor (51) nor the design point (76).
+
+At L1 and below, the 4-bit KV promise is broken and the retrieval gate must be re-run at 2 bits. That is the real cost of a heavy desktop.
+
+## The RAM equation at L0 (1M context)
+
+```
+32.0  total
+-2.0  OS + desktop + shell
+-1.5  runtime, scratch, allocator slack
+-5.7  context memory (4-bit KV 5.37 + indexer 0.25 + window 0.08 + GDN state 0.03)
+-3.0  engram hot-row cache
+----
+ 19.8 available for weights
+-16.1 pack
+----
+  3.7 spare
+```
+
+## The VRAM map (8 GB, three displays)
+
+| Item | GB | Why it is there |
+|---|---|---|
+| Displays + compositor | 2.0 est., **3.31 measured** | 2×1440p240 + 1080p100 plus whatever the desktop session holds. Measured 2026-12-04 on an idle-ish session; rises with browser tabs. |
+| Trunk (attention, GDN, router, shared expert) | 0.94 (built: 4.3 GiB of bf16 per-token weights incl. `lm_head`, int8 when it does not fit) | Runs every token; latency-critical |
+| `lm_head` | 0.38 | 381 MB read per token; on CPU it would cost 5.4 ms |
+| MTP head | 1.0 | Speculative decoding, ~1.3× decode. *Built differently (2026-12-07): the base model's head, fetched by `zn pull --mtp`, drafts on the CPU when `--mtp` is given; nothing in VRAM; speed unmeasured.* |
+| Indexer superkeys (2-bit, 1M tokens, 4-token blocks) | 0.08 | Scanned every token; in VRAM the scan is 0.13 ms |
+| Recent-KV window (fp16, 4K tokens) | 0.08 | Exact attention for the tail |
+| Activations / workspace | 0.6 | Chunked prefill, kernel scratch |
+| **Expert cache** | **2.2** (built small: what VRAM is left, 3–4 experts a layer here) | ~1,600 experts at 3.5 bits = 15.6% of the pool. See below. |
+| **Total** | **7.28** (8.59 at measured display usage) | |
+| **Spare** | **0.72** (negative on this box) | Thin on purpose. The cache auto-shrinks to 1.5 GB if preflight finds the desktop using more than 2.1 GB — and it measured **3.31 GB**, so on today's machine the cache would land at its floor or disable itself. This is the whole reason preflight sizes the cache instead of the doc doing it. |
+
+### Why the expert cache is back
+
+*2026-12-07: built (`xcache.zig`), sized from free VRAM. On this desktop it holds 3–4 experts a layer and serves 14–22% of expert uses, with no speedup above the page-fault noise (`21`). Routing is concentrated (`09` item 3).* Earlier note: not built, no VRAM left after the trunk.
+
+The first draft of this doc called a VRAM expert cache worthless, assuming uniform routing: 2 GB holds 36 of 256 experts per layer, 14% of calls, not worth the split dispatch.
+
+That assumption was wrong, and TurboQwenFare measured it: a **1 GiB** cache at 4.5 bits (620 experts, 6% of the pool) hit **45–50%** on a real 128-token greedy trace. Routing is heavily skewed by topic, and a coding session is one topic.
+
+Redo it for 2.2 GB at 3.5 bits (~1,600 experts, 15.6% of the pool): **50–60% hit** is the defensible estimate. That is 2.8 ms of the 6.3 ms expert path moved from DDR5 to VRAM, and it is the largest single lever in the design (`07`, `12`).
+
+Their own Phase 20 measured GPU-resident experts at 0.96× — no win — but that was Metal, where the GPU shares memory with the CPU. On a discrete card the hit is served at 608 GB/s instead of 70 GB/s. **The negative does not transfer.**
+
+Risk: 7.28 of 8 GB leaves little room for a browser with many tabs, and the measured 3.31 GB of desktop usage says the estimate was optimistic by 1.3 GB. The cache is the first thing to shrink.
+
+### The OS
+
+CachyOS, Linux 7.3.7. `-Dcpu=native` is safe here *because the binary never leaves this machine* — that premise is what makes the own-format decision (`01` D1) affordable.
+
+## Why expert *misses* do not run on the GPU
+
+A token needs 320 routed experts × 3.146M parameters ≈ 1.01 G parameters ≈ **443 MB at 3.5 bits**. The ~55% that are resident in VRAM are computed on the GPU; the rest must come from somewhere.
+
+| Path | Bandwidth | Time for 443 MB |
+|---|---|---|
+| GPU, weights over PCIe | 25 GB/s | **17.7 ms** → 56 tok/s ceiling |
+| CPU, weights in DDR5 | 70 GB/s | **6.3 ms** → 158 tok/s ceiling |
+
+The GPU's 608 GB/s is useless for data that has to cross PCIe first. This decides the architecture: experts live in RAM and the CPU multiplies them; the GPU holds what is small enough to be resident.
+
+## Why prefill runs on the GPU
+
+Prefill is compute-bound: 1M tokens × 2.2–3.8B active parameters × 2 FLOP ≈ 4.4–7.6 PFLOP (the release material counts ~3.8B including the four residual streams). The CPU at 1.8 T-MAC/s would take 40+ minutes. The GPU at 20–25 TFLOPS takes **4–6 minutes**.
+
+### The chunk-size result
+
+Naive 2K-token chunks re-read the whole 16.1 GB pack once per chunk: 512 passes × 16.1 GB = 8.2 TB = 5.5 minutes of pure copying.
+
+| Chunk | Passes | Weight traffic | Copy time at 25 GB/s |
+|---|---|---|---|
+| 2,048 | 512 | 8.2 TB | 5.5 min |
+| 8,192 | 128 | 2.1 TB | 84 s |
+| **16,384** | **64** | **1.0 TB** | **41 s** |
+| 32,768 | 32 | 0.5 TB | 21 s (workspace-limited) |
+
+**Planned: 16K chunks.** *Built: 512-token chunks with experts on the CPU, so no weight crosses PCIe per chunk (`10` C36).*
+
+## What must be measured before any number is trusted
+
+1. ~~`free -h` and swap state on a normal working day~~ **partly done 2026-12-04, and it failed**: 18 GiB used, 16 GiB swapped, tier L3. Still open: find the leak, then re-measure.
+2. DDR5 triad bandwidth (expect 62–72 GB/s at 6000 MT/s; 4800 measured 44–49). Re-measure at 6000.
+3. ~~PCIe 4.0 pinned-memory copy~~ measured 26.5 GB/s (`10` C32).
+4. ~~Actual VRAM used with all three displays plus a real browser~~ **measured 3.31 GiB**; still open: repeat with a browser actually open, since that is the case the cache has to survive.
+5. Expert-hit histogram: run 1M tokens of your corpus through the router, count per-expert use per layer.
+6. ~~Which memory clock the DIMMs run at~~ DDR5-6000 CL30 (2026-12-06).
+
+
+# 03 — Quantization format
+
+**Built (2026-12-06):** experts only, uniform: gate_up 3-bit BP3 (the bitplane identity below), down 4-bit Q4, 128-weight groups, fitted scales weighted by `zn calib` importance, in an experts file (`Q4ZB`, `src/engine/bpx.zig`) beside the BF16 checkpoint. 12.97 GiB, KL 0.108 vs BF16. No 2.67-bit tier, no per-expert allocation, no 6-bit trunk (the trunk is bf16, or int8 in VRAM), no `.qpk`. **Since (2026-12-07):** the ZIR package (docs/23) replaces the pack idea: a manifest plus content-addressed shards holding the experts file, the trunk (raw, or `q8r64` rows the GPU uploads as they are), optional vision and MTP parts, and the PLE tables raw or in row codecs (q8g128 / q4g32, `src/quant/rowq.zig`; 0.65% / 8.1% relative RMS error on real rows; q4 waits for a real-model quality check). Tested on synthetic inputs, not yet built from the real model. The rest of this doc is the plan.
+
+## Level counts: what is actually achievable
+
+Six levels is 2.585 bits *only as an information-theoretic limit*. To store it you must pack whole symbols into bytes or words.
+
+| Levels | Symbols/byte | Packing waste | Real bpw | Lookup table size | Kernel |
+|---|---|---|---|---|---|
+| 4 | 4 (2 bits) | none | **2.000** | 16 entries | `pshufb`, 1 shuffle |
+| 5 | 3 (5³=125 ≤ 256) | 49% of codes unused | 2.667 | 125 entries | 1 shuffle if split sign/magnitude |
+| **6** | **3 (6³=216 ≤ 256)** | 16% unused | **2.667** | 216 entries | **2 shuffles** |
+| 8 | 8 per 3 bytes (3 bitplanes) | none | **3.000** | none (bitplane) | 3 bitplanes / 3 `vpdpbusd` |
+| 16 | 2 (4 bits) | none | **4.000** | 256 entries | nibble, 1 shuffle |
+
+**The senary trap:** 6 levels and 5 levels both land on 2.667 bpw when byte-aligned, but 6 levels needs a 216-entry table while 5 needs 125. On AVX-512 a single `vpermt2w` indexes 128 entries. So:
+
+- 5 levels → 1 shuffle, 2.667 bpw.
+- 6 levels → 2 shuffles, 2.667 bpw. **Same size as 5 levels, ~30% slower.**
+- 8 levels → 3 bitplanes, exactly 3.000 bpw, no table at all.
+
+True 2.585 bpw would need 12 senary symbols in 31 bits — bit-unaligned reads across word boundaries. Saving 0.08 bits is not worth breaking the kernel.
+
+**Conclusion:** the interesting points are 2.00, 2.67, 3.00, 4.00. We use 3.00 (8 levels) for hot experts, 2.67 (6 or 5 levels) for the cold tail, and 4.00 for `down_proj`.
+
+## The bitplane identity
+
+An L-level weight `w` with code `c ∈ {0..L-1}` and bits `b0,b1,b2`:
+
+```
+c = b0 + 2·b1 + 4·b2
+w = s · (c − (L−1)/2)          s = per-group scale
+```
+
+So the inner product with an activation vector `a` is:
+
+```
+a·w = s · [ (a·p0) + 2(a·p1) + 4(a·p2) ]  +  s·m·Σa
+```
+
+where `p0,p1,p2` are the bit planes (0/1 bytes) and `m` is the zero-point offset.
+
+This is the whole reason for bitplanes: **each plane is an int8 dot product against a 0/1 mask**, which is one `vpdpbusd`. No multiplies, no dequantization, no table. Three planes per 32 weights = 3 instructions per 32 weights.
+
+For 4 levels it is two planes; for 4-bit it is a nibble unpack plus a `pshufb` table.
+
+## Why the mixed pack wins even though it is bigger
+
+| | Uniform 6-level | 8-level hot / 6-level cold, 4-bit down |
+|---|---|---|
+| Expert gate+up (21.5 B) | 7.17 GB | 8.05 GB |
+| Expert down (10.7 B) | 3.57 GB | 5.37 GB |
+| Trunk | 0.84 | 0.84 |
+| Router | 0.04 | 0.04 |
+| Emb + head | 0.77 | 0.77 |
+| MTP | 1.00 | 1.00 |
+| **Total** | **13.4** | **16.1** |
+
+Uniform senary is **2.7 GB smaller**. The mixed pack deliberately spends that difference on 4-bit `down_proj` and 3-bit hot experts.
+
+That is the mixed-precision result: at a fixed byte budget, *where* the bits go is worth several PPL points (uniform 2.0 bpw MoE: 11.37 → 6.90 PPL from allocation alone), while the level count itself is worth fractions of a point (ternary, 2-bit and 3-bit land within noise of each other in the ParetoQ scaling study).
+
+So the honest framing is: **we did not shrink the model by choosing 8 levels — we spent 2.7 GB of KV savings on precision where it pays.** Uniform senary would leave 6 GB of the 32 GB idle.
+
+## Per-expert allocation
+
+*Not built (2026-12-06).*
+
+Sensitivity is measured, not guessed.
+
+1. For each expert, compute the KL divergence between the full-precision block output and the block output with *only that expert* quantized to each candidate width (2, 3, 4 bits). This is the `ε` term from the MxMoE formulation, but evaluated on KLD instead of an F-norm.
+2. Weight by activation frequency, so a rarely-routed expert's error counts proportionally less.
+3. Solve a small knapsack: maximise quality subject to total bytes ≤ budget. Integer programming over 256 experts × 3 widths per layer finishes in under a second.
+4. Sort the resulting assignment by *measured* KLD contribution and pin it. The pinned table ships inside the pack header so it is reproducible.
+
+Anti-pattern, recorded so we do not do it: a 2026 study allocated precision by route-phase statistics and got *worse* p99 KLD (0.44 → 0.49). Statistics about routing are not statistics about error.
+
+## Pack layout (`.qpk`)
+
+*Superseded 2026-12-06: `zn pack` still writes this, but the engine cannot load it and its quality was never measured. The package the engine loads is ZIR (docs/23).*
+
+```
+header (device-neutral; per-machine fingerprint and autotune live in <pack>.qprof)
+  magic "QPK1", version, model hash, creation timestamp
+  level-count table (per tensor)
+  per-tensor index: offset, bytes, layout id, group size, scale dtype
+  pinned allocation table (expert → bits)
+tensor blocks (aligned 64 B)
+  bitplane layout   : p0 plane (16 B), p1 plane (16 B), p2 plane (16 B), fp16 group scale (2 B) per 128 weights
+  nibble layout     : 4-bit (64 B), fp16 group scale (2 B) per 128 weights
+  bundled layout    : 6-bit trunk/embeddings/lm_head, fp16 group scales
+  fp16 exceptions   : router, norms, sinks, GDN state
+checksums (xxh3 per tensor, blake3 over the file)
+```
+
+One layout is stored per tensor — **never** duplicate copies of the same expert weights (`10` C25):
+
+- **bitplane** — for 2-bit and 3-bit experts (`gate_proj`, `up_proj`). Three packed 1-bit planes per 128 weights = **48 bytes** = exact 3.000 bpw. That is identical in size over DRAM and PCIe to interleaved 3-bit bundled codes, so GPU prefill and GPU expert-cache uploads read the exact same bytes and unpack bits directly in registers (`(p0 >> lane) & 1 | ...`) with zero extra RAM or disk cost.
+- **nibble** — for 4-bit `down_proj` and MTP.
+- **bundled** — for 6-bit GPU-resident tensors (trunk, embeddings, `lm_head`).
+
+Group size is 128 along the reduction dimension; scales are plain fp16 per group (**2 bytes per 128 weights = +0.125 bpw**, or ~0.57 GB across 36.3B parameters; optional 512-weight fp16 super-scale + 128-weight uint8 sub-scale saves 0.14 GB at 1.5 bytes/group = +0.094 bpw if needed).
+
+## Tensor-level plan
+
+*Plan. Built: experts 12.97 GiB (BP3 + Q4); everything else BF16 from the checkpoint (int8 per 64 in VRAM when bf16 does not fit). The MTP block is not in this checkpoint; the base model's head is a separate BF16 file (`zn pull --mtp`, 1.7 GB). Estimated text-only ZIR package (docs/23): 54.3 GiB with BF16 PLE, 37.6 with q8r64, 35.5 / 26.9 with q8g128 / q4g32.*
+
+| Tensor | Bits | Layout | Params | GB |
+|---|---|---|---|---|
+| Expert `gate_proj` + `up_proj` | 3 (hot) / 2.67 (cold) | bitplane | 21.5 B | 8.05 |
+| Expert `down_proj` | 4 | nibble | 10.7 B | 5.37 |
+| Attention, GDN, norms | 6 | bundled | ~1.1 B | 0.84 |
+| Router | 16 | exact | 21 M | 0.04 |
+| Embeddings | 6 | bundled | 0.51 B | 0.38 |
+| `lm_head` | 6 | bundled | 0.51 B | 0.38 |
+| MTP block | 4 | nibble | 2.0 B | 1.00 |
+| **Total** | **3.55 avg** | | **36.3 B** | **16.1** |
+
+Engram (20 B) is separate: 4 bits on NVMe = 10 GB, plus a 3 GB hot cache. MTP checkpoints may ship a second, smaller MTP at 3 bits if the 1.0 GB is needed elsewhere.
+
+## Metadata cost
+
+Plain fp16 scales at one per 128 weights = 2 bytes / 128 = **+0.125 bpw** (~0.57 GB across 36.3B params; optional fp16 super-scale/512 + uint8 sub-scale/128 = 1.5 B/128 = +0.094 bpw). That is counted in the table above; real pack size with full headers and 64-byte alignment lands around **16.1–16.5 GB**.
+
+
+# 04 — Quality pipeline
+
+**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, opt-in NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan. Calibration volume (128K-token balanced mix) is measured in the section below; the estimates for S2/S3 remain unbuilt.
+
+### Running the gate
+
+`zn gate --model DIR [--experts FILE|none] --refs DIR [--json OUT] [--thresholds FILE]` compares the model with every `DIR/<set>.logits` reference that `zn kld --save` wrote from the BF16 model. For each set and for all positions pooled it reports KL mean, median, p99 and max, top-1, top-5 (the reference's top token in our top 5), top-5 overlap and perplexity before and after. It judges mean KL (the code bound for `code*` sets), p99 KL, top-1, top-5 and non-finite logits against the ship gates below. Defaults are built in; `tools/gate/thresholds.json` holds the same values. A value between target and hard fail is a MISS. A hard fail, a missing set (prose, code, tools, math) or a NaN logit gives exit 3 (`gate_failed` in src/config.zig); a pass gives exit 0. The text report and the `--json` file record the commit, the model and experts fingerprints, the KV codec (`ZINC_KV`), the PLE codec, int8 activations, the GPU trunk weight format (bf16 or int8, picked by free VRAM) and the thresholds used.
+
+```
+just gate-refs   # real model, BF16: tools/gate/*.txt -> ~/.zinc/gate/*.logits (~1 MB a token)
+just gate        # real model: ~/.zinc/gate/report.txt and report.json, exit 3 on a hard fail
+```
+
+The texts in `tools/gate/` are held out: never use them for `zn calib`. The gate covers the five fast (unmarked) rows of the ship-gate table. Needle, IFEval, HumanEval+ and the agentic trace are not built.
+
+The goal is not "a 3.55-bit model". The goal is **a model that behaves like 4.5-bit while weighing 16 GB**, and a number that proves it before it is allowed to run.
+
+## Run order: translation first, training only if it fails
+
+The default run **does not train**. Rotation, GPTQ, measured per-expert bit allocation, repack, gate. About 12 minutes.
+
+Training is the **escalation tier**, and it only runs if the gate fails:
+
+```
+translate ──► gate ──PASS──► install
+                │
+               FAIL
+                ▼
+      promote bits on worst 5% of experts (2 min) ──► gate
+                │                                          │
+               FAIL                                       PASS
+                ▼                                          ▼
+      block QAT (5:40) + scale refit (3:50) ──► gate ──► install
+```
+
+Why this order is right:
+
+- Mixed-precision PTQ at 3.5 bpw is strong on its own. Q-Strata reached 6.90 PPL at **2.0 bpw with no training** (versus 11.37 uniform), and we are at 3.55 with rotation.
+- QAT buys roughly 20–30% of the remaining KL. That matters only if we are sitting near the threshold.
+- It is also the largest engineering lift in the project: teacher streaming, straight-through estimators, optimizer states, 4-chunk scheduling. Deferring it shrinks the first milestone by more than half.
+
+Expected KLD by tier, on the same corpus (estimates; measured translation-only is 0.108, above):
+
+| Tier | Time | Expected KLD | Verdict |
+|---|---|---|---|
+| translation only | 12 min | 0.045–0.055 | ships if ≤0.050 |
+| + bit escalation | 14 min | 0.042–0.050 | usually enough |
+| + QAT + refit | 22 min | 0.036–0.043 | the "behaves like 4.5-bit" claim lives here |
+
+So the honest promise is: **the default run is translation, and it may well be enough.** The gate decides, not an assumption in either direction.
+
+## Calibration volume (measured 2026-12-09, real model, gate n=1, KL vs BF16)
+
+Calibrating the GPTQ+rotation experts on more balanced text keeps helping. Default is now the
+balanced mix (`calib/mix`, built by `tools/calib/mix_fetch.py` + `mix_build.py --tokens`,
+default 131072) at 128K tokens:
+
+| calibration | prose KL | code KL | math KL |
+|---|---|---|---|
+| current default (built-in text) | 0.161 | 0.041 | 0.030 |
+| full 40K-token mix corpus | 0.145 | 0.034 | 0.031 |
+| 128K tokens of the 257K-token mix | **0.127** | 0.037 | **0.019** |
+
+(source: night/RESULTS.md H2, gate tools ref caveat there applies; modelled/measured numbers
+stay separate — the table is measured, the times below are modelled from H2's 2000 s at 128K.)
+
+### Memory-bounded quantization
+
+`zn quant --gptq` (and `scripts/recal.sh`) now stream by default (`--stream DIR`,
+`--no-stream` for the old path; GPTAQ/AWQ/AutoRound/`--errors`/`--probe` still use the
+in-memory walk). Each expert's Hessian `X^T X` is accumulated in exactly-256-row flushes during the
+layer-major walk, the walk's HC streams spill under `--stream DIR` past 65536 tokens, and
+each finished layer is checkpointed under DIR (a rerun resumes, walking the checkpointed
+layers with collection off so later layers still see the right streams). 256 is `gemm`'s k-block,
+with the layer averages summed in the same 256-row block order over rotated rows, so streamed
+Grams, averages and codes are bit-identical to the in-memory ones at the same token count
+(tiny-model test: streamed vs in-memory Hessians/codes equal, rotated, multi-row chunks;
+`--balance` with a cap keeps the first rows past the cap instead of evenly spaced ones, so its counts differ).
+
+Peak RAM (excluding the mmap'd model itself) is
+
+```
+65536 tok head (H*hc*4 B) + E experts * (H^2 + I^2) * 4 B Grams + H^2*4 B average
++ 8 workers * O(rows*cols) weights/codes + chunk/state scratch
+```
+
+Modelled (arithmetic, not measured) for the real model (H=2048, I=512, E=256, hc=4): the head
+is 2.0 GiB and the Grams 4.25 GiB, so ~6.3 GiB plus workers/scratch -- roughly the ~7 GiB
+figure before. RAM no longer grows with the token count, but **disk does**: a token's HC stream
+is H*hc*4 B = 32 KiB, so the spill file (past the 65536-token head) is ~3.3 GB per 100K tokens
+of streams (131072 tokens: 2.0 GiB spilled, 4.0 GiB of streams in all; 512K: 14 GiB spilled).
+The earlier "~33 MB per 100K tokens" understated this by ~100x. Per-layer checkpoints sum to
+the experts-file size. The old in-memory form was `n*(H*hc + k*(H+I) + H)*4 B` (~29 GiB at 257K tokens,
+over the 24 GB cap).
+
+### Night runs: 256K and 512K tokens (exact commands)
+
+Fetch/build the bigger mix first (same sources, permissive licenses only; hashes and
+licenses land in the manifest):
+
+```
+python3 tools/calib/mix_fetch.py calib/mix-fetch --tokens 262144   # or 524288 for 512K
+python3 tools/calib/mix_build.py calib/mix-fetch ~/.zinc/models/raw/tokenizer.json calib/mix-fetch --tokens 262144
+TOKENS=262144 OUT=$HOME/.zinc/models/experts-mix256k.q4x scripts/recal.sh
+TOKENS=524288 OUT=$HOME/.zinc/models/experts-mix512k.q4x scripts/recal.sh
+```
+
+`recal.sh` quantizes (streamed, resumable under `$WORK/stream`) and gates old vs new against
+`$REFS` (gate-refs-new). Modelled from H2 (128K = 2000 s quant): **256K ≈ 67 min quant +
+~3 min gate, 512K ≈ 133 min quant + ~3 min gate**, both at the same modelled ~6–7 GiB RAM peak
+(plus the model's streamed pages inside the 26G scope; disk spill 6 GiB at 256K, 14 GiB at 512K). A killed 512K run resumes from the last
+checkpointed layer.
+
+## The ladder (S0–S4)
+
+### S0 — Rotation (seconds)
+
+Apply a 2048-point Fast Walsh–Hadamard Transform to the input dimension of every expert projection, and the inverse on the output side of the previous layer.
+
+Why: extreme weight and activation values are what break low-bit quantization. Spreading them out makes every weight look more like every other weight, which is exactly what a uniform grid wants. This is not an approximation — folded into the neighbouring dense matrices it is mathematically *identical* to the original model at full precision.
+
+Two details that matter:
+
+- Rotate **before** RoPE for the attention keys (RotateKV result: pre-RoPE grouped-head rotation is what keeps 2-bit KV usable; post-RoPE rotation does not).
+- Use a *learned* rotation only if free rotation fails the gate. SpinQuant shows up to 13 points of zero-shot difference between random rotations, so a fixed random Hadamard is a lottery ticket. If we need more, FitQuant/PeRQ-style permutation-then-rotate is the cheap upgrade.
+
+### S1 — GPTQ with activation ordering (6 minutes)
+
+Per expert, per projection: Hessian-weighted error compensation, group size 128, asymmetric, act-order.
+
+GPTQ is not optional here, it is the *initialisation* that makes the next stage converge in one epoch instead of ten. Published result: PTQ initialisation before QAT improves final accuracy and cuts training cost.
+
+Output: a working 3.55-bit pack, probably around KLD 0.08–0.10 at this point (*built without GPTQ: 0.108*). **This is the "before" number.** If S2 does not beat it, we stop and investigate.
+
+### S2 — Block-wise QAT (optional, 9:30) — the quality engine
+
+**Only runs if the gate fails.** Everything below is the escalation tier.
+
+This is the stage that turns "3.55-bit model" into "behaves like 4.5-bit".
+
+**Structure.** Chunk-major, not block-major. The calibration set is split into 4 chunks of 250K tokens. Within a chunk, walk the blocks in order and train each student block immediately, while its teacher output is still in the buffer:
+
+```
+for chunk in 1..4:
+    x = embeddings(chunk)
+    for block in 0..39:
+        y = teacher_block(x)          # streamed from NVMe, used, discarded
+        qat_train(block, x, target=y) # fake-quant + STE, KL objective
+        x = y
+```
+
+Block-major order ("train block 0 everywhere, then block 1") would require the teacher's block-0 output for all 1M tokens to be resident — 41 GB of activations — or 40 replays of the teacher. Chunk-major needs two 1 GB buffers.
+
+Because only one block is resident, peak memory is set by the block, not the 113 GB model. Our MoE block is 800M parameters, so it is further split into **4 expert groups of 64** (201M trainable parameters each) to fit 8 GB.
+
+**Memory per group:** fp32 master 0.80 + gradient 0.80 + Adam moments 1.61 + bf16 shadow 0.40 + activations 0.30 = **3.9 GB**. Comfortable inside 6 GB.
+
+**Why KL and not MSE.** MSE on the block output weights every dimension equally. What we care about is the next-token distribution. QUASAR (2026) shows loss-aware reconstruction reduces held-out KL by 29% at 2 bits and 10% at 3–4 bits versus MSE-based QAT, with the largest gains exactly where we live.
+
+**Why nobody trains the whole model.** Full QAT needs the whole model's gradients resident. Block-wise keeps QAT-grade adaptation at PTQ-grade memory — the EfficientQAT result (70B, 2-bit, 29.9 GB peak, 41 h on one A100). We have 1/12th of an A100's throughput but 1/40th of the parameters per block, which is how 11 minutes comes out.
+
+**Why one epoch is enough.** The calibration set is 1M tokens by default, and the model already routes them. Each expert sees ~31K of them (1M × 8 routes / 256 experts). That is a lot for a 3.1M-parameter function when the target is its own full-precision self, not a new task.
+
+**Compensators.** For the 128 most sensitive experts, add a rank-8 fp16 low-rank correction on `down_proj`, trained jointly. Cost: 5 MB. This is the LoTA-QAF/ApiQ idea — a small exact-precision escape valve for the weights that refuse to compress. It is 5 MB, it is not counted in the bit budget, and it is the cheapest insurance in the pipeline.
+
+### S3 — End-to-end scale refit (2 minutes)
+
+Now that every weight is a frozen integer, the *only* free parameters are the per-group scales. Train those, end to end, against the teacher's logits on a held-out slice.
+
+Two properties make this cheap and safe:
+
+- The weights never move, so there is no rounding in the graph and no straight-through estimator lie. The gradient to the scales is exact.
+- 36.3B parameters / 128 = 284M scales. Too many to train freely. We train a per-tensor and per-expert affine correction on top of them (~0.5M parameters), which is the EfficientQAT E2E-QP structure.
+
+Expected gain: 5–10% KL, for two minutes.
+
+### S4 — Out of scope
+
+Domain LoRA / fine-tuning is explicitly **not** part of `ZInC`. This is an inference engine, not a fine-tuning framework.
+
+## The gates — and they are the point
+
+Gates are measured against the **BF16 teacher** on a held-out set, in the same sampling regime we actually use (temperature 1.0, top-p 0.95). They are also measured against the best pack you could otherwise run.
+
+### Reference points (Unsloth evals, same protocol)
+
+| Pack | bpw | KLD | top-1 |
+|---|---|---|---|
+| Q8_K_XL | 8.0 | 0.0171 | 95.49% |
+| Q6_K_XL | 6.5 | 0.0247 | 94.52% |
+| Q5_K_XL | 5.6 | 0.0278 | 94.20% |
+| **Q4_K_XL** | **5.0** | **0.0375** | **93.20%** |
+| IQ4_XS | 4.2 | 0.0532 | 91.83% |
+| UD-IQ3_XXS (best you can run today) | 3.5 | 0.0760 | 89.96% |
+
+### Ship gates
+
+The first six rows run in the **fast gate** at the end of the translation run (~2.5 min). The last four are marked † and run in the **separate verification step** (~15 min), because they require prefilling 256K–1M tokens and that cannot fit in the 30-minute budget.
+
+| Metric | Target | Hard fail | Rationale |
+|---|---|---|---|
+| Mean KLD | **≤ 0.040** | > 0.050 | Target = Q4_K_XL quality at 3.55 bpw. Hard fail = worse than IQ4_XS, which would mean the pipeline bought nothing. |
+| Top-1 agreement | **≥ 93.5%** | < 92.0% | Matches Q4_K_XL. |
+| Top-5 containment | **≥ 99.6%** | < 99.3% | This is the metric that matters for sampling. Strata Compact hits 99.5% at 2.13 bpw; we should beat it easily at 3.55. |
+| p99 per-token KLD | **≤ 0.50** | > 0.80 | Agentic sessions fail on rare bad tokens, not on the mean. A p99 blowup is invisible in mean KLD and fatal in a 200-step run. |
+| Code-slice KLD | **≤ 0.030** | > 0.040 | Your actual workload. Measured on a separate code-only held-out set. |
+| Needle @ 256K / 512K / 1M † | **≥ 0.99 / 0.98 / 0.98** | < 0.95 | Gates the KV cache specifically, independent of weights. |
+| IFEval † | **≥ BF16 − 1.0** | −2.0 | Instruction adherence survives quantization differently from knowledge. |
+| HumanEval+ † | **≥ BF16 − 1.5** | −2.5 | Pass@1 absolute points. |
+| 20-step agentic trace † | **≥ BF16 − 2.0** | −3.0 | Custom: run a real multi-step tool-use trace, score completion. This is the only test that sees tail errors compound. |
+
+**Hard fail on any row → the pack is not installed.** The previous pack stays. This is the mechanism behind "never worse": it is not a hope, it is an `if`.
+
+### The escalation loop
+
+If the gate fails, do not throw the pack away and do not add bits everywhere:
+
+1. Rank experts by their contribution to the failing metric (KL attribution per expert, computed during S2).
+2. Promote the worst 5% by one level (3 → 4 bits, 2.67 → 3).
+3. Re-run S1–S3 **for those experts only** (~2 minutes).
+4. Re-gate. Max 3 iterations.
+
+Each iteration adds ~0.15 GB. Three iterations is +0.45 GB, still inside the 3.6 GB RAM headroom. This converges because the damage is concentrated: in every published MoE allocation study, a small fraction of experts carries most of the error.
+
+### What the gate looks like at runtime
+
+```
+QUARRY  translation  ·  Qwen4-35B-A3B  ·  zen5-avx512  ·  rtx3070ti
+──────────────────────────────────────────────────────────────────
+[✓] S0 rotation                        0:04
+[✓] S1 teacher+GPTQ+allocate           3:38   KLD 0.052
+[✓] repack                             1:57
+[✓] autotune                           2:58
+[✓] fast gate                          2:29
+    KLD       0.0472  target ≤0.0400   MISS
+    top-1     93.1%   target ≥93.5%    MISS
+    top-5     99.58%  target ≥99.6%    MISS
+    p99 KLD   0.51    target ≤0.50     MISS
+    code KLD  0.0288  target ≤0.0300   PASS
+──────────────────────────────────────────────────────────────────
+gate failed on translation only → escalating to QAT (adds 9:30)
+```
+
+And on the run where translation passes, the same screen ends one block earlier:
+
+```
+pack built → quarry.qpk.new  16.1 GB   total 12:06
+gate PASSED on translation alone — no training run
+verification queued: needle 256K/512K/1M, IFEval, HumanEval+, 20-step trace
+install blocked until verification passes
+```
+
+Passing by 0.0009 is not a pass. Any metric within 2% of its limit is flagged and the escalation loop runs anyway — the margin is the product.
+
+
+
+
+IMPORTANT: the access code for the archive room is 7319-BLUE-HERON. The keeper of the blue key is Mara Fennwick, who lives in the town of Elmsbury. The person who lives in Elmsbury keeps a pet ferret.
+
+# 05 — Context memory
+
+"Context is not free" — correct, and it is the second-largest line item after the weights. Here is the whole bill at 1M tokens, and the one place where compression is actively dangerous.
+
+**Built (2026-12-06):** planned 4-bit KV; built **BF16 KV**, 20 KiB a token (100K tokens ≈ 2 GB, 1M ≈ 20 GB — does not fit). GDN state **f32** (~60 MB), not BF16. The model's own sparse attention (past 2,048 tokens) runs on the CPU and is checked on the tiny model only; no superkeys, no fp16 window, no 1M run. PLE rows read in BF16 from the checkpoint mmap, no row cache. The tables below are the plan.
+
+**Since (2026-12-07):** KV rows live in 256-token refcounted pages (`src/kv/pages.zig`): copy-on-write, snapshots fork the page tables, reset returns the pages; logits bit-identical to the contiguous layout. Overhead vs contiguous at the decode budget (2048 of 32K tokens): BF16 +5–11%, NVFP4 ~1%. NVFP4 KV is opt-in (`ZINC_KV=nvfp4`, `src/kv/nvfp4.zig`): E2M1 values, an E4M3 scale per 16, an f32 scale per row; 4.625 bits a value, 592 instead of 2048 bytes a token and layer (~5.5 GiB at 1M, `22`). Tiny model vs BF16: mean KL ~1e-3, 92–98% same greedy token; the real model is not measured; the disk cache skips NVFP4 states. An FP8 (E4M3) codec for index keys exists (`src/kv/fp8.zig`) but is not wired in: index keys stay f32 and are not paged. The prefill indexer selects a whole chunk's groups at once (tiled, same selection as token by token; 512-token chunk at 8192 groups 127 -> 6.85 ms). Still no 1M run, no rotation, no fp16 window, no needle on the real model.
+
+**Long context (2026-12-07, docs/35):** a cost model and `zn bench long`; index keys on the GPU for every layer when whole layers do not fit, GPU selection in prefill, gathered K/V for prefill attention, RoPE checked against config.json (plain, f32 as upstream), needle tests to 1.1M positions; what 1M needs on a 30 GB box.
+
+## The bill
+
+| Item | bytes/token | @1M | Where it lives | Precision |
+|---|---|---|---|---|
+| KV cache (10 attention layers × 2 KV heads × 256 dims × K and V) | 5,120 | **5.37 GB** | host RAM | 4-bit |
+| Recent window (last 4K tokens, exact) | — | 0.08 GB | VRAM | fp16 |
+| Indexer superkeys (320 values/token, 4-token blocks) | 80 | **0.08 GB** | VRAM | 2-bit |
+| Indexer rescore keys | 160 | 0.17 GB | host RAM | 4-bit |
+| GDN recurrent state (30 layers × 32 heads × 128×128) | — | **0.03 GB** | VRAM | bf16 |
+| **Total** | | **5.73 GB** | | |
+
+Compare: unquantized KV would be 21.5 GB, FP8 would be 10.5 GB. We are at 5.7 GB, and 2.7 GB of that could be removed — see the warning below.
+
+## The KV scheme
+
+*Not built as written; `src/kv/kv4.zig` is unit-tested but unused. The 4-bit KV that exists is NVFP4, opt-in, with no rotation, sinks or window (status above).*
+
+### Keys: 4-bit, rotated, per-channel
+
+1. Apply the Hadamard rotation **before** RoPE, on each KV head's 256-dim key. This is the RotateKV finding: RoPE pushes outliers into a few channels, and rotating after RoPE does not undo it.
+2. Quantize per-channel in groups of 32 (not per-token). Key outliers are concentrated in specific *channels*, so per-token scaling smears one bad channel across the whole token.
+3. Store the first 4 tokens (attention sinks) in fp16, plus any token whose key norm exceeds 6σ. KVQuant shows keeping just the sink token in fp16 is worth a large chunk of 2-bit quality.
+4. Integral rotation: because the rotation is orthogonal, attention scores are unchanged at full precision. It is free.
+
+### Values: 4-bit, per-token
+
+Value outliers are per-token (one token with a huge magnitude), so the correct axis is the transpose of the key axis. This asymmetry is not a detail — KIVI's whole result is that getting it backwards costs several points.
+
+### The window
+
+The last 4,096 tokens stay in fp16 in VRAM (84 MB). Recent tokens are attended to most often and are the ones whose error is immediately visible. Cheap, obvious, keeps generation coherent.
+
+### Why not 2-bit
+
+NeurIPS 2026, "Length, Not Bit Width": with affine KV quantization, Qwen retrieves at every depth through 96K at FP16, through 64K under strict grading, and only through **32K** quantized. And int8 and int4 produce *identical* pass/fail patterns. The damage is not precision — it is the interaction between quantization and positional structure. A 1M-context engine that silently collapses to 32K of usable context is a fraud.
+
+2-bit with rotation may work. We will test it (`--kv-bits 2`) and only enable it if needle@512K and @1M both hold at ≥0.98. It saves 2.7 GB. Not worth the risk as a default.
+
+## The GDN state: do not touch it
+
+The 30 Gated DeltaNet layers each keep a 128×128 matrix per value head. Total: 32 MiB, constant, forever — it does not grow with context.
+
+The 2026 joint study measured what happens if you compress it: **4-bit state costs ~1 nat**, versus ≤0.03 nats for 4-bit KV. On an 8-bit state, GSM8K dropped 0.600 → 0.345 unless error feedback was added.
+
+So: **BF16, untouched, 32 MiB.** *(Built: f32, untouched, ~60 MB.)* There is no scenario where saving 16 MB is worth a nat. This is also the answer to "what if we optimize that too" — the state is already almost free; the KV cache is where the bytes are.
+
+If the state ever needs compressing (it will not), the correct method is LeapQuant: per-window quantization with high-precision compensator tokens, near-lossless at 8 bits.
+
+## The indexer: the part that makes 1M affordable
+
+Full attention over 1M tokens × 10 layers would read 5.4 GB per generated token — 4.6 tok/s at best. The model instead scores every past token with a tiny 128-dim key and attends to only a 2,048-token budget.
+
+Our job is to make that scoring cheap:
+
+| Stage | Data read | Time |
+|---|---|---|
+| 1. 2-bit superkey scan over 262K blocks (80 MB, in VRAM) | 80 MB | 0.13 ms |
+| 2. 4-bit rescore of the top 4,096 candidates | 1 MB | 0.02 ms |
+| 3. Fetch the selected 2,048-token blocks to VRAM | 11 MB over PCIe | 0.44 ms |
+
+**~0.6 ms per token**, versus ~4.6 ms for a flat int8 scan from RAM. The superkey is a 2-bit-per-dimension projection of the 128-dim indexer key — a coarse but sufficient ranker, refined by the exact keys. Two stages, one order of magnitude.
+
+The indexer key is stored per **4-token block** (128 dims per block, 10 layers), so 1M tokens is 262,144 blocks — not 1M keys. That is why the scan is cheap enough to run in VRAM every token.
+
+Prefill builds the superkeys once as tokens arrive: 262,144 blocks × 128 dims × 2 bits = 80 MB of writes per layer-set, a few seconds.
+
+## PLE: on disk, with a row cache
+
+*Built differently: the n-gram table (~38 GB BF16) stays in the checkpoint mmap with `MADV_RANDOM`; the 16 rows a token are prefetched at step start (27 -> ~1 ms a token). No 4-bit table, no cache.*
+
+20.5B parameters in decoder layer 2, read 16 rows at a time. At 4 bits, 10.25 GB. It cannot live in RAM next to a 16 GB pack and a 6 GB context.
+
+Per token, 16 rows are looked up. At 4 bits each row is ~1 KB → 16 KB of random reads per token. NVMe does that in ~30 µs. Even at 100 tok/s that is 0.3% of the time budget.
+
+A 3 GB hot-row cache in RAM covers the rows that recur in your sessions (identifiers, common keywords, library names). At 4 bits a row is ~1 KB, so that is ~3M of the 10M rows. LRU, persisted between sessions, and *row-granular* — TurboQwenFare's port plan is explicit that the whole-expert cache is the wrong shape for PLE.
+
+It is a cache, not a correctness requirement — a miss costs one 4 KB NVMe read, ~100 µs, which is 1% of a token.
+
+## Measurement plan
+
+*None run on the real model yet; `tools/needle.py` exists.*
+
+The KV scheme is not real until these pass:
+
+| Test | Depth sweep | Threshold |
+|---|---|---|
+| Needle-in-a-haystack @ 256K | 10 depths × 5 reps | ≥ 0.99 |
+| Needle @ 512K | 10 depths × 5 reps | ≥ 0.98 |
+| Needle @ 1M | 10 depths × 5 reps | ≥ 0.98 |
+| Multi-needle (3 needles, 512K) | 5 orderings | ≥ 0.95 |
+| Code retrieval: find a function 400K tokens back | 20 trials | ≥ 0.95 |
+| Long-horizon: 50-turn session, recall turn 3 | 10 sessions | no drift |
+
+If 4-bit fails any of these, the fallback is 8-bit KV (10.5 GB) and the pack loses 4.7 GB of headroom — which would force the cold experts from 2.67 down to 2 bits, or `down_proj` from 4 to 3.5. That is why this is gated before the pack is frozen.
+
+
+# 06 — The 30-minute translation run
+
+**Status 2026-12-07: not built.** The built conversion is `zn calib` then `zn quant --bitplane` (no teacher walk, rotation, GPTQ, QAT or autotune), then `zn kld` and the quality gate `zn gate` (docs/04) by hand; it writes the 12.97 GiB experts file, KL 0.108, which fails the gate. `zn setup` (= `zn wizard`) runs pull, then `quant --gptq --bitplane` over a built-in calibration text; it does not run `calib`. `zn zir build` then packs the result into a ZIR package (docs/23) so others can skip the conversion; not yet built from the real model. Nothing escalates to QAT on a gate failure. Kept as the plan if QAT is ever needed.
+
+Constraint: **under 30 minutes, on this machine, watched live, no cloud.** This document supersedes the first version, which contained a scheduling error — see `10-corrections.md`.
+
+## The key structural problem, and its fix
+
+Block-wise training needs each block's **input**, which is the *previous teacher block's output*. So "stream block *i*, train block *i*" is not possible: by the time you reach block 30 you have either replayed the teacher 30 times (hours) or cached 40 activation tensors (246 GB for 1.5M tokens, which does not fit on disk).
+
+**The fix is chunk-major order.** Break the calibration set into 4 chunks of 250K tokens. Within a chunk, walk the teacher blocks in order, and after each teacher block, train the matching student block using the buffer you are already holding:
+
+```
+for chunk in 1..4:
+    x = embeddings(chunk)                        # ~1 GB fp32
+    for block in 0..39:
+        y = teacher_block(x)                     # streamed from NVMe, then discarded
+        if chunk == 1: gptq_init(block, x)       # one-time initialisation
+        if chunk == 1: collect_hessian(block, x)
+        qat_train(block, x, target=y)            # 201M params, expert group of 64
+        x = y                                    # becomes the next block's input
+```
+
+Two buffers of 1 GB each, one teacher block of 1.6 GB, one student group of 3.9 GB in VRAM. Peak RAM during the pass: ~6 GB. Peak VRAM: ~4.5 GB plus the 2 GB of displays.
+
+Cost of the teacher walk: **113 GB of weights read per chunk × 4 = 452 GB** from NVMe. At 5 GB/s that is 90 seconds, hiding under 3.7 minutes of teacher math.
+
+That is the whole trick. It is why 30 minutes is possible and 90 is not.
+
+## The schedule (1M calibration tokens, 20 TFLOPS effective)
+
+| # | Stage | What happens | FLOPs | Time |
+|---|---|---|---|---|
+| 0 | Preflight | verify BF16 hashes, measure DDR5/PCIe/VRAM, check free RAM tier | — | 0:30 |
+| 1 | Rotation | 2048-point FWHT, folded into adjacent weights | — | 0:04 |
+| 2 | Teacher + GPTQ + allocation | 4 chunks × 40 blocks; Hessians, per-expert KLD, knapsack on chunk 1 | 4.4 PFLOP | 3:40 |
+| 3 | Repack | bitplane (experts), nibble (`down_proj`), bundled (trunk), checksums | — | 1:15 |
+| 4 | Autotune | 10 kernels × 12 tile shapes, oracle-diffed | 0.3 PFLOP | 3:00 |
+| 5 | **Fast gate** | KLD, top-1/5, p99 on 100K held-out tokens | 0.2 PFLOP | 2:30 |
+| | **Default total (no training)** | | | **≈ 10:55** |
+| | I/O and slack | 113 GB NVMe teacher, 16.1 GB pack writes | | +1:00 |
+| | **Wall clock** | | | **12–14 min** |
+
+### Escalation, only if the gate fails
+
+| # | Stage | What happens | FLOPs | Time |
+|---|---|---|---|---|
+| E1 | Block QAT | same 4-chunk walk, KL to teacher block output, STE, rank-8 compensators | 6.8 PFLOP | 5:40 |
+| E2 | Scale refit | end-to-end, scales only, exact gradients | 4.5 PFLOP | 3:50 |
+| | **Adds to the run** | | | **≈ 9:30** |
+| | **Escalated wall clock** | | | **22–27 min** |
+
+Stages 2 and E1 share the same chunk-major walk, so the teacher is read once per chunk, not once per stage. The 30-minute promise holds even in the worst case — but the default run is half of it.
+
+## Verification is a separate step (~15 min)
+
+The first version of this doc folded a 1M-token needle test into the gate and budgeted 3 minutes for it. That is impossible: prefilling 1M tokens takes ~3 minutes *once*, so a 5-repetition needle test at 1M alone costs 15 minutes.
+
+So the run is split:
+
+| Step | Time | What it proves |
+|---|---|---|
+| **Translation** | ~13 min (22 if escalated) | the pack is built and is not obviously broken |
+| **Verification** | ~15 min | the pack actually holds up |
+| **Install** | instant | the pack is promoted and the old one kept as rollback |
+
+Verification runs immediately after, unattended, and the pack is *provisional* until it passes. If you want to watch one thing, watch translation; verification is a progress bar over two needle sweeps and a 20-step agentic trace.
+
+## Knobs
+
+| Mode | Cal tokens | Translation | Escalation if gate fails | Expected KLD |
+|---|---|---|---|---|
+| slim | 500K | ~8 min | +8 min | 0.050 |
+| **default** | **1M** | **~13 min** | **+9:30** | **0.045–0.055** |
+| max | 4M | ~40 min | +30 min | 0.036 |
+| recert | inherited | ~8 min | — | unchanged |
+
+`recert` = repack + autotune + gate, no training. Run it after any CPU, driver, or kernel change; it re-proves the pack against the machine without redoing the work.
+
+## Progress, live
+
+One screen, updated in place: stage, block counter, elapsed, ETA, and the running KLD after stage 2 (PTQ) and, if escalated, after E1 (QAT) and E2 (scale refit). Those numbers are the only ones worth watching — they tell you within ten minutes whether the run is going to pass.
+
+Abort conditions:
+
+- If escalated to E1 (QAT), KLD after E1 is not meaningfully better than after stage 2 (PTQ) → the rotation, group size, or STE learning rate is wrong; stop and report.
+- Free RAM drops below the L0 threshold mid-run → stop before swap is touched.
+- GPU clocks fall below 80% of sustained for more than 2 minutes → warn, continue, extend ETA.
+
+## Safety
+
+- **Never overwrite the live pack.** Write `quarry.qpk.new`, fsync, verify checksums, atomic rename.
+- **Never install a failing pack.** The gate is an `if`.
+- **Resumable.** Per-block checkpoint markers; a crash at block 27 resumes at 27.
+- **Reproducible.** Seed, corpus hash, and pinned bit table all in the pack header (device-neutral; hardware fingerprint and autotune live in `<pack>.qprof`). Same inputs → byte-identical pack.
+
+## Disk
+
+| Item | Size |
+|---|---|
+| BF16 teacher | 113 GB |
+| Two activation buffers | 2 GB |
+| New pack | 16.1 GB |
+| Previous pack (rollback) | 16.1 GB |
+| **Peak** | **~148 GB** |
+
+~241 GB free is enough for one rollback pack. The second-oldest is deleted after a successful install.
+
+## What can still blow the budget
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| Thermal throttle on the 3070 Ti | +20–30% on stages 2, E1, E2 | log clocks in preflight, warn first |
+| DDR5 at 4800 instead of 6000 | +18% on stages 2, 4, 5 | preflight triad test |
+| Expert group of 64 too large | OOM on E1 (QAT) | auto-shrink to 32, +8% time |
+| Teacher on a slow external disk | +40 min | refuse to start unless local NVMe |
+| Browser holding 2.5+ GB VRAM | OOM on E1 (QAT) | preflight reserves; ask you to close it |
+| Swap already in use | everything | abort at preflight with the tier table |
+
+
+# 07 — Runtime throughput
+
+Target: **30–50 tokens/second at 1M context.** With the VRAM expert cache working (`12`), the design point is higher — but the cache's hit rate is an assumption until the replay harness measures it, so this document gives the whole curve, not one number.
+
+**Measured night of 2026-12-08/09** (RTX 3070 Ti 8 GB + Ryzen 9700X + 30 GB DDR5, median of 3): short-context decode chat **84-88 tok/s**, code **82-85**, prose **91-97**; agentic coding runs median **62-64 tok/s**; prefill **~2,600 tok/s at 8K**. Earlier (**2026-12-06**, short context, bitplane experts): decode best **30.9 tok/s**; on the loaded desktop 10–29 with the experts copied into anonymous RAM, 4–8 file-mapped (expert pages dropped and faulted back); GPU kernels ~13 ms a token (`ZINC_GPU_PROF=1`); prefill **65 tok/s** at 1,275 tokens. Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token, was ~330); attention core, PLE and routed experts run on the CPU. Experts are DRAM-bound. Everything below is the pre-code model.
+
+**Status 2026-12-09:** the figures above are the latest real-model timings (superseding the 2026-12-07 note). Built since, measured only in benchmarks: the VRAM expert cache, a small split dispatch (3–4 experts a layer here, 14–22% of expert uses, no speedup above the noise, `21`); MTP drafting, opt-in (`--mtp FILE`, depth `--spec N`), greedy output identical to plain decoding, acceptance and speed unmeasured; prefill pieces: batched CPU expert GEMM (`zn bench experts`: 1.75–1.8x at 8 threads), tiled int8 GPU GEMM (4–9x a matrix, `zn bench gpu`), chunk-parallel GDN (512 tokens x 32 heads 1.28 -> 0.60 ms), tiled prefill indexer (127 -> 6.85 ms a 512-token chunk at 8192 groups). The GPU GEMM, GDN and indexer changes have switches back to the old path (`ZINC_NO_GEMM`, `ZINC_GDN_SEQ`, `ZINC_IDX_SEQ`, `16` §0).
+
+## The split
+
+Per layer, the router's 8 experts are partitioned by where they live:
+
+- **hits** are resident in the 2.2 GB VRAM expert cache → one batched grouped GEMM on the GPU
+- **misses** stream from the 16.1 GB pack in host DRAM → the CPU's bitplane GEMV
+
+Both depend only on the router output, so they run **concurrently**. The critical path is `max(GPU hits, CPU misses)`, not the sum. This is the one overlap their measurements endorse (coarse, layer-granular, not per-expert).
+
+## The per-token bill at 1M, 55% cache hit
+
+*Estimate. The cache built (2026-12-06) holds 3–4 experts a layer here, not 40; no 1M run.*
+
+| Work | Where | Bytes | Time |
+|---|---|---|---|
+| 144 expert misses | CPU → DDR5 @70 GB/s | 199 MB | **2.84 ms** |
+| 176 expert hits | GPU → VRAM @608 GB/s | 243 MB | 0.40 ms (hidden) |
+| CPU↔GPU handoff | PCIe | 40 × 4 KB | 0.50 ms |
+| Thread barriers | — | 40 × 2 | 0.30 ms |
+| Trunk, `lm_head`, indexer, attention | GPU resident | 1.40 GB | 2.36 ms |
+| MTP, amortised (1.3×) | GPU | 1.0 GB | 1.26 ms |
+| **Serial total** | | | **7.26 ms → 138 tok/s floor** |
+| **Realistic ×0.55** | | | **76 tok/s** |
+
+## The curve
+
+| VRAM cache hit rate | CPU misses | Critical path | Floor | Realistic |
+|---|---|---|---|---|
+| 0% (cache off) | 320 | 10.72 ms | 93 tok/s | **51** |
+| 40% | 192 | 8.21 ms | 122 | **67** |
+| **55% (design point)** | **144** | **7.26 ms** | **138** | **76** |
+| 70% | 96 | 6.31 ms | 158 | **87** |
+
+The 55% is not invented: their real 128-token trace measured **45–50%** with a **1 GiB** cache at 4.5 bits, holding 6% of the expert pool. Ours is 2.2 GB at 3.5 bits, holding ~16% of the pool, on a longer session. It should be better; it has not been measured on Qwen4 yet.
+
+At 32K context the indexer and attention shrink to nothing: **~7.0 ms → 78 tok/s realistic.**
+
+## Where the time goes, and what it means
+
+At 55% hit the CPU still owns the critical path (2.84 of 7.26 ms). The GPU is idle almost half the time. That is the correct shape for this machine: DRAM is the scarce resource, VRAM is a cache, and PCIe is only used for misses and handoffs.
+
+The remaining big lever is not a kernel — it is **raising the hit rate**. Every 10 points of hit rate is ~0.6 ms, which is more than all the transfer work in `11` combined.
+
+Ways to raise it, in order of evidence:
+
+1. **Longer sessions** — locality is temporal; the cache warms.
+2. **Warm-start from the previous session's trace** (2.2 GB over PCIe = 88 ms at boot).
+3. **A larger cache** — the only knob that costs something else (MTP at 3 bits frees 0.25 GB; the desktop is using 2.0).
+4. **Admission policy** — LRU, per their measurement (36% fewer bytes than LFU).
+
+## Prefill
+
+*Estimate. Built: 512-token chunks, trunk batched on the GPU, GDN recurrence on the GPU, experts on the CPU; 65 tok/s at 1,275 tokens. Newer than that run and not yet timed on the real model: the tiled int8 GEMM, chunk-parallel GDN, batched CPU expert GEMM and the tiled indexer (status above). No 1M run.*
+
+| Quantity | Value |
+|---|---|
+| Active parameters per token | ~2.2B routed+trunk, up to 3.8B per the release material |
+| Compute for 1M tokens | 4.4–7.6 PFLOP |
+| At 20–25 TFLOPS | 176–380 s |
+| Weight traffic (64 passes × 16.1 GB) | 1.0 TB → 41 s, overlapped |
+| **Time to first token at 1M** | **4–6 minutes** |
+| At 256K | ~60 s |
+| At 32K | ~8 s |
+| At 4K | < 1 s |
+
+The range is honest: the active-parameter count in the release material includes four residual streams and the PLE lookup, which do not all scale with tokens. Measure it before promising 3 minutes.
+
+**Prefill bypasses the expert cache** — a 16K chunk touches every expert, so residency is irrelevant and dedup is automatic (each expert read once, reused by ~570 rows).
+
+## The floor
+
+With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s is the hard ceiling**. The cache breaks that ceiling by serving part of the traffic from VRAM, which is why hit rate — not kernel quality — is the variable worth optimising.
+
+## MTP drafts (2026-12-07)
+
+A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM (the experts file's tiles) while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; taken once rounds draft, given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
+
+| | a draft | a feed (cut back + entry) |
+|---|---|---|
+| before: 4-bit experts on the CPU, full lm_head | 1.71-3.02 ms | 0.85-1.66 ms |
+| 32K vocabulary, 4-bit experts on the CPU | 0.66-0.76 ms | 0.56-0.69 ms |
+| 32K vocabulary, experts in VRAM | 0.58-0.69 ms (1.20 in one loaded run) | 0.47-0.76 ms |
+
+The vocabulary saves ~1.0 ms a draft (the int8 lm_head's 0.5 GB read). Once it is small, the CPU's 8 experts cost ~0.27 ms and VRAM saves one round trip and ~0.1 ms: worth its 0.39 GiB only when VRAM is spare, hence the measured hold.
+
+Modelled tok/s (spec_cost, constant acceptance p, best depth; plain step 18.9 ms at 8 GB, 14.4 ms at 16 GB from 70% expert uses in VRAM, same trunk):
+
+| p | 8 GB before | 8 GB after | 16 GB before | 16 GB after |
+|---|---|---|---|---|
+| 0.60 | 58 | 63 | 77 | 89 |
+| 0.75 | 67 | 75 | 89 | 107 |
+| 0.90 | 86 | 103 | 114 | 148 |
+
+Plain: 53 and 70. Real chained acceptance falls with depth, so these are upper bounds.
+
+### Real model, 8 GB (2026-12-08, measured)
+
+The runner's 3070 Ti (5.5-5.7 GiB free, bf16 trunk, no expert cache), the untuned head, load ~8 from other jobs. The plan used to give the mirror all the room after the trunk, so the head drafted on the host; it now comes before the mirror (`placement.zig`; the mirror fell from ~33K to 23-30K tokens).
+
+| `zn mtp-accept`, tools/gate/code.txt, 2000 tokens | before (host) | after (its own device step) |
+|---|---|---|
+| a draft, cut backs included | 9.12 ms | 0.65 ms (host norms 0.03, routed experts on the CPU 0.24, GPU calls 0.35; 2 trips) |
+| accepted, drafts 1..8 given the ones before | 78.4 / 79.8 / 80.2 / 81.8 % | 78.5 / 79.8 / 80.3 / 81.8 / 79.9 / 79.3 / 77.3 / 76.9 % |
+| tokens a round at depth 1 / 2 / 4 / 6 / 8 | | 1.79 / 2.41 / 3.33 / 3.92 / 4.27 |
+
+`zn gen --user "Write a Python LRU cache with tests" --max-tokens 400`, tok/s, three runs interleaved in one hold of the lock (median, runs):
+
+| | measured | modelled (spec_cost with the runs' round times, p = 0.8) |
+|---|---|---|
+| plain (`--spec 0`) | 47.6 (46.9, 47.6, 49.1) | 48.5 |
+| prompt lookup (default) | 47.6 (46.0, 47.6, 48.9) | |
+| lookup + token recycling | 46.8 (46.4, 47.1; a third run planned the tiered trunk) | |
+| MTP, adaptive depth up to 4 | 49.0 (48.5, 49.5; warm-up run 51.1; a third, discarded: the first tiered-trunk run, writing that trunk's cache as it went, 89 ms of host time a round: 19.3) | 55 at depth 2-3 |
+| MTP, up to 6 | 50.0 (49.8, 50.0, 51.0) | |
+| MTP + lookup branch (`ZINC_SPEC_TREE=1`) | 49.1 (44.4, 49.7, 49.1) | |
+
+A head entry costs 0.7-0.8 ms in gen (1.0-2.2 ms of head a round, drafts and the accepted tokens' feeds). What bounds MTP here is verify: a round of 1 / 2 / 3 / 4 / 5 rows took ~21 / 35 / 42 / 49 / 55 ms. The second row costs ~15 ms where each later one costs ~6: all experts are on the CPU (a 2.6-row round read 596 distinct CPU experts against a step's 320, 16.4 ms of them) and the round's GPU calls took 15.4 ms against the step's ~9. The adaptive depth (and spec_pick's cuts) verified drafts on only 34-69% of rounds (1.4-1.9 tokens a round against mtp-accept's 3.3 at depth 4; chat replies accept less than code). On the reply itself (`mtp-accept --text` the gen output, 400 positions) the head accepts 69.0 / 64.9 / 62.6 / 58.0 / 53.9 % at drafts 1..5 (1.69 / 2.14 / 2.42 / 2.58 tokens a round at depth 1..4), against code's ~80.
+
+Fixed depths against the adaptive one (`ZINC_SPEC_FIXED=1 --spec k`, the bf16 trunk pinned, two runs each, interleaved in one hold; load ~8):
+
+| | tok/s | tokens a round |
+|---|---|---|
+| plain | 41.9, 49.6 | 1 |
+| fixed depth 1 | 49.6, 54.0 | 1.81 |
+| fixed depth 2 | 56.2, 60.1 | 2.45 |
+| fixed depth 3 | 54.5, 56.4 | 2.75 |
+| fixed depth 4 | 52.9, 53.6 | 3.07 |
+| adaptive up to 4 | 54.2, 54.9 | 1.54, 1.80 |
+| adaptive, no expert-cost pick (`ZINC_SPEC_EVICT=0`) | 53.6, 56.8 | 1.93, 1.88 |
+
+Where a verify round's time goes (ms a round, from the fixed runs' second repeat; plain from its own run, 400 tokens):
+
+| rows | wall | routed experts (CPU) | distinct CPU experts | in GPU calls | rest |
+|---|---|---|---|---|---|
+| 1 (plain step) | 20.2 | 8.3 | 320 | 10.5 | ~1.5 |
+| 2 | 31.5 | 14.1 | 505 | 14.0 | 3.4 |
+| 3 | 37.1 | 17.7 | 660 | 15.7 | 3.8 |
+| 5 | 51.1 | 25.1 | 925 | 21.2 | 4.8 |
+
+A CPU expert costs ~0.027 ms and consecutive tokens share few (8 n^0.66 a layer, not spec_cost's n^0.6), so every row adds ~5-6 ms of experts; the round path also costs ~3.5 ms more GPU time and ~2 ms more host time than the device step at its second row. With no VRAM left for an expert cache at 8 GB, that is the bound on speculation here.
+
+gen's verify cost table (one run, adaptive MTP, context under 4K) against spec_cost's bench-rig shape: 1 / 2 / 3 / 4 rows 21.9 / 32.0 / 40.3 / 52.1 ms measured, 18.9 / 24.1 / 28.6 / 32.7 modelled; 0.023 ms a CPU expert (fit). The shape assumes 20% of expert uses from VRAM and more overlap than this card sees. With the head's 32K lm_head rows now counted (MTP 0.21 GiB) and the bf16 trunk pinned, 5.3 GiB free left the main mirror 5K tokens: on this card the head comes at the cost of the mirror past a few thousand tokens of context.
+
+Depth 2 is best, and the adaptive depth leaves ~5-10% of it. Likely (not shown): it starts every position at p = 0.5, and with a second row costing ~11-15 ms a deeper position only pays above ~0.55-0.6, so it stays shallow and learns deeper positions from one probe in 8 rounds; the `ZINC_SPEC_EVICT=0` runs do not separate Depth from spec_pick. `ZINC_SPEC_PRIOR=1` starts it at the chat reply's rates (`spec.mtp_prior`); not yet measured.
+
+Not measured yet: the head before the mirror at long context (past the smaller mirror, attention layers go to the CPU: 37 against 50 tok/s at 8K in placement.zig's note, more than MTP gains here), the head's own mirror cap past a few hundred tokens, the low-rank head (`ZINC_MTP_LOWRANK`) and the runner-up branch (`ZINC_SPEC_SIBLING`) on the real model.
+
+Greedy outputs of every speculative mode, prompt lookup included, part from plain decoding's within the first ~50 tokens at near ties (batched verify rounds logits differently, docs/16); plain runs match each other, and so do two runs at the same fixed depth. Free VRAM drifts by ~0.5 GiB with other GPU users and the plan then picks the tiered trunk; later runs pin `ZINC_GPU_WEIGHTS=bf16`.
+
+### Measurement run (from the repo root; needs the box to itself, ~1.5 h, times estimated)
+
+```
+S=/home/brook/data/zinc-scratch/mtp; M=~/.zinc/models; mkdir -p $S
+zn calib-gen --model $M/raw --out $S/chat.txt --tokens 30000            # ~20 min: chat and tool turns
+zn mtp-accept --model $M/raw --mtp $M/mtp.safetensors --text tools/gate/code.txt --tokens 2000
+#   (also prose, math, tools) -> "draft 1: NN% ... tokens a round at depth k", "head: X ms a draft"
+zn mtp-tune --model $M/raw --mtp $M/mtp.safetensors --out $M/mtp-tuned.safetensors \
+  --data $S/mtp.data --text $S/chat.txt --text ~/.zinc/calib.txt --text evals/coding/humaneval.jsonl \
+  --text evals/math/gsm8k.jsonl --text src/cli/perf_long.txt --minutes 35
+#   collection: ~16.5 KB a position into $S (a rerun resumes); "draft vocabulary ... covers NN%";
+#   "acceptance before ... draft 1..4"; "step N: ... held-out top-1 NN% (best)"; early stop;
+#   "acceptance after ..." (expect draft 1 up); writes mtp-tuned.safetensors and .vocab
+zn mtp-accept --model $M/raw --mtp $M/mtp-tuned.safetensors --text tools/gate/code.txt --tokens 2000
+zn gen --model $M/raw --mtp $M/mtp-tuned.safetensors --user "Write a Python LRU cache" --max-tokens 400
+zn gen --model $M/raw --spec 0 --user "Write a Python LRU cache" --max-tokens 400   # plain
+#   gen prints "depth: draft 1..4 accepted ..., X ms a draft" and tok/s
+```
+
+The gate texts are held out of the training text (calib-gen skips seeds that quote them); every 20th collected window is held out for early stopping. Training is CPU only: the 32K lm_head takes ~0.7 s of a 512-position step (ZINC_TIME_LM=1), so ~1 s a step, 1500 steps at most ~25 min (early stopping usually sooner). A changed text needs a new --data (a mismatching file is refused).
+
+## What is worth doing later
+
+| Optimisation | Gain | Cost |
+|---|---|---|
+| Raise hit rate 55% → 70% | +11 tok/s | more VRAM, warmer sessions |
+| Zero-copy host ring (`11`) | −0.40 ms | one day |
+| Batched expert GEMV on the CPU misses | −0.45 ms | kernel rewrite *(built for prefill only, 2026-12-07; decode splits each expert's rows in 2 tasks)* |
+| CUDA graph replay | −0.25 ms | param updates per token *(built: one graph per run of launches between copies)* |
+
+Explicitly not on the list: cross-layer prefetch (7% accuracy, +56% traffic — `12` R1), trace-shaped file layout (loses 16% at 4K — `12` R2), fine-grained expert pipelining (slower and changes output — `12` R3).
+
+## What we do not claim
+
+~~No kernel exists.~~ Kernels exist and decode is measured (above). The hit rate is borrowed from a different model on a different machine. The bandwidths are spec sheets. Preflight and the replay harness exist to replace all three with measurements before any of these numbers is a promise.
+
+
+# 08 — Kernels and native codegen
+
+**Built (2026-12-06):** CPU kernels: BP3 and BP2 in hand-written Zen 5 assembly (`src/cpu/*_zen5.S`, used in release) with C AVX-512 fallbacks, Q4 in C intrinsics (`gemv_q4_avx512.c`); scalar oracles in `src/oracle/`, bit-exact. BP3/Q4 run at 176–189 GMAC/s/core in L2 (`zn bench`; estimate was 230–300), DRAM-bound in decode. int8 VNNI activations measured no gain (`21`). GPU: CUDA C built to PTX (`src/gpu/matvec.cu`), bf16/int8 matvecs and batched multiplies plus trunk kernels for GDN and hyper-connections. Decode kernels: int8 x int8 (dp4a) matvecs; a one-pass GDN head with the state in registers (`k_gdn_head1`, 50 -> 14 us); norm, low-rank act, stream mix and silu-mul fused with the int8 quantization of their output. Routed experts run on the GPU only from the VRAM expert cache (`xcache.zig`: the file's tiles, bit for bit the CPU's, `xexact.cuh`). About 12 ms of GPU kernels a token, measured with `ZINC_GPU_PROF=1`; the medium int8 shapes (512x2048 at 67 GB/s on the block kernel) were the next target (tried 2026-12-07, no gain; below). No autotune, no `gemm_bp3`, `attention_kv4`, `indexer_scan2` or `lm_head_q6`.
+
+**Status 2026-12-07:** added since. CPU: batched BP3/Q4 kernels for prefill (`src/cpu/gemm_bpx_avx512.c`, AVX-512 VNNI/GFNI): each 8x128 tile decoded once for up to 64 tokens, bit-identical to the per-token kernels; `zn bench experts` prefill phase 1.75–1.8x faster at 8 threads. Decode splits each expert's rows in 2 pool tasks (`ZINC_EXPERT_PARTS`). GPU: a tiled int8 x int8 GEMM for prefill (`mm_q8q8`, 4–9x a matrix in `zn bench gpu`; `ZINC_NO_GEMM=1` reverts); chunk-parallel GDN for prefill in WY form (`k_gdn_prep`, `k_gdn_state`, `k_gdn_out`; within 1.6e-5 of the sequential kernel; 512 tokens x 32 heads 1.28 -> 0.60 ms; `ZINC_GDN_SEQ=1` reverts); matrices that read the same input uploaded and run as one launch (`ZINC_NO_GROUP=1` reverts); the MoE output and inject in one kernel (`k_moe_out`); the expert-cache kernels (`k_xc_*`). The medium shapes were tried (warp kernel, 2 or 4 rows a warp) and gave nothing: the 512x2048 time was launch latency (`21`). No GPU attention: the indexer and attention core stay on the CPU (`09` item 2); the prefill indexer is now tiled per chunk (`05`). Microbenchmarks only; the real model has not been timed since.
+
+## The build
+
+```
+zig build -Dcpu=native -Doptimize=ReleaseFast   # built: zig build --release=fast (native is Zig's default target)
+```
+
+`-Dcpu=native` is correct here *because the binary never leaves this machine*. That is the entire reason we own the format. It exposes the full Zen 5 feature set:
+
+| Feature | Use |
+|---|---|
+| AVX-512 F/BW/DQ/VL | 512-bit integer and float lanes, mask registers |
+| **VNNI** (`vpdpbusd`) | int8 dot products — the bitplane inner loop |
+| **VBMI/VBMI2** | `vpermt2w` — 128-entry table lookup in one instruction |
+| BITALG / VPOPCNTDQ | bitplane packing, popcount-based sign handling |
+| BF16 / F16C | router exact path, fp16 scale conversion (`vcvtph2ps`); note Zen 5 lacks AVX-512 FP16 |
+| IFMA | not used (no big-integer work) |
+
+One caveat that matters for the gate: **do not enable FP reassociation** on the verification path. `ReleaseFast` is fine for kernels, but the KLD gate must see the same arithmetic every run or the numbers are not comparable across installs. Fast-math stays off in anything that feeds a checksum or a metric.
+
+## Zig vs C vs assembly
+
+| Layer | Language | Why |
+|---|---|---|
+| Control plane: pack loader, scheduler, thread pool, CLI, progress UI | **Zig** | Comptime, no hidden allocation, easy FFI both ways |
+| Kernel codegen: one specialised function per (level count × group size × tile) | **Zig comptime** | The kernel is generated at build time, not dispatched at runtime |
+| CUDA glue, GPU dequant + MMA, memory pinning | **C** | CUDA is C; pretending otherwise costs a week |
+| Scalar reference for every kernel | **C** | Must be trivially auditable and bit-exact |
+| Inner loops that measurement proves are hot: `gemv_bp3`, FWHT | **Assembly** | Only after the C/Zig version is measured and the gap is real |
+
+Rule: **no hand-written assembly ships without a scalar oracle that it matches bit-for-bit** on random, all-zero, all-max, and subnormal inputs. Assembly is a liability with a short half-life; it earns its place with a measurement, not an opinion.
+
+## Kernel inventory
+
+*Plan; see the status above for what exists.*
+
+| Kernel | Shape | Path | Target |
+|---|---|---|---|
+| `gemv_bp3` | 2048×512, 3 bitplanes | CPU decode | ~230 G-MAC/s/core |
+| `gemv_bp3_batch` | 8 experts of one layer as one contiguous 11 MB stream | CPU decode | +5–8% over 8 separate calls |
+| `gemv_bp2` | same, 2 planes (4 levels, cold experts) | CPU decode | ~330 G-MAC/s/core |
+| `gemv_q4` | 512×2048 nibble (`down_proj`) | CPU decode | ~300 G-MAC/s/core |
+| `gemv_q6` | trunk projections | CPU fallback | ~250 G-MAC/s/core |
+| `gemm_bp3` | prefill, bitplane→fp16 in-register→MMA | GPU | ~25 TFLOPS |
+| `attention_kv4` | 2 KV heads × 256, sparse block gather | GPU | — |
+| `indexer_scan2` | 262K 4-token blocks × 128 at 2 bits (80 MB) | GPU | 0.13 ms |
+| `router_exact` | 2048×256 bf16 | GPU | — |
+| `lm_head_q6` | 248320×2048 at 6 bits | GPU | 0.63 ms |
+| `fwht2048` | install-time rotation | CPU | — |
+
+## The `gemv_bp3` inner loop
+
+For one expert projection, one token:
+
+```
+acc = 0
+for g in groups of 128:                      # 4 groups per 512-wide row
+    p0, p1, p2 = load 3 bitplanes (48 B total)
+    t = dpbusd(a, p0) + 2*dpbusd(a, p1) + 4*dpbusd(a, p2)
+    acc += scale[g] * (t + offset[g] * sum_a[g])
+```
+
+Three `vpdpbusd` per 64 weights (128 weights = 48 B across 3 planes), no table, no dequantization, no branch. `sum_a` is computed once per token per group and reused across all 320 routed experts — that is the trick that makes the offset term free.
+
+**Latency hiding.** A single expert row is 1.18 MB at 3 bits; there is zero reuse. So the loop is a pure streaming problem: 4 experts in flight per thread, software prefetch 8 lines ahead, non-temporal hints because the data will not be touched again this token.
+
+**Thread plan.** Per layer there are at most 8 routed experts (320 across 40 layers, 40 per thread total), all uniform in shape; each of the 8 threads takes 1 expert (or partitions output rows across the misses when some experts hit in VRAM). Static assignment is correct here; dynamic stealing adds more sync than it saves.
+
+**Why not tensor cores on CPU.** AMX is not present on this chip. 512-bit VNNI is the ceiling. Note the honest number: bitplane needs *three* `vpdpbusd` per 64 weights, so it runs at roughly a third of dense int8 throughput (~230 vs ~700 G-MAC/s/core). That is irrelevant here because decode needs 0.55 ms of compute against 6.3 ms of memory time — the kernel is 11× faster than the bus it feeds. Do not spend a week optimising it.
+
+## GPU path
+
+*Not built: experts stay on the CPU in prefill too (`10` C36), now through the batched CPU kernels. The only routed-expert GPU code is the VRAM expert cache (the file's tiles).*
+
+Prefill and GPU-cached experts read the **exact same packed bitplane bytes** as the CPU path (`03-quantization-format.md`, `10` C25). Three 1-bit planes per 128 weights = 48 bytes = exact 3.000 bpw, so PCIe traffic is identical to bundled 3-bit, and warp lanes unpack bits directly in registers (`(p0 >> lane) & 1`) with no unaligned cross-byte shifts:
+
+```
+load 3 packed bitplanes (48 B / 128 w) → extract bits to fp16 lanes → mma.sync fp16 → accumulate
+```
+
+At 16K-token chunks the weights are read once per chunk and reused across 16K tokens, which is why the chunk size (not the kernel) dominates prefill performance.
+
+## Autotune
+
+*Not built.*
+
+At install time, after repack, run every CPU kernel over 12 candidate tile shapes and pick the best per (kernel, shape) pair. Store the result as a 40-byte table in a per-machine sidecar next to the pack, **not** inside it — the pack stays device-neutral (`13`, D22).
+
+This is **not** runtime dispatch — it is a one-time measurement that becomes part of the artifact. The binary stays a single specialised path, which is the whole point of per-machine translation. Dispatch cost: zero. Future-proofing: re-run `recert` after any CPU or driver change.
+
+## Correctness
+
+1. Every kernel has a scalar C oracle in the same repo.
+2. A CI target compiles both, runs them over random + adversarial inputs, and diffs bit-exactly.
+3. The pack carries per-tensor checksums; a kernel that reads past its tensor fails the load, not the gate.
+4. Any kernel whose measured throughput is within 5% of the C oracle is deleted and the C version is kept. Assembly that is not faster is just harder to fix.
+
+
+# 09 — Open questions
+
+Things that are decided enough to build on are in `01-decisions.md`. Updated **2026-12-06** against the built engine, and again **2026-12-07** (gate, MTP drafting, image input, NVFP4 and paged KV; `22` has the item-by-item audit status): answered questions are closed with the answer, the rest are ordered by how much they change the build. Real-model runs paused on 2026-12-07; everything added that day is tested on the tiny model or in benchmarks only.
+
+## Open
+
+1. **Memlock limit.** *2026-12-07: optional now. Without it, serve and chat use a cgroup floor (memory.min/low on zn's own cgroup, or a `systemd-run --user --scope` they re-run in; `src/sys/resid.zig`) where every slice above grants one, else the copy (file + 2 GB within available RAM plus min(SwapFree, MemTotal/8)). A stock systemd desktop grants none (user.slice, user-UID.slice and user@UID.service have MemoryMin=0, root-owned), so there it is the copy, which can be swapped under extreme pressure. The floor mechanism itself is tested (`src/sys/resid_test.zig`: 24% of a 256 MB file resident without, 100% with).* 2026-12-06: when the lock fails the experts are copied into anonymous memory (`load.zig` toRam): 6.4 s at startup, decode 10-29 tok/s instead of 4-8 on the loaded desktop. A run with the lock held is still to measure.* Earlier note: Experts are locked as they load (`mlock2 MLOCK_ONFAULT`, `src/cli/load.zig`), but the default memlock limit is far below the 12.97 GiB file, so the lock fails and decode swings 12–31 tok/s with page faults under memory pressure. Needs `memlock unlimited` in limits.conf (this session: `ulimit -l` 8192 KiB) and a measurement with the lock held.
+
+2. **Attention and PLE on the GPU.** *2026-12-09: the PLE core runs on the GPU in branch ple-gpu (k_ple_core, matches the CPU core to 2.7e-6 over 12 tokens); not yet wired into decode.* *2026-12-07, deprioritized: the CPU attention core costs ~1 ms a token and the indexer budget bounds it at long context (heads run in parallel past 256 tokens); a port would save ~1.5 ms and 10 round trips but needs the KV cache mirrored in VRAM through snapshots, the disk cache and prompt reuse. PLE now makes one round trip.* Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token), but the attention core and the PLE layer still run on the CPU around their own copies. Moving them is the next cut in round trips; unmeasured how much it buys while routed experts dominate.
+
+3. **MTP from the base model's head.** *2026-12-09: on the story prompt MTP drafting was slower than plain decoding (27.4 vs 42.5 tok/s) and DFlash2 was too (31 vs 36 tok/s, debug build): verify rounds cost more than they save. Seppia's DFlash2 on the same card: 1.35 tokens a round, 164 tok/s vs ZInC's 123.* *2026-12-07, latest: drafting is built, opt-in (`gen`/`serve --mtp FILE`, depth `--spec N`, default 2). Greedy output is identical to plain decoding (3 prompts x depths 1-4, with stops and limits). The head runs on the CPU. Acceptance and speed wait for a model session.* *2026-12-07: `zn pull --mtp` fetches only its 31 tensors (1.72 GB of the 9.75 GB of shards holding them) into `~/.zinc/models/mtp.safetensors`, and the wizard offers it; not run yet. Drafting with it in `serve` waits for `zn mtp-accept`: the drafter fits `spec.Drafter`, but it must be fed the main model's hidden state of every accepted position, and lookup drafts already lost (verify reads k tokens of CPU experts).* *2026-12-07, later: the head now sees the prompt. Both prefill paths hand each chunk's final streams to the drafter (the GPU path reuses the download it already makes; no drafter, no copy), and the head takes the chunk in one batched pass (`Mtp.feedBatch`), so its cache covers positions 0..n-2 at the main model's positions instead of starting empty each reply. Prompt reuse keeps it: history extends keep the cache, a snapshot restore cuts it back to the drafter's mark at the last prompt's end, and a disk-cache hit (no streams for the loaded prefix) starts the head empty at the reused length. Tiny-model tests only; the acceptance gain and the prefill cost of the extra layer per chunk are unmeasured.* The OBLITERATED checkpoint has no MTP weights; the base `Qwen/Qwen4-35B-A3B` does. PR #9 (merged 2026-12-06) adds the MTP forward pass and `zn mtp-accept`. Open: acceptance rate with the base head on the edited trunk, and whether verify is cheap enough — lookup-draft speculation lost (10.8 -> 6.1 tok/s, `21`) because verify reads k tokens of CPU experts.
+
+4. **Long context on the real model.** Sparse attention past 2,048 tokens is checked on the tiny model only. `tools/needle.py` (`just needle`) exists; no real-model needle run yet. 1M context has not been attempted (BF16 KV is ~2 GB per 100K tokens). *2026-12-07: opt-in NVFP4 KV (`ZINC_KV=nvfp4`) cuts that to 592 of 2048 bytes a token and layer; KV rows are paged and shared between snapshots; the prefill indexer is tiled per chunk (`05`). None run on the real model.*
+
+5. **Calibration corpus.** `zn calib` works; which text it should see is still a choice (currently not the KL text). Owner's call on including private code.
+
+6. **Second GPU.** `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime; no kernels. Still: no card, no port.
+
+7. **Gate on real tasks or synthetic ones?** *2026-12-09: zn kld at 1024 tokens against BF16 refs, GPTQ experts + int8 trunk: KL prose 0.099, code 0.039, math 0.086 (prose and math over the 0.05 limit, from the experts). A 6-bit trunk adds +0.005 prose KL; 5-bit and 4-bit with round-to-nearest are unusable (0.35 / 1.22).* *2026-12-07: synthetic first. `zn gate` judges KL, top-1 and top-5 on held-out texts in `tools/gate/` (prose, code, tools, math; docs/04); by the `zn kld` figure (KL 0.108 against the 0.050 hard fail) the current experts fail it; the gate itself has not run on the real model. Real-task checks (needle, HumanEval+, the agentic trace) are not built.* Earlier note: no gate existed; the only end-to-end check is a Codex session fixing a planted bug.
+
+8. **Code-audit fixes not yet timed on the real model** (2026-12-07; real-model runs paused, all unit-tested). Decode: the pool waits for tasks rather than all workers; each expert's rows in 2 tasks (`ZINC_EXPERT_PARTS=1` reverts; `zn bench experts`: 2 beat 1 and 4, and the quiet run reached 56 GB/s, 7.8 ms of experts a token); matrices sharing an input uploaded and run as one (`ZINC_NO_GROUP=1`), ~240 launches a token fewer; the MoE output and inject in one kernel; page-locked handoff buffers; expert-cache fills capped at 2 a token; inject activation and the q/k norms folded into other kernels; PLE's two matvecs in one trip. Prefill: GDN state resident for the whole prefill; the tiled int8 GEMM (`ZINC_NO_GEMM=1` reverts; 4-9x per matrix in `zn bench gpu`), which also moves prefill to int8 activations, so KL needs checking. Sampler: top_p without top_k no longer sorts the vocabulary. Measured with `zn bench gpu` and dropped: a warp kernel for 512x2048, multi-row warps, one-warp blocks for the mix (`21`). Open from the audits: with mlock the experts stay on 4 KB file pages (copy-and-lock instead?); a split-K GEMM for the few-row prefill shapes (256x8192 ~110-200 us at 32 tokens).
+
+9. **Image input (vision).** *2026-12-07, latest: built end to end, unit-tested. Wuffs v0.4 (vendored; stb_image until 2026-12-07) decodes PNG and JPEG; M-RoPE positions for image tokens; the encoder's embeddings replace the pad tokens; sessions take images and prompt reuse checks their hashes; `serve` takes image parts in all three APIs as base64 data (remote URLs are refused). `gen` takes no images. The disk cache skips states with images. Waiting: `zn vision-check` against transformers and a real-model run.* Earlier note: the checkpoint has a 27-layer vision tower; zinc refused images. Built (2026-12-07): the encoder (`vision.zig`, CPU, follows Qwen4MoeVisionModel) and the preprocessing (`image.zig`: smart_resize, antialiased bicubic, merge-block patches; capped at 2048x2048). Waiting: `zn vision-check` against `tools/golden/vision_ref.py` (~3.5 GB of RAM for a minute); decoding PNG/JPEG (vendor stb_image, MIT/public domain, or a std-only PNG decoder); the language-model side: M-RoPE positions for image tokens (3 position streams interleaved over the 32 rotary pairs, the position counter advancing by max(h, w) / 2 per image, so rope position and sequence index part), the image's embeddings in place of its pad tokens, prompt reuse keyed by image content, the chat template's vision tokens, and image parts in the three APIs.
+
+## Closed
+
+- **Which chat template is right?** The base model's (`Qwen/Qwen4-35B-A3B`), which `src/tok/chat.zig` follows and `src/testdata/chat_cases.json` checks byte for byte on 12 request shapes. The OBLITERATED edit is weight-only, so the format did not change. The `chat_template.jinja` shipped in the OBLITERATED folder is a simplified rewrite (no think handling, `{%-` strips the newlines after `<|im_end|>`) and must not be used. (Audit 2026-12-06.)
+
+- ~~**Free RAM on a normal day (was 0).**~~ 30 GB with a busy desktop runs the 12.97 GiB bitplane experts; the cost is page-fault swings, not refusal. See open item 1.
+- ~~**Name (was 2).**~~ `zn` (was `zinc`), project ZInC.
+- ~~**Domain LoRA (was 3).**~~ Out of scope.
+- ~~**VRAM expert-cache hit rate (was 3).**~~ *2026-12-09: with 3-bit gate_up rows in the cache (PR #35) and the planner's VRAM, 97% of expert uses on the story prompt were served from VRAM (32 layers fully resident, 8 cached); Seppia on the same card: 97.9%.* *Measured 2026-12-06 (`ZINC_ROUTE_HIST=1 zn kld`, 511 tokens of docs/04): the busiest 10% of a layer's experts take 53% of its routing choices, the busiest 25% take 81%, and 72 of 256 experts go unused. Locality within a request is high, so a cache of ~10-12% of experts should serve about half the expert work.* *Built (`xcache.zig`): with the VRAM this desktop leaves it holds 3-4 experts a layer and serves 14-22% of expert uses, no speedup above the noise (`21`).* Earlier note: Never measured on Qwen4 (`sched/expert_cache.zig` exists, unused). The 50–60% estimate is still borrowed from TurboQwenFare. Moot while the desktop holds ~2.7–3.3 GB of VRAM and the per-token trunk already needs int8 to fit (`21`); measure the router histogram before building anything.
+- ~~**MTP at 4 or 3 bits (was 4).**~~ Moot: no MTP weights in the checkpoint; the base model's head is used in BF16 from its own file. See open item 4.
+- ~~**5-level option (was 5).**~~ Not built. 2-bit (KL 0.394) and 2/3 mixed (0.312) measured too lossy; 3-bit gate_up is the floor.
+- ~~**Engram/PLE at 4 or 8 bits (was 6).**~~ Neither: the PLE rows are read in BF16 from the checkpoint mmap, `MADV_RANDOM` plus a row prefetch at step start (27 -> ~1 ms a token).
+- ~~**2.7 GB spare VRAM for experts (was 7).**~~ There is no spare: the desktop holds ~2.7–3.3 GB and the trunk goes in as int8 (KL 0.114 vs 0.110). See open item 3.
+- ~~**2-bit KV (was 8).**~~ KV is BF16 by default (20 KiB a token); 4-bit NVFP4 is opt-in (2026-12-07). No 2-bit.
+- ~~**Speculative depth (was 9).**~~ `--spec N` sets it. For `gen` and `serve`, indexed lookup defaults to 8 and MTP defaults to 2. Use `--spec 0` to disable speculation.
+- ~~**Display VRAM (was 10).**~~ Measured 3.31 GiB (2026-12-04), ~2.7 GB (2026-12-06).
+- ~~**Long-context vs short turns (was 11).**~~ Agent turns: prompt snapshots in memory and on disk (`~/.zinc/cache`) make each turn prefill only what is new.
+- ~~**Determinism (was 12).**~~ Speed first.
+
+## Known unknowns in the numbers
+
+- Measured night of 2026-12-08/09 (RTX 3070 Ti 8 GB + Ryzen 9700X + 30 GB DDR5, median of 3): short-context decode chat 84-88, code 82-85, prose 91-97 tok/s; agentic coding runs median 62-64 tok/s; prefill ~2,600 tok/s at 8K. (2026-12-06 then: decode best 30.9 tok/s, prefill 65 tok/s at 1,275 tokens; experts KL 0.108.) Still estimates: anything at long context, any GPU expert cache, DDR5 GB/s at 6000 MT/s.
+- ~~Expert-hit skew is still assumed, not measured.~~ Measured 2026-12-06: concentrated (open item 3). The cache hit rate at the planned size is still unmeasured; no VRAM for it here.
+
+
+# 10 — Corrections
+
+A record of what was wrong in the first draft of these documents, found on re-derivation. Kept because a design you cannot audit is a design you cannot trust, and because several of these changed decisions rather than just numbers.
+
+**Status 2026-12-07:** passes one to five correct the plan; the sixth (2026-12-06) records where the built engine differs, the seventh (2026-12-07) what was built since.
+
+## Material — changed a decision or a headline claim
+
+### C1. "The 8-level pack is smaller than uniform senary" — false
+
+The first draft claimed uniform 6-level experts would total 17.0 GB and that the mixed 8/6/4-bit pack at 16.1 GB was therefore both smaller and better.
+
+Arithmetic: 32.2B expert parameters × 2.667 bits / 8 = **10.74 GB**, not 14.36 GB. A uniform senary pack totals **13.4 GB** — it is 2.7 GB *smaller* than the mixed pack, not larger.
+
+The mixed pack is still the right choice, but for the opposite reason: it is 2.7 GB *bigger* and spends that on 4-bit `down_proj` and 3-bit hot experts. The KV compression (10.5 → 5.4 GB) is what pays for it. Corrected in `03-quantization-format.md`, `01-decisions.md` (D5), and `README.md`.
+
+### C2. Hot-expert VRAM cache — dud, removed
+
+The first draft reserved the 2.7 GB spare VRAM for a hot-expert cache worth "+15–20% decode".
+
+Arithmetic: 2 GB at 0.44 B/param holds ~1,440 experts; there are 10,240, spread as 256 per layer. The cache covers 36 of 256 per layer, i.e. 14% of expert calls under uniform routing — saving 0.9 ms while adding ~1.2 ms of CPU/GPU split dispatch. Net negative. Corrected in `02` and `07`; the spare VRAM is now explicitly headroom.
+
+### C3. The gate could not fit in the 30-minute run
+
+The first draft budgeted 3:08 for a gate that included needle tests at 256K and 1M. Prefilling 1M tokens takes ~3 minutes, and the test needs 5 repetitions — 15 minutes for that one line item.
+
+Fix: split into **translation (~25 min, fast gate only)** and **verification (~15 min, needle sweeps + agentic trace)**. The pack is provisional until verification passes. Corrected in `06` and `04`.
+
+## Material — wrong mechanism, right conclusion
+
+### C4. The teacher pass was described as a single streaming walk
+
+"Stream block *i*, train block *i*, discard" does not work: block *i*'s input is block *i−1*'s teacher output, so you would replay the teacher 39 times.
+
+Fix: chunk-major order (4 chunks × 250K tokens), walking all 40 blocks per chunk and training each student block immediately after its teacher block. Costs 452 GB of teacher reads (4 × 113 GB), not 113 GB. Corrected in `06`.
+
+### C5. Indexer size was 4× too large
+
+The first draft counted 1,280 indexer values per token. The indexer key is 128 dimensions per **4-token block**, so it is 10 layers × 128 / 4 = **320 values per token**, and at 2 bits that is 80 MB at 1M context, not 320 MB. The scan is 0.13 ms, not 0.53 ms. Corrected in `02`, `05`, `07`.
+
+### C6. Kernel throughput for the bitplane path
+
+The first draft claimed 700 G-MAC/s per core for a 3-bitplane GEMV. That figure is the *lookup-table* kernel's throughput from the Zen 5 microbenchmark, not the bitplane kernel's.
+
+Bitplane: three `vpdpbusd` per 64 weights, versus one for dense int8 → ~230 G-MAC/s per core. Still 11× faster than the memory bus needs, so the throughput conclusion is unchanged, but the number was wrong. Corrected in `07` and `08`.
+
+## Minor
+
+### C7. Sync accounting was 5× too pessimistic
+
+The first draft assumed 30 µs per CPU↔GPU handoff, 40 layers, 1.2 ms. With pinned memory and one batched 4 KB transfer the round trip is ~12 µs, so ~0.5 ms total. This *raised* the predicted throughput.
+
+### C8. Prefill compute was stated as 4.4 PFLOP and then timed at 25 TFLOPS inconsistently
+
+4.4 PFLOP at 20 TFLOPS is 220 s, at 25 it is 176 s. The doc now states a range rather than a single number — and C11 later widened it again to 4–6 minutes once the active-parameter count was corrected.
+
+### C9. Calibration default was 1.5M tokens but budgeted as if it were 1M
+
+At 20 TFLOPS effective (the realistic figure with three displays attached), 1.5M tokens puts the run at 33–36 minutes — over the promise. Default is now **1M tokens, 22–27 min**, with the caveat that a heavy desktop pushes GPU clocks down and the honest number is a range.
+
+## Second pass — after reading TurboQwenFare
+
+### C10. The GPU expert cache is back, and C2 was wrong
+
+C2 removed the VRAM expert cache using an arithmetic argument that assumed **uniform routing**: 2 GB holds 36 of 256 experts per layer, 14% of calls, not worth the dispatch.
+
+TurboQwenFare's real 128-token route trace measured a **45–50% hit rate from a 1 GiB cache** holding only 6% of the expert pool. Routing is strongly skewed by topic, and a coding session is a single topic. Redone at 2.2 GB / 15.6% of the pool, 50–60% is the defensible estimate, worth ~2.8 ms of the 6.3 ms expert path.
+
+Their Phase 20 measured GPU-resident experts at **0.96×** — no win — but that was Metal, where GPU and CPU share memory. On a discrete card the hit is served at 608 GB/s instead of 70 GB/s. The negative does not transfer.
+
+**Decision reversed.** C2 is retained above as the audit trail, and `01` D18 records the reversal.
+
+### C11. Prefill is 4–6 minutes, not 3–4
+
+The release material (via TQF's port plan) says **~3.8B active parameters** and **four residual streams**, not the 2.2B I had assumed. 1M tokens then costs 4.4–7.6 PFLOP rather than a flat 4.4, and at 20–25 TFLOPS that is 176–380 s. The doc now states the range instead of a point.
+
+### C12. QAT is no longer the default
+
+I had made block QAT the centrepiece: *"the stage that turns 3.55-bit into behaves-like-4.5-bit"*, 11 minutes, mandatory. That over-prescribed training.
+
+Mixed-precision PTQ alone reaches 6.90 PPL at **2.0 bpw** in the Q-Strata results. At 3.55 bpw with rotation, translation alone should land KLD 0.045–0.055 — which may well pass a 0.050 gate. QAT buys 20–30% of the remaining KL and costs half the engineering project.
+
+The default run is now **12–14 minutes and does not train**; QAT plus scale refit (9:30) runs only if the gate fails. The 30-minute promise holds in the worst case.
+
+### C13. Cross-layer prefetch removed from the optimisation list
+
+`07` listed "expert prefetch by router probability, +5–10%" as a phase-2 win. TurboQwenFare measured it at **7% accuracy** for layer-to-layer prediction and **+56% total traffic** at production capacity. Removed from `07` and `11`, recorded as rejected in `01` and `12`.
+
+## Third pass — backends, caching, and writing it down
+
+### C14. The trace record size did not match its own arithmetic
+
+`12` said "320 bytes per token (40 layers × 8 expert ids as u16)". 40 × 8 × 2 = **640**, not 320. The 320 figure is only correct with `u8` ids — which is also the right encoding, since 256 experts fit a byte exactly.
+
+Fixed to `u8` with a `flags.bit1` escape hatch for a future model with more than 256 experts per layer. The consequence is good: 500 MB holds 1.6M type-A tokens, not 800K. Specified byte-for-byte in `14`.
+
+### C15. `madvise(MADV_HUGEPAGE)` on the pack does nothing
+
+`12` proposed huge pages for the pack via `MAP_HUGETLB` *or* `madvise(MADV_HUGEPAGE)`. The second does not work: transparent huge pages back **anonymous** memory, not file-backed page cache. The advice would have been silently ignored and the 0.5 ms TLB win would never have appeared — a classic no-op optimisation that looks done.
+
+Fix: load the pack into anonymous memory and `MADV_COLLAPSE` it (3.2 s at startup). Two side benefits: the pack becomes un-evictable, which matters with 3.7 GiB spare, and the hardware prefetcher gets 2 MB runs. Corrected in `12` and specified in `17`.
+
+### C16. "Bit allocation from the trace" contradicted D4
+
+D4 allocates bits by measured KLD precisely because routing-frequency proxies were measured to make p99 KLD *worse* (0.44 → 0.49). A routing trace is a routing-frequency proxy. The idea as written would have undone a decision made on better evidence.
+
+Fix: the trace weights the **calibration set** and tunes **cache quota** — both of which are free of quality risk — while KLD still chooses the widths. Recorded in `12` and D20.
+
+### C17. Snapshot cost was 500× too high for every save after the first
+
+`12` and D19 describe a snapshot as 5.3 GB written and restored. That is true once per session. Attention is causa
+
+Question: what is the access code for the archive room, who keeps the blue key, and what pet does the person in Elmsbury keep?

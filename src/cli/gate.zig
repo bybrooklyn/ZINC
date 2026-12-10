@@ -11,13 +11,27 @@ pub const report = @import("gate_report.zig");
 
 const usage =
     \\usage: zn gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
-    \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N]
+    \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N] [--long]
     \\  Compares the model with each REFS/<set>.logits (from zn kld --save) and judges
     \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
+    \\  --long: like the flag says, long references (0-16K positions): wanted sets default to
+    \\  longprose/longneedle and every set is also judged per position bucket (0-1k, 1-4k,
+    \\  4-16k, 16k+) so loss that grows with context fails visibly. --long also reports
+    \\  buckets on short sets when combined with --thresholds naming them.
+    \\  A reference whose own perplexity on its text exceeds 100 (max_ref_ppl) is refused:
+    \\  it is stale or was not saved from the BF16 model over that text. Regenerate (docs/04).
     \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run.
     \\  --route-bias EPS: ZINC_ROUTE_BIAS for this run (compare eps against the gates).
     \\
 ;
+
+pub const long_sets = [_][]const u8{ "longprose", "longneedle" };
+
+fn textName(set: []const u8) []const u8 {
+    if (std.mem.eql(u8, set, "longprose")) return "long";
+    if (std.mem.eql(u8, set, "longneedle")) return "longneedle";
+    return set;
+}
 
 /// Compare the model with each reference, from a fresh state each. Caller frees the results.
 pub fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, fp: u64, refs: []const []const u8, progress: ?kld.Progress) ![]kld.Result {
@@ -84,13 +98,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         engine.placement.mtp_pending = sm;
         @import("../engine/attn_dev.zig").max_cap = sa;
     }
-    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto", route_bias: ?f32 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto", route_bias: ?f32 = null, long: bool = false } = .{};
+    // --long is a bare flag among pairs: pull it out first
+    var filtered: std.ArrayList([]const u8) = .empty;
+    defer filtered.deinit(gpa);
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--long")) o.long = true else try filtered.append(gpa, a);
+    }
+    const fargs = filtered.items;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var gpu_spec: gpu_opt.Spec = .{};
     var i: usize = 0;
-    while (i + 1 < args.len) : (i += 2) {
-        const a = args[i];
-        const v = args[i + 1];
+    while (i + 1 < fargs.len) : (i += 2) {
+        const a = fargs[i];
+        const v = fargs[i + 1];
         if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--refs")) o.refs = v else if (std.mem.eql(u8, a, "--json")) o.json = v else if (std.mem.eql(u8, a, "--thresholds")) o.th = v else if (std.mem.eql(u8, a, "--threads")) {
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--gpu")) {
@@ -100,12 +121,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.route_bias = engine.moe_mod.clampRouteBias(std.fmt.parseFloat(f32, v) catch return bad(out));
         } else return badFlag(out, a);
     }
-    if (i != args.len or o.model == null or o.refs == null) return bad(out);
+    if (i != fargs.len or o.model == null or o.refs == null) return bad(out);
 
-    const th: check.Thresholds = if (o.th) |p| blk: {
-        const txt = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(1 << 20)) catch return failMsg(out, "cannot read '{s}'", p);
-        break :blk check.parseThresholds(arena, txt) catch return failMsg(out, "'{s}' is not a thresholds file", p);
-    } else .{};
+    const th: check.Thresholds = blk: {
+        var t: check.Thresholds = if (o.th) |p| blk2: {
+            const txt = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(1 << 20)) catch return failMsg(out, "cannot read '{s}'", p);
+            break :blk2 check.parseThresholds(arena, txt) catch return failMsg(out, "'{s}' is not a thresholds file", p);
+        } else .{};
+        if (o.long and o.th == null) t.sets = &long_sets;
+        break :blk t;
+    };
 
     if (o.route_bias) |e| engine.moe_mod.route_bias_override = e;
     defer engine.moe_mod.route_bias_override = null;
@@ -156,6 +181,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
     const rs = try measure(gpa, &model, &st, fp, refs, .{ .io = io, .out = out });
     defer freeResults(gpa, rs);
+    for (rs, names.items, paths) |r, n, p| {
+        const rp = r.refPpl();
+        if (rp > th.max_ref_ppl or !std.math.isFinite(rp)) {
+            try out.print("zn gate: '{s}' (set '{s}') refused: the reference's own perplexity on its text is {d:.1} (limit {d:.0}) -- stale or wrong reference; regenerate with `zn kld --save` on the raw BF16 model over tools/gate/{s}.txt (see docs/04)\n", .{ p, n, rp, th.max_ref_ppl, textName(n) });
+            try out.flush();
+            return @backingInt(config.ExitCode.gate_failed);
+        }
+    }
     const rep = try check.build(arena, gpa, names.items, paths, rs, &th);
     const meta: report.Meta = .{
         .commit = commit(io, arena),

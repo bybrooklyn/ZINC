@@ -13,6 +13,45 @@ just gate        # real model: ~/.zinc/gate/report.txt and report.json, exit 3 o
 
 The texts in `tools/gate/` are held out: never use them for `zn calib`. The gate covers the five fast (unmarked) rows of the ship-gate table. Needle, IFEval, HumanEval+ and the agentic trace are not built.
 
+### Stale references: refused, not scored
+
+A reference whose own perplexity on its text is absurd (`max_ref_ppl`, default 100, in the thresholds) makes `zn gate` exit 3 and name the file instead of judging against it. This happened in practice: the `tools` reference in `~/.zinc/gate` was a stale v2 file with perplexity 1885, so every KL against it was meaningless. Perplexity is computed from the reference logits themselves, so no model run is needed to spot it. Regenerate that set (BF16 model, over its text) and re-run:
+
+```
+zn gate --model M --experts E --refs ~/.zinc/gate   # refuses a stale set, exit 3
+zn kld --model M --text tools/gate/tools.txt --save ~/.zinc/gate/tools.logits --tokens 512
+zn gate --model M --experts E --refs ~/.zinc/gate   # now judged for real
+```
+
+`just gate-refs` regenerates all four short sets the same way (the `tools` text is read whole, the others truncated to `--tokens`).
+
+### Long-context gate (`zn gate --long`)
+
+Short prompts cannot see quality loss that grows with context. `zn gate --long` judges the same thresholds per position bucket — 0-1k, 1-4k, 4-16k, 16k+ — on long references, so a pack that is fine at 500 tokens and rotten at 12k fails in the bucket where it rots. Two sets ship in `tools/gate/`: `long.txt` (natural long text, ~16k tokens at 4 chars a token) and `longneedle.txt` (a multi-hop needle text in the style of `tools/needle.py`: an access code, a named keeper, and a town-to-pet hop planted mid-document). Without `--thresholds`, `--long` wants exactly those two sets (`longprose`, `longneedle`); with one, its `sets` list wins.
+
+Make the references once, on the raw BF16 model (never `--experts`, never a package; `zn kld --save` refuses those), then gate:
+
+```
+mkdir -p ~/.zinc/gate-long
+zn kld --model M --text tools/gate/long.txt --save ~/.zinc/gate-long/longprose.logits --tokens 16384
+zn kld --model M --text tools/gate/longneedle.txt --save ~/.zinc/gate-long/longneedle.logits --tokens 32768
+zn gate --long --model M --experts E --refs ~/.zinc/gate-long --json ~/.zinc/gate-long/report.json
+```
+
+Each reference is ~1 MB a token (16 GB and 32 GB of logits); `--skip` exists for scoring only the tail if disk is short. The JSON report carries per-bucket KL mean/p99, top-1 and perplexities per set.
+
+### Small task set (`zn eval --only tasks`)
+
+Alongside the public suites, `evals/tasks/items.jsonl` is a tiny curated set scored by the same harness, one category (`tasks`): exact-answer math, code with a hidden test (run in the sandbox), and multi-hop retrieval from a generated haystack (`src/eval/recall.zig`). Run it with:
+
+```
+zn eval --local M --only tasks            # against a server it starts
+zn eval --only tasks                      # against a running `zn serve`
+zn eval --dry --local M --only tasks      # tiny model plumbing check (3 items)
+```
+
+The items are hand-written and few on purpose: they catch a pack that lost a capability outright, which KL averaged over positions can hide. They are not a benchmark score.
+
 The goal is not "a 3.55-bit model". The goal is **a model that behaves like 4.5-bit while weighing 16 GB**, and a number that proves it before it is allowed to run.
 
 ## Run order: translation first, training only if it fails
