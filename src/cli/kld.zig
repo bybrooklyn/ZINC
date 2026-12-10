@@ -207,6 +207,29 @@ pub const Result = struct {
     }
 };
 
+/// Perplexity of the reference on its own tokens, read off the mapped file: positions
+/// are the saved logits rows measured (all but last, or after `skip`). No model run.
+pub fn refPplOf(ref: []const u8, vocab: usize, fp: u64) ?f64 {
+    const ids = refIds(ref, vocab, fp) orelse return null;
+    const base = @sizeOf(Header) + ids.len * @sizeOf(u32);
+    const rows = ids.len - 1 - skip;
+    var nll: f64 = 0;
+    for (0..rows) |i| {
+        const t = skip + i;
+        const logits: []align(1) const f32 = std.mem.bytesAsSlice(f32, ref[base + i * vocab * @sizeOf(f32) ..][0 .. vocab * @sizeOf(f32)]);
+        nll += refNll(logits, ids[t + 1]);
+    }
+    return @exp(nll / @as(f64, @floatFromInt(rows)));
+}
+
+fn refNll(logits: []align(1) const f32, token: u32) f64 {
+    var m: f32 = -std.math.inf(f32);
+    for (logits) |v| m = @max(m, v);
+    var s: f64 = 0;
+    for (logits) |v| s += @exp(@as(f64, v) - @as(f64, m));
+    return @as(f64, m) + @log(s) - @as(f64, logits[token]);
+}
+
 pub const Summary = struct {
     positions: usize = 0,
     kl_mean: f64 = 0,
@@ -713,6 +736,9 @@ test "tiny model batched KL and perplexity match token decode" {
     const x = std.mem.bytesAsSlice(f32, one.written()[offset..]);
     const y = std.mem.bytesAsSlice(f32, seven.written()[offset..]);
     for (x, y) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-3);
+    // refPplOf reads the same perplexity off the file, no model run
+    try std.testing.expectApproxEqRel(p1, refPplOf(one.written(), model.cfg.vocab_size, 0).?, 1e-9);
+    try std.testing.expect(refPplOf(one.written(), model.cfg.vocab_size, 1) == null);
 }
 
 test "--skip: the context is prefilled, only the rest measured; its rows are the full run's" {

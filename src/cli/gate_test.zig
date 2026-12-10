@@ -219,8 +219,8 @@ test "zn gate on disk: exit 0 with the sets it has, 2 when the default four are 
 
     out.clearRetainingCapacity();
     // default thresholds: the tiny model's own perplexity here exceeds 100, so the
-    // stale-reference refusal fires before the missing-set verdict
-    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &common, &out.writer));
+    // stale-reference refusal fires before the missing-set verdict (exit 4: cannot run)
+    try testing.expectEqual(@as(u8, 4), try gate.run(io, gpa, a, &common, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "refused") != null);
     // with the refusal limit raised, the default four sets are wanted: tools/math fail it
     out.clearRetainingCapacity();
@@ -263,10 +263,10 @@ test "zn gate refuses a stale reference (absurd own perplexity) and buckets long
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    // the tiny model's perplexity on its golden tokens is far past 100: refused, exit 3
+    // the tiny model's perplexity on its golden tokens is far past 100: refused, exit 4
     const strict = [_][]const u8{ "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--thresholds", try join(a, root, "strict.json"), "--gpu", "off", "--threads", "2" };
     // only the code set wanted, but every .logits in the dir is checked: refusal names a set
-    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &strict, &out.writer));
+    try testing.expectEqual(@as(u8, 4), try gate.run(io, gpa, a, &strict, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "refused") != null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "zn kld --save") != null);
 

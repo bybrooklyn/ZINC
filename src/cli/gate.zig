@@ -20,7 +20,7 @@ const usage =
     \\  buckets on short sets when combined with --thresholds naming them.
     \\  A reference whose own perplexity on its text exceeds 100 (max_ref_ppl) is refused:
     \\  it is stale or was not saved from the BF16 model over that text. Regenerate (docs/04).
-    \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run.
+    \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run (incl. a refused reference).
     \\  --route-bias EPS: ZINC_ROUTE_BIAS for this run (compare eps against the gates).
     \\
 ;
@@ -166,6 +166,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (kld.refIds(r.*, model.cfg.vocab_size, fp) == null) return failMsg(out, "'{s}' is not reference logits for this model", p.*);
     }
 
+    // Refuse absurd references from the mapped files, before the model run.
+    for (names.items, paths, refs) |n, p, r| {
+        const rp = kld.refPplOf(r, model.cfg.vocab_size, fp) orelse return failMsg(out, "'{s}' is not reference logits for this model", p);
+        if (rp > th.max_ref_ppl or !std.math.isFinite(rp)) {
+            try out.print("zn gate: '{s}' (set '{s}') refused: the reference's own perplexity on its text is {d:.1} (limit {d:.0}) -- stale or wrong reference; regenerate with `zn kld --save` on the raw BF16 model over tools/gate/{s}.txt (see docs/04)\n", .{ p, n, rp, th.max_ref_ppl, textName(n) });
+            try out.flush();
+            return fail(out);
+        }
+    }
+
     var st = try engine.State.init(gpa, &model);
     defer st.deinit();
     const pool = try engine.Pool.create(gpa, io, threads);
@@ -186,7 +196,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (rp > th.max_ref_ppl or !std.math.isFinite(rp)) {
             try out.print("zn gate: '{s}' (set '{s}') refused: the reference's own perplexity on its text is {d:.1} (limit {d:.0}) -- stale or wrong reference; regenerate with `zn kld --save` on the raw BF16 model over tools/gate/{s}.txt (see docs/04)\n", .{ p, n, rp, th.max_ref_ppl, textName(n) });
             try out.flush();
-            return @backingInt(config.ExitCode.gate_failed);
+            return 4;
         }
     }
     const rep = try check.build(arena, gpa, names.items, paths, rs, &th);
