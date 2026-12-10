@@ -199,6 +199,69 @@ test "with the attention core on the GPU too, GPU routing still decodes as the C
     try t.expect(n[0] > 0 and n[1] > 0);
 }
 
+/// Decode with ZINC_GPU_LOOP and with the CPU's routing, n tokens: equal logits and cache
+/// counts, misses run from host memory; the host round trips of each, per token.
+fn loopSame(w: *det.Wide, gpu: *Gpu, pool: anytype, slots: usize, n: usize) ![2]f64 {
+    const gpa = t.allocator;
+    var sa: [2]u64 = undefined;
+    var sb: [2]u64 = undefined;
+    const saved = .{ xroute.on, xroute.loop };
+    defer xroute.on, xroute.loop = saved;
+    xroute.on = false;
+    xroute.loop = false;
+    const cpu = try det.runN(w, gpu, pool, slots, &sa, n);
+    defer gpa.free(cpu);
+    const ta = det.last_trips;
+    xroute.loop = true;
+    const g = try det.runN(w, gpu, pool, slots, &sb, n);
+    defer gpa.free(g);
+    try t.expectEqualSlices(u32, @ptrCast(cpu), @ptrCast(g));
+    try t.expectEqual(sa, sb); // the same hits and fills: the cache changed as with the CPU
+    try t.expect(det.last_xr[0] > 0 and det.last_host_misses > 0); // it ran, misses on the GPU
+    const per = [2]f64{ @as(f64, @floatFromInt(ta)) / @as(f64, @floatFromInt(n)), @as(f64, @floatFromInt(det.last_trips)) / @as(f64, @floatFromInt(n)) };
+    std.debug.print("{d} slots: host trips a token {d:.2} (CPU routing), {d:.2} (GPU loop); {d} of {d} layers missed, {d} misses on the GPU\n", .{ slots, per[0], per[1], det.last_xr[0] - det.last_xr[1], det.last_xr[0], det.last_host_misses });
+    try t.expect(per[1] < per[0]);
+    return per;
+}
+
+test "GPU loop decode (misses read from host memory) is the CPU routing's, bit for bit, over 64 tokens" {
+    const gpu = try routingGpu();
+    defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
+    var w: det.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try @import("pool.zig").Pool.create(t.allocator, t.io, 4);
+    defer pool.destroy();
+    for ([_]usize{ 1, 2, 4, 6 }) |slots| _ = try loopSame(&w, gpu, pool, slots, 64);
+    try t.expect(!gpu.failed);
+}
+
+test "GPU loop with rotated experts, and with the attention core on the GPU, decodes as the CPU's" {
+    const gpu = try routingGpu();
+    defer gpu.deinit();
+    if (hal.vulkan()) return @import("../testkit.zig").skip("xroute's kernels are CUDA only", .{});
+    {
+        det.rotate_seed = 0x5eed;
+        defer det.rotate_seed = null;
+        var w: det.Wide = undefined;
+        try w.init();
+        defer w.deinit();
+        _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+        _ = try loopSame(&w, gpu, null, 3, 64);
+    }
+    const devstep = @import("devstep.zig");
+    devstep.gpu_attn = true;
+    defer devstep.gpu_attn = false;
+    var w: det.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    _ = try loopSame(&w, gpu, null, 2, 64);
+    try t.expect(!gpu.failed);
+}
+
 test "a cache of resident layers only (an MTP head's) makes no GPU routing" {
     const gpa = t.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;

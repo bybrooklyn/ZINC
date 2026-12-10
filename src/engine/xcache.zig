@@ -77,6 +77,7 @@ pub const XCache = struct {
     n_staged: usize = 0, // pending fills copied into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
     k: [6]hal.Func,
+    kl: hal.Func = null, // k_xloop_mv (CUDA only, made on first use: runEntries)
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
@@ -535,6 +536,51 @@ pub const XCache = struct {
         var m: u32 = max_hits;
         var p = [_]?*anyopaque{ &pk, &pc, &po, &pw, &py, &Hu, &m };
         try x.gpu.launch(x.k[5], .{ @intCast((x.hidden + 255) / 256), @intCast(n), 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+
+    /// A layer's k experts from k_xloop_route's entries (ent [8][4] addresses, a hit's slot or
+    /// a miss's mapped file bytes; cnt[0] = k, w the weights, all in route order): gate_up,
+    /// act, down into yk, summed into y in route order as runRouted's.
+    pub fn runEntries(x: *XCache, ent: Ptr, cnt: Ptr, w: Ptr, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        if (x.kl == null) x.kl = try x.gpu.func("k_xloop_mv");
+        const I = x.inter;
+        const H = x.hidden;
+        var pe = ent;
+        var which: u32 = 0;
+        var c = cnt;
+        var pxq = xq;
+        var pxs = xs;
+        var xstride: u64 = 0;
+        var gu = x.gu;
+        var nrow: u32 = @intCast(2 * I);
+        var cols: u32 = @intCast(H);
+        var zp: f32 = x.layer_zp[0];
+        var L1 = lanes(H);
+        var f1: u32 = x.kinds[0].bits();
+        var p1 = [_]?*anyopaque{ &pe, &which, &c, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp, &L1, &f1 };
+        try x.gpu.launch(x.kl, .{ blocks(2 * I), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        var aq = x.aq;
+        var as = x.as;
+        var Iu: u32 = @intCast(I);
+        var p2 = [_]?*anyopaque{ &gu, &c, &aq, &as, &Iu };
+        if (x.rot) |r| try r.act(gu, cnt, aq, as, I, max_hits, x.rot_seed) else try x.gpu.launch(x.k[1], .{ @intCast((I / 64 + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        var which2: u32 = 2;
+        var xstride2: u64 = I;
+        var yk = x.yk;
+        var rows2: u32 = @intCast(H);
+        var cols2: u32 = @intCast(I);
+        var zp2: f32 = x.layer_zp[1];
+        var L2 = lanes(I);
+        var f2: u32 = x.kinds[1].bits();
+        var p3 = [_]?*anyopaque{ &pe, &which2, &c, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2, &L2, &f2 };
+        try x.gpu.launch(x.kl, .{ blocks(H), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        var yc: Ptr = 0;
+        var ord: Ptr = 0;
+        var wp = w;
+        var yp = y;
+        var Hu: u32 = @intCast(H);
+        var p4 = [_]?*anyopaque{ &yk, &yc, &ord, &wp, &c, &yp, &Hu };
+        try x.gpu.launch(x.k[2], .{ @intCast((H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p4);
     }
 
     /// gate_up, act, down of the hits in table into yk_.

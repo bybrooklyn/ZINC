@@ -284,6 +284,8 @@ pub const Dev = struct {
             xroute.on = v[0] != '0';
             xroute.pipe = v[0] != '1';
         }
+        // the cached layers' misses on the GPU too, nothing of them back to the host
+        if (std.c.getenv("ZINC_GPU_LOOP")) |v| xroute.loop = v[0] != '0';
         d.xc = try makeCache(gpa, gpu, model);
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
@@ -803,7 +805,7 @@ pub const Dev = struct {
     /// routes when something on the host needs its choices, or for lru2.
     fn xrFor(d: *Dev, model: *const Model, st: *const State) !?*xroute.XRoute {
         const x = d.xc orelse return null;
-        if (!xroute.on or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal or hal.vulkan()) return null; // (k_xroute, k_xland: CUDA's)
+        if (!(xroute.on or xroute.loop) or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal or hal.vulkan()) return null; // (k_xroute, k_xland: CUDA's)
         if (st.trace != null or route_trace.on() or st.route_hist != null or st.min_expert_w != 0) return null;
         if (x.s.o.policy != .lfu or d.pinned[0].host_ptr == null or d.pinned[1].host_ptr == null) return null;
         // slots to look up, for this model's layers (an MTP head's cache is one resident layer)
@@ -814,6 +816,11 @@ pub const Dev = struct {
             d.xr_off = true;
             return null;
         };
+        if (xroute.loop) if (!(d.xr.?.mapLayers(d.gpu, x, model) catch |e| {
+            std.debug.print("gpu loop: {s}, the CPU routes instead\n", .{@errorName(e)});
+            d.xr_off = true;
+            return null;
+        })) return null; // (pages still moving into RAM: the CPU routes this step)
         try d.xr.?.begin(d.gpu, x);
         return d.xr;
     }
@@ -1149,6 +1156,7 @@ pub const Dev = struct {
         if (!want_logits) {
             if (ga) |a| try a.send();
             try gpu.getWithPinned(d.host_xl[0..1], d.xl, pinned_xl); // keep the step synchronous
+            if (xr) |r| if (xroute.loop) try r.finish(gpu, d.xc.?);
             try d.streamsOut(st);
             if (ga) |a| try a.land(st, pos);
             try d.fill(st);
@@ -1156,6 +1164,12 @@ pub const Dev = struct {
         }
         if (d.qd) |q| try q.apply(gpu, d.xl, 1);
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
+        if (xr) |r| if (xroute.loop) { // the counts while the lm_head runs
+            gpu.waiting = true;
+            defer gpu.waiting = false;
+            try gpu.segEnd();
+            try r.finish(gpu, d.xc.?);
+        };
         if (d.xc) |x| if (x.decide() > 0) { // staged while the lm_head runs
             gpu.waiting = true; // (the logits' copy waits on this segment)
             defer gpu.waiting = false;
