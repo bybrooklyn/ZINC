@@ -111,7 +111,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             hits[j] += 1;
             j += 1;
             if (j == depth or t + 2 + j >= toks.len) break;
-            d = try h.draftNext(h.hidden(), d, t + j);
+            d = try h.draftNext(try h.hidden(), d, t + j);
             drafts += 1;
         }
         try h.truncate(t + 1);
