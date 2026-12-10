@@ -147,7 +147,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     errdefer err.deinit(a);
     var truncated = false;
     var quota_hit = false;
-    const timed_out = pump(a, io, &child, &out, &err, &truncated, t0 + o.limits.wall_ms, o.limits.output_bytes, work, o.limits.quota_bytes, &quota_hit) catch |e| {
+    const timed_out = pump(a, io, &child, &out, &err, &truncated, t0 + o.limits.wall_ms, o.limits.output_bytes, work, o.limits.quota_bytes, used, &quota_hit) catch |e| {
         child.kill(io);
         return e;
     };
@@ -248,8 +248,10 @@ fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work
 }
 
 /// Reads both pipes until EOF and exit, capped, discarding the rest. True on the deadline.
-/// Re-measures the workspace every 50 ms; past quota, kills the child (quota_hit).
-fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.ArrayList(u8), err: *std.ArrayList(u8), truncated: *bool, deadline: i64, cap: usize, work: []const u8, quota: u64, quota_hit: *bool) !bool {
+/// Re-measures the workspace every 50 ms; past quota AND grown since the run started, kills the child
+/// (quota_hit). A run that starts over quota already has RLIMIT_FSIZE 0 (no writes), so it may still
+/// delete: killing it at the first check made deleting racy (2026-12-09 flake).
+fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.ArrayList(u8), err: *std.ArrayList(u8), truncated: *bool, deadline: i64, cap: usize, work: []const u8, quota: u64, start_used: u64, quota_hit: *bool) !bool {
     const pid = child.id.?;
     const rc = linux.pidfd_open(pid, 0);
     const pidfd: i32 = if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
@@ -276,10 +278,13 @@ fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.A
             var c2 = false;
             const snap = ws.snapshotCut(arena.allocator(), io, work, &c2) catch null;
             // a cut walk counts as full, per usage()
-            if (snap) |s| if (ws.usage(s, c2) >= quota) {
-                quota_hit.* = true;
-                return true;
-            };
+            if (snap) |s| {
+                const u = ws.usage(s, c2);
+                if (u >= quota and u > start_used) {
+                    quota_hit.* = true;
+                    return true;
+                }
+            }
         }
         for (fds[0..2], [2]*std.ArrayList(u8){ out, err }) |*p, list| {
             if (p.fd < 0 or p.revents == 0) continue;
