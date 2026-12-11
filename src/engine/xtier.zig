@@ -130,13 +130,26 @@ pub const Tiers = struct {
         if (hot) t.moves += 1 else t.drops += 1;
     }
 
-    /// Move at most `max_move` bytes toward the hottest set within the budget (the driver).
+    /// A driver round: at most `max_move` bytes, or fill_bytes while the tier is far from
+    /// full (start, a seeded tier, after idle), copying for at most round_ms either way.
     pub fn rebalance(t: *Tiers, max_move: u64) void {
         _ = warm.moving.fetchAdd(1, .acq_rel);
         defer _ = warm.moving.fetchSub(1, .acq_rel);
         if (!t.mu.tryLock()) return;
         defer t.mu.unlock();
-        t.round(max_move);
+        const far = t.resident.load(.acquire) + max_move < t.budget.load(.acquire);
+        t.roundUntil(if (far) @max(max_move, fill_bytes) else max_move, os.monoNs() + round_ms * std.time.ns_per_ms);
+    }
+
+    /// Scores from the last session (xfreq, [layer][expert], 0 for what VRAM holds): the
+    /// first rounds copy that hot set in, before any token is routed.
+    pub fn seed(t: *Tiers, prior: []const f32) void {
+        if (prior.len != t.score.len) return;
+        while (!t.mu.tryLock()) std.Thread.yield() catch {};
+        defer t.mu.unlock();
+        for (t.score, prior) |*sc, p| if (std.math.isFinite(p) and p > 0) {
+            sc.* += p;
+        };
     }
 
     /// Copy routed experts in, hottest first, while the budget has room; a full tier swaps
@@ -146,6 +159,11 @@ pub const Tiers = struct {
     /// pieces: vm.max_map_count). The old round dropped under budget, halved its counts to 0
     /// and filled ties in file order: it churned (12-11 memory audit, finding 1).
     pub fn round(t: *Tiers, max_move: u64) void {
+        t.roundUntil(max_move, std.math.maxInt(u64));
+    }
+
+    /// round, copying only until the monotonic clock reads `until`.
+    fn roundUntil(t: *Tiers, max_move: u64, until: u64) void {
         if (!os.linux) return;
         // from a whole copy, cold holes would split the mapping as badly: start from none
         if (t.span.len > 0 and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
@@ -175,7 +193,7 @@ pub const Tiers = struct {
         }
         var moved: u64 = 0;
         for (order[nh..nc]) |i| {
-            if (moved >= max_move or held >= t.max_hot) break;
+            if (moved >= max_move or held >= t.max_hot or os.monoNs() >= until) break;
             const need = t.expert_bytes[i];
             while (t.resident.load(.acquire) + need > budget) : (v += 1) {
                 // candidates only get colder and victims hotter: none after this one wins
@@ -278,8 +296,12 @@ pub var current: ?*Tiers = null;
 
 var driver: ?std.Thread = null;
 var stopping: std.atomic.Value(bool) = .init(false);
-/// Bytes a background round may move (copying 256 MB takes ~0.1-0.3 s).
+/// Bytes a background round may move (copying 256 MB takes ~0.1-0.3 s); while far from
+/// full, up to fill_bytes (replay, 12-11: SSD reads in the first 256 tokens 90 -> 49 a
+/// token); and copying stops round_ms into the 2 s period, leaving decode the SSD.
 pub var round_bytes: u64 = 256 << 20;
+pub var fill_bytes: u64 = 1 << 30;
+pub var round_ms: u64 = 500;
 
 /// Rebalance `current` every `period_ms` on a background thread while experts are routed.
 pub fn startDriver(period_ms: u64) void {

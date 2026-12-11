@@ -178,3 +178,42 @@ test "xtier round: a lowered budget drops the coldest until it fits" {
     for (t.hot, 0..) |h, i| try testing.expectEqual(i == 4, h);
     try testing.expectEqual(f.size(&.{4}), t.resident.load(.acquire));
 }
+
+test "xtier round: a seeded tier copies the last session's hot set first" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const t = f.t;
+    const p = try f.four();
+    const prior = try testing.allocator.alloc(f32, t.score.len);
+    defer testing.allocator.free(prior);
+    @memset(prior, 0);
+    prior[p[3]] = 5;
+    prior[p[1]] = 3;
+    prior[p[0]] = 0.25;
+    prior[p[2]] = std.math.nan(f32); // a bad value seeds nothing
+    t.seed(prior);
+    t.budget.store(f.size(&.{ p[3], p[1] }), .release);
+    t.round(all); // before any token is routed
+    for (t.hot, 0..) |h, i| try testing.expectEqual(i == p[3] or i == p[1], h);
+}
+
+test "xtier rebalance: far from full a round moves fill_bytes, and only for round_ms" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const t = f.t;
+    const saved = .{ xtier.fill_bytes, xtier.round_ms };
+    defer xtier.fill_bytes, xtier.round_ms = saved;
+    for (0..8) |i| f.route(i, 1);
+    t.budget.store(t.total / 2, .release);
+    xtier.round_ms = 0; // out of time at once: nothing is copied
+    t.rebalance(1);
+    try testing.expectEqual(@as(u64, 0), t.moves);
+    xtier.round_ms = 60_000;
+    xtier.fill_bytes = f.size(&.{ 0, 1, 2 });
+    t.rebalance(1); // one byte a round, but the tier is far from full: three experts
+    try testing.expectEqual(@as(usize, 3), f.nhot());
+}
