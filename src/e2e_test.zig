@@ -11,6 +11,10 @@ comptime {
     _ = zinc.testkit; // the runner's weak zinc_test_global must link here too
 }
 
+test {
+    _ = @import("e2e_gpu_test.zig"); // a stuck GPU driver, faked
+}
+
 /// One token per printable ASCII byte, plus the chat template's control tokens.
 fn tokenizerJson(w: *std.Io.Writer) !void {
     try w.writeAll("{\"model\":{\"vocab\":{\"\\n\":10");

@@ -187,6 +187,8 @@ pub fn growFails(site: []const u8) struct { n: u64, last_bytes: u64 } {
 pub const metal = @import("builtin").os.tag.isDarwin();
 pub const Backend = if (metal) @import("metal.zig").Backend else Dispatch;
 const Vk = @import("vulkan.zig").Backend;
+/// A driver that never answers a new context gets a stderr line (init_watch.zig).
+const watch = @import("init_watch.zig");
 
 /// ZINC_GPU=cuda|vulkan|cpu; unset: CUDA when an NVIDIA driver answers, else Vulkan.
 /// (On a Mac, ZINC_GPU=metal or ZINC_METAL=1 turns on Metal, still experimental.)
@@ -213,7 +215,7 @@ fn choose(ordinal: c_int) void {
     const hip_on = if (std.c.getenv("ZINC_HIP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     if (std.mem.eql(u8, want, "vulkan")) {
         api = .vulkan;
-    } else if (hip_on or std.mem.eql(u8, want, "cuda") or zinc_cuda_init(ordinal)) {
+    } else if (hip_on or std.mem.eql(u8, want, "cuda") or watch.run(.cuda, zinc_cuda_init, .{ordinal})) {
         api = .cuda; // (ZINC_HIP=1: the Cuda struct's calls go to hip_hal.c)
     } else api = .vulkan;
 }
@@ -266,6 +268,15 @@ const Dispatch = struct {
         return .{ .free = m.free, .total = m.total };
     }
     pub fn alloc(bytes: usize) !DevPtr {
+        if (!first_alloc.load(.monotonic) and !first_alloc.swap(true, .acq_rel)) { // the driver's first
+            const t = watch.begin(if (vulkan()) .vulkan else .cuda);
+            defer watch.end(t);
+            return allocNow(bytes);
+        }
+        return allocNow(bytes);
+    }
+    var first_alloc = std.atomic.Value(bool).init(false);
+    fn allocNow(bytes: usize) !DevPtr {
         if (ctxDead()) return error.GpuDead;
         if (refuse_above) |r| if (bytes > r) return error.GpuOom; // (tests: CUDA's and Vulkan's)
         if (!vulkan()) return Cuda.alloc(bytes);
@@ -414,15 +425,15 @@ const Cuda = struct {
         const kit = @import("../testkit.zig"); // tests: the tier may hide the GPU; VRAM budget
         const t = @import("builtin").is_test;
         if (t and !kit.gpuAllowed()) return false;
-        const ok = c("init")(ordinal) and (!t or kit.vramOk());
+        const ok = watch.run(.cuda, c("init"), .{ordinal}) and (!t or kit.vramOk());
         if (t and !ok) kit.gpuRefused();
         return ok;
     }
     pub fn deviceCount() c_int {
-        return c("device_count")();
+        return watch.run(.cuda, c("device_count"), .{});
     }
     pub fn setDevice(ordinal: c_int) bool {
-        return c("set_device")(ordinal);
+        return watch.run(.cuda, c("set_device"), .{ordinal});
     }
     pub fn shutdown() void {
         c("shutdown")();

@@ -16,6 +16,9 @@ const engine = @import("../engine/model.zig");
 const ecfg = @import("../engine/config.zig");
 const bpx = @import("../engine/bpx.zig");
 const sandbox = @import("../tools/sandbox.zig");
+const dg = @import("doctor_gpu.zig");
+const monoNs = @import("../sys/os.zig").monoNs;
+const watch = @import("../gpu/init_watch.zig");
 
 const GiB = 1 << 30;
 const mac = @import("../sys/os.zig").darwin;
@@ -77,14 +80,21 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     }
     var r: Report = .{ .out = out, .color = libc.isatty(1) != 0 };
     var pf: preflight.Result = .{};
-    preflight.probeBasic(io, &pf);
+    // the drivers answer in children (doctor_gpu.zig): a stuck one cannot hang the report
+    const t0 = monoNs();
+    var cu_p: dg.Pending = if (mac) .{} else .start(io, a, .cuda);
+    preflight.probeHost(io, &pf);
 
     try r.section("Machine");
     if (mac) try @import("doctor_mac.zig").machine(&r) else {
         try cpu(io, a, &r, &pf);
         try memory(&r, &pf);
         try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
-        try gpu(io, a, &r, &pf);
+        try out.flush();
+        const cu = cu_p.wait(dg.deadlineFrom(t0), watch.limitS());
+        // Vulkan after CUDA's context is gone, as before: neither sees the other's VRAM
+        var vk_p: dg.Pending = .start(io, a, .vulkan);
+        try gpu(io, a, &r, &pf, cu, vk_p.wait(dg.deadlineFrom(monoNs()), watch.limitS()));
     }
 
     try r.section("Storage");
@@ -156,12 +166,17 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
     if (pf.swap_used > 1 << 30) try r.line(.warn, "swap", "{d:.1} GiB in use: model pages may be swapped out", .{gib(pf.swap_used)});
 }
 
-fn gpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result) !void {
+fn gpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *preflight.Result, cu: dg.Answer, vk: dg.Answer) !void {
+    if (cu == .ok) pf.cuda = cu.ok.cuda;
+    if (cu == .timeout) try stuck(r, true, cu.timeout, true);
+    if (vk == .timeout) try stuck(r, false, vk.timeout, cu != .timeout);
+    if (cu == .failed or vk == .failed) try r.line(.warn, "GPU", "a {s} probe ended without an answer (did the driver crash it?)", .{if (cu == .failed) "CUDA" else "Vulkan"});
     var vb: [16]u8 = undefined;
     const drv = chk.cudaVersion(&vb, pf.cuda.driver_version);
-    const vk = try vulkan(r, pf.cuda.gpu_available);
+    const vk_on = try vulkan(r, if (vk == .ok) &vk.ok else null, pf.cuda.gpu_available or cu == .timeout);
+    if (cu == .timeout) return; // no nvidia-smi below: it can hang on the same driver
     if (!pf.cuda.gpu_available) {
-        if (vk) return;
+        if (vk_on or vk == .timeout) return;
         try r.line(.warn, "GPU", "no CUDA or Vulkan GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
         try r.fix("an NVIDIA GPU with compute 6.1+ and its driver ({s}), or an AMD or Intel GPU with a Vulkan 1.2 driver, speeds up decode and prefill", .{if (@import("builtin").os.tag == .windows) "nvcuda.dll" else "libcuda.so.1"});
         return;
@@ -190,16 +205,24 @@ fn gpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
     }
 }
 
-/// The first Vulkan GPU, as the Vulkan backend sees it; false if none (or on a Mac).
-fn vulkan(r: *Report, cuda: bool) !bool {
-    if (builtin.os.tag.isDarwin()) return false;
-    const V = @import("../gpu/vulkan.zig").Backend;
-    if (!V.init(0)) return false;
-    var buf: [640]u8 = undefined;
-    const m = V.memInfo() orelse return false;
-    const used = if (std.c.getenv("ZINC_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "vulkan") else !cuda;
-    try r.line(.ok, "Vulkan", "{s}; {d:.1} of {d:.1} GiB free{s}", .{ V.describe(&buf), gib(m.free), gib(m.total), if (used) " (in use)" else " (ZINC_GPU=vulkan uses it)" });
-    if (V.info()) |d| if (!d.has_int8_dot) try r.line(.warn, "Vulkan", "no int8 dot product: the int8 kernels take the slower path", .{});
+/// A driver that did not answer a new context within the limit: FAIL, and what to do.
+fn stuck(r: *Report, cuda: bool, s: u32, hints: bool) !void {
+    try r.line(.block, if (cuda) "GPU" else "Vulkan", "the driver did not answer within {d} s (a new {s} is blocked)", .{ s, if (cuda) "CUDA context" else "Vulkan device" });
+    if (!hints) return;
+    if (cuda and builtin.os.tag == .linux) {
+        try r.fix("on Linux usually a stuck nvidia_uvm: GPU programs already running keep working, new ones wait", .{});
+        try r.fix("stop the programs using the GPU, then: sudo modprobe -r nvidia_uvm && sudo modprobe nvidia_uvm (or reboot)", .{});
+    } else try r.fix("restart the GPU driver or reboot", .{});
+    try r.fix("meanwhile --gpu off runs zn on the CPU", .{});
+}
+
+/// The first Vulkan GPU, as the Vulkan backend saw it (doctor_gpu.zig); false if none.
+fn vulkan(r: *Report, p: ?*const dg.Probe, cuda: bool) !bool {
+    const v = p orelse return false;
+    if (!v.vk) return false;
+    const used = if (std.c.getenv("ZINC_GPU")) |e| std.mem.eql(u8, std.mem.span(e), "vulkan") else !cuda;
+    try r.line(.ok, "Vulkan", "{s}; {d:.1} of {d:.1} GiB free{s}", .{ std.mem.sliceTo(&v.vk_desc, 0), gib(v.vk_free), gib(v.vk_total), if (used) " (in use)" else " (ZINC_GPU=vulkan uses it)" });
+    if (v.vk_info and !v.vk_int8) try r.line(.warn, "Vulkan", "no int8 dot product: the int8 kernels take the slower path", .{});
     return true;
 }
 
@@ -356,6 +379,27 @@ fn savedConfig(io: std.Io, a: std.mem.Allocator, r: *Report, home: []const u8, d
 test {
     _ = chk;
     _ = fsinfo;
+    _ = dg;
+}
+
+test "a GPU driver that never answers: a FAIL line with the fix, no nvidia-smi" {
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var r: Report = .{ .out = &w, .color = false };
+    var pf: preflight.Result = .{};
+    try gpu(std.testing.io, std.testing.allocator, &r, &pf, .{ .timeout = 15 }, .{ .ok = .{} });
+    try std.testing.expectEqual(@as(usize, 1), r.blocks);
+    const s = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, s, "FAIL GPU          the driver did not answer within 15 s (a new CUDA context is blocked)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "--gpu off") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "no CUDA or Vulkan GPU found") == null);
+    // a stuck Vulkan beside a working (absent) CUDA: its own FAIL, nothing claims "no GPU"
+    var w2: std.Io.Writer = .fixed(&buf);
+    var r2: Report = .{ .out = &w2, .color = false };
+    try gpu(std.testing.io, std.testing.allocator, &r2, &pf, .{ .ok = .{} }, .{ .timeout = 3 });
+    try std.testing.expectEqual(@as(usize, 1), r2.blocks);
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "FAIL Vulkan       the driver did not answer within 3 s (a new Vulkan device is blocked)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "no CUDA or Vulkan GPU found") == null);
 }
 
 test "item 5: another program on the port is not ok" {

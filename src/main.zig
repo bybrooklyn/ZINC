@@ -32,6 +32,8 @@ fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;
+    // zn doctor's GPU probe (cli/doctor_gpu.zig): a child that only asks one driver
+    if (args.len == 3 and std.mem.eql(u8, args[1], "__gpu-probe")) return zinc.doctor_gpu.child(args[2]);
 
     var out_buf: [4096]u8 = undefined;
     var out_w = zinc.cli_io.streaming_stdout(io, &out_buf);

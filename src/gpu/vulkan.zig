@@ -8,6 +8,7 @@ const Event = hal.Event;
 const Module = hal.Module;
 const Func = hal.Func;
 const manifest = @import("vk/kernels.zig");
+const watch = @import("init_watch.zig");
 
 /// A kernel's SPIR-V, as the HAL reads it.
 const Entry = extern struct { name: [*:0]const u8, spv: [*]const u8, len: usize };
@@ -65,13 +66,13 @@ extern "c" fn zinc_vk_pipe_creations() u32;
 
 pub const Backend = struct {
     pub fn init(ordinal: c_int) bool {
-        return zinc_vk_init(ordinal);
+        return watch.run(.vulkan, zinc_vk_init, .{ordinal});
     }
     pub fn deviceCount() c_int {
-        return zinc_vk_device_count();
+        return watch.run(.vulkan, zinc_vk_device_count, .{});
     }
     pub fn setDevice(ordinal: c_int) bool {
-        return zinc_vk_set_device(ordinal);
+        return watch.run(.vulkan, zinc_vk_set_device, .{ordinal});
     }
     pub fn shutdown() void {
         zinc_vk_shutdown();
