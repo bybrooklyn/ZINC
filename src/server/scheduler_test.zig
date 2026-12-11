@@ -542,6 +542,60 @@ test "grow unpark: a cancelled ticket that asked back retires, never re-admitted
     gpa.destroy(t);
 }
 
+/// A drafter that only counts the prefixes it is told (spec.Drafter.prompt).
+const PromptProbe = struct {
+    calls: usize = 0,
+    last_len: usize = 0,
+    fn drafter(p: *PromptProbe) @import("../engine/spec.zig").Drafter {
+        return .{ .ctx = p, .propose = propose, .prompt = prompt };
+    }
+    fn propose(_: *anyopaque, _: []const u32, _: []u32) usize {
+        return 0;
+    }
+    fn prompt(ctx: *anyopaque, prefix: []const u32, _: bool) void {
+        const p: *PromptProbe = @ptrCast(@alignCast(ctx));
+        p.calls += 1;
+        p.last_len = prefix.len;
+    }
+};
+
+test "grow unpark: the slot's drafters see the reused prefix, as at admission" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var probe: PromptProbe = .{};
+    var set = rig.settings();
+    set.speculative = .{ .drafter = probe.drafter(), .max_draft = 3 };
+    var slots = try Slots.init(gpa, &rig.model, set, 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    try testing.expectEqual(@as(usize, 1), probe.calls); // begin told them
+    _ = s.tick(); // prefill what arrived
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the slot
+    t.take();
+    t.want_back = true; // reacquireGrow's ask, without its wait
+    t.lock.unlock();
+    _ = s.tick(); // unparkGrows: beginParked on the free slot
+    t.take();
+    const back = !t.parked and !t.slot_released;
+    t.lock.unlock();
+    try testing.expect(back);
+    try testing.expectEqual(@as(usize, 2), probe.calls); // before: 1, beginParked skipped them
+    try testing.expectEqual(t.start, probe.last_len);
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    t.take();
+    const finished = t.done;
+    t.lock.unlock();
+    try testing.expect(finished);
+    gpa.destroy(t);
+    try testing.expect(!slots.busy[0]);
+}
+
 test "grow park: device kept sel long state is dropped on park (Low)" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;

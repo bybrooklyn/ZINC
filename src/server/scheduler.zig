@@ -835,6 +835,12 @@ pub const Scheduler = struct {
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
+        if (opts) |o| { // as begin: the drafters see the reused prefix (the slot's may hold another conversation)
+            const saved = s.drafts.enter(slot);
+            defer s.drafts.leave(slot, saved);
+            if (o.drafter.prompt) |p| p(o.drafter.ctx, t.prompt[0..r.start], r.kept);
+            if (o.alt) |a| if (a.prompt) |p| p(a.ctx, t.prompt[0..r.start], r.kept);
+        }
         t.slot = slot;
         t.start = r.start;
         t.reused = r.start;
