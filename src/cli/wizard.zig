@@ -19,6 +19,8 @@ pub fn findNvcc(io: std.Io) ?[]const u8 {
     return null;
 }
 
+pub const Telemetry = enum { off, on };
+
 pub const DeviceMode = enum { auto, cpu, single_gpu, multi_gpu };
 
 pub const max_gpus = 16;
@@ -52,6 +54,10 @@ pub const SavedConfig = struct {
     /// Caps on the RAM and VRAM serve plans with, MiB (0: what is free).
     ram_mib: u64 = 0,
     vram_mib: u64 = 0,
+    /// Opt-in error reports (cli/telemetry.zig): off unless explicitly turned on.
+    telemetry: Telemetry = .off,
+    /// `zn setup` asked the telemetry question once and remembers the answer.
+    telemetry_asked: bool = false,
 
     pub fn experts(self: *const SavedConfig) []const u8 {
         return self.experts_buf[0..self.experts_len];
@@ -136,6 +142,12 @@ pub fn parseConfig(raw: []const u8) SavedConfig {
     if (o.get("mtp")) |x| if (x == .string) {
         cfg.mtp = std.meta.stringToEnum(@TypeOf(cfg.mtp), x.string) orelse .auto;
     };
+    if (o.get("telemetry")) |x| if (x == .string) {
+        cfg.telemetry = std.meta.stringToEnum(Telemetry, x.string) orelse .off;
+    };
+    if (o.get("telemetry_asked")) |x| if (x == .bool) {
+        cfg.telemetry_asked = x.bool;
+    };
     inline for (.{ "ram_mib", "vram_mib" }) |k| if (o.get(k)) |x| if (x == .integer) {
         @field(cfg, k) = std.math.cast(u64, x.integer) orelse 0;
     };
@@ -155,7 +167,7 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
     }
     try w.print(",\n  \"ascii_only\": {},\n  \"ctx\": {d},\n  \"host\": \"{d}.{d}.{d}.{d}\",\n  \"tailscale\": {},\n  \"experts\": ", .{ cfg.ascii_only, cfg.ctx, cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.tailscale });
     try std.json.Stringify.value(cfg.experts(), .{}, &w);
-    try w.print(",\n  \"mtp\": \"{t}\",\n  \"ram_mib\": {d},\n  \"vram_mib\": {d}\n}}\n", .{ cfg.mtp, cfg.ram_mib, cfg.vram_mib });
+    try w.print(",\n  \"mtp\": \"{t}\",\n  \"ram_mib\": {d},\n  \"vram_mib\": {d},\n  \"telemetry\": \"{t}\",\n  \"telemetry_asked\": {}\n}}\n", .{ cfg.mtp, cfg.ram_mib, cfg.vram_mib, cfg.telemetry, cfg.telemetry_asked });
     return w.buffered();
 }
 
@@ -309,6 +321,10 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     cfg.tailscale = try tailscaleAsk(ask, out, cfg.tailscale);
     try showPlan(io, alloc, cfg, gpus, data_dir, out);
     try saveDeviceConfig(io, home, cfg);
+    // telemetry: asked once, after the main setup (cli/telemetry.zig); --yes never turns it on
+    _ = @import("telemetry.zig").setupAsk(ask, out, home, io, alloc, cfg.telemetry == .on) catch {};
+    // the answer is already in the file; re-read so the saved line below stays true
+    cfg = loadDeviceConfig(io, home);
     if (cfg.n_ordinals == 0) {
         try out.print("zn: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
     } else {
@@ -333,6 +349,8 @@ fn keepServeChoices(cfg: *SavedConfig, old: SavedConfig) void {
     cfg.mtp = old.mtp;
     cfg.ram_mib = old.ram_mib;
     cfg.vram_mib = old.vram_mib;
+    cfg.telemetry = old.telemetry;
+    cfg.telemetry_asked = old.telemetry_asked;
 }
 
 /// "Also reachable over Tailscale?" when this machine has a Tailscale address.
@@ -375,6 +393,8 @@ test "config: current format round trip" {
     try std.testing.expectEqual(@as(usize, 131072), back.ctx);
     cfg.host = .{ 0, 0, 0, 0 };
     cfg.tailscale = true;
+    cfg.telemetry = .on;
+    cfg.telemetry_asked = true;
     try std.testing.expect(cfg.setExperts("/x/\"e\".q4x"));
     cfg.mtp = .off;
     cfg.ram_mib = 24576;
@@ -382,6 +402,8 @@ test "config: current format round trip" {
     try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, more.host);
     try std.testing.expect(more.tailscale and more.mtp == .off and more.ram_mib == 24576 and more.vram_mib == 0);
     try std.testing.expectEqualStrings("/x/\"e\".q4x", more.experts());
+    try std.testing.expectEqual(Telemetry.on, more.telemetry);
+    try std.testing.expect(more.telemetry_asked);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const m = try mergeJson(arena.allocator(), "{\"other\": 1, \"ctx\": 5}", "{\"ctx\": 7}");

@@ -7,12 +7,23 @@ pub const panic = std.debug.FullPanic(onPanic);
 
 fn onPanic(msg: []const u8, addr: ?usize) noreturn {
     zinc.shutdown.restoreTerm();
+    zinc.telemetry.onCrash(msg, addr); // when on: report to the outbox, synchronously
     std.debug.defaultPanic(msg, addr);
 }
 
 pub fn main(init: std.process.Init) !u8 {
     // a job stopped by Ctrl+C at a safe point (sys/shutdown.zig)
-    return run(init) catch |e| if (e == error.Interrupted) zinc.shutdown.forced_code else e;
+    return run(init) catch |e| {
+        if (e == error.Interrupted) return zinc.shutdown.forced_code;
+        // fatal error exit: leave an opt-in report (never blocks, never when off)
+        const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+        const cmd = blk: {
+            const args = init.minimal.args.toSlice(init.arena.allocator()) catch break :blk "zn";
+            break :blk if (args.len > 1) args[1] else "zn";
+        };
+        zinc.telemetry.captureError(init.io, init.arena.allocator(), home, cmd, e);
+        return e;
+    };
 }
 
 fn run(init: std.process.Init) !u8 {
@@ -28,9 +39,16 @@ fn run(init: std.process.Init) !u8 {
 
     var err_buf: [1024]u8 = undefined;
     var err_w = zinc.cli_io.streaming_stderr(io, &err_buf);
-    const stderr = &err_w.interface;
+    // telemetry: stderr also feeds the report log ring (ring only; sent only when on)
+    var tee_buf: [512]u8 = undefined;
+    var tee = zinc.telemetry.Tee.init(&err_w.interface, &tee_buf);
+    const stderr = &tee.w;
 
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    // telemetry: remember home + command for the panic handler; start the sender when on
+    zinc.telemetry.initFor(io, arena, home, if (args.len > 1) args[1] else "zn");
+    // `zn telemetry ...` (on/off/status/preview; never sends except via the outbox drain)
+    if (args.len > 1 and std.mem.eql(u8, args[1], "telemetry")) return zinc.telemetry.run(io, init.gpa, home, args[2..], stdout);
     if (args.len < 2) {
         try zinc.ctl.commands(io, arena, home, stdout);
         return 0;

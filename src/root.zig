@@ -69,6 +69,7 @@ pub const pull = @import("cli/pull.zig");
 pub const pull_mtp = @import("cli/pull_mtp.zig");
 pub const zir_pull = @import("cli/zir_pull.zig");
 pub const wizard = @import("cli/wizard.zig");
+pub const telemetry = @import("cli/telemetry.zig");
 pub const doctor = @import("cli/doctor.zig");
 pub const vram_users = @import("cli/vram_users.zig");
 pub const metal_check = @import("cli/metal_check.zig");

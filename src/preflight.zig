@@ -295,6 +295,13 @@ pub fn probeBasic(io: std.Io, pf: *Result) void {
     zinc_probe_cuda(&pf.cuda, false);
 }
 
+/// The CUDA driver version code (cuDriverGetVersion, e.g. 12080), or 0 when no driver answered.
+pub fn driverVersionMaybe() u32 {
+    var p = std.mem.zeroes(CudaProbe);
+    zinc_probe_cuda(&p, false);
+    return @intCast(@max(0, p.driver_version));
+}
+
 pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
     var pf = Result{};
     const cfg = config.Config{};
