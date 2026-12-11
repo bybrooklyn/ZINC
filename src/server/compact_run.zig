@@ -57,11 +57,16 @@ pub const Env = struct {
 
 /// True when the work must stop: /stop, a gone client, shutdown, or the abort hook.
 pub fn aborted(e: *const Env) bool {
+    return abortedHard(e) or draftRace(e);
+}
+
+/// aborted() without the read-ahead draft: swapMode asks whether a *genuine* stop
+/// (not merely a running draft, which forbids the swap but lets the turn run) applies.
+fn abortedHard(e: *const Env) bool {
     if (shutdown.requested()) return true;
     if (e.stop) |s| if (s.load(.acquire)) return true;
     if (e.sink) |k| if (k.gone) return true;
     if (e.client_fd) |fd| if (clientGone(fd)) return true;
-    if (draftRace(e)) return true;
     if (e.abort) |a| if (a.f(a.ctx)) return true;
     return false;
 }
@@ -593,7 +598,7 @@ fn swapMode(a: Alloc, env: *Env, conv: *cs.Conv, force: bool, hard_ok: bool) Out
     if (!force and !at_hard and !hard_ok and n < retryAt(conv.id)) return .fits;
     // read-ahead: a running draft of this conversation forbids any swap (it prefills
     // the prompt we would shorten); checked after count, before any writer runs.
-    if (draftRace(env) and !aborted(env)) return .fits;
+    if (draftRace(env) and !abortedHard(env)) return .fits;
     if (env.sink) |s| s.zinc(a, .{ .type = "compacting", .tokens = n });
     if (aborted(env)) return fail(a, env, conv, n, error.Aborted);
     const use_hard = hard_ok or at_hard;

@@ -204,8 +204,20 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     const s1 = try lastStats(&r);
     const n1: usize = @intCast(s1.get("cache_n").?.integer + s1.get("prompt_n").?.integer);
     cfg.compact.at = @intCast(@divTrunc(n1 * 8, 10)); // the next send is over the trigger
-    var stub: ct.Stub = .{ .s = ct.good };
-    cr.test_writer = stub.writer();
+    // a writer that records whether a draft was running when a summary was written
+    const Rec = struct {
+        id: []const u8,
+        attempts: u8 = 0,
+        under_draft: u8 = 0,
+        fn f(ctx: *anyopaque, _: std.mem.Allocator, _: []const Value, _: u8) anyerror!compact.Sections {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.attempts += 1;
+            if (@import("draft.zig").running(self.id)) self.under_draft += 1;
+            return ct.good;
+        }
+    };
+    var rec: Rec = .{ .id = r.id };
+    cr.test_writer = .{ .ctx = &rec, .f = Rec.f };
     defer cr.test_writer = null;
     // a draft with a long typed text (whitespace-cut, so it prefills): run it on its
     // own thread through the same cfg the send uses (the scheduler picks its slot)
@@ -218,20 +230,51 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     try http.writeAll(fds[1], dreq);
     const dth = try std.Thread.spawn(.{}, http.testConnection, .{ gpa, cfg, fds[0] });
     // wait until the draft's ticket is filed (running()), then send: the send's
-    // pre-turn compaction must see the draft and store nothing
+    // pre-turn compaction must see the draft and store nothing. Hold the scheduler
+    // so the draft cannot finish (it reuses the slot's whole history, so it would
+    // otherwise complete during the send's token count); release it once the send's
+    // own ticket is filed, i.e. after its swap check.
     const draft = @import("draft.zig");
     var waited: usize = 0;
     while (!draft.running(r.id)) : (waited += 1) {
         if (waited > 30_000) return error.Timeout;
         std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     }
-    const reply = try post(&r, cfg, text);
+    sched.hold.store(true, .release);
+    const Sender = struct {
+        r: *ct.Rig,
+        cfg: http.ServerConfig,
+        text: []const u8,
+        reply: []const u8 = "",
+        err: ?anyerror = null,
+        fn run(s: *@This()) void {
+            s.reply = post(s.r, s.cfg, s.text) catch |e| {
+                s.err = e;
+                return;
+            };
+        }
+    };
+    var sender: Sender = .{ .r = &r, .cfg = cfg, .text = text };
+    const sth = try std.Thread.spawn(.{}, Sender.run, .{&sender});
+    waited = 0;
+    while (sched.waiting() == 0) : (waited += 1) {
+        if (waited > 30_000) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    sched.hold.store(false, .release);
+    sth.join();
+    if (sender.err) |e| return e;
+    const reply = sender.reply;
     try std.testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
     try std.testing.expect(std.mem.indexOf(u8, reply, "already being written") == null);
+    // no compaction before the turn (it would stream a "compacted" event), and the
+    // turn itself generated normally: a draft forbids the swap, it must not stop the send
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"type\":\"compacted\"") == null);
     dth.join();
     _ = std.c.close(fds[1]);
+    try std.testing.expectEqual(@as(u8, 0), rec.under_draft); // no summary was written under the draft
     var c = try r.load();
     defer c.deinit();
-    try std.testing.expectEqual(@as(usize, 0), c.compactions.items.len); // the draft forbade the swap
-    try std.testing.expectEqual(@as(u8, 0), stub.attempts); // and no summary was written under it
+    const stats = c.msgs.items[c.msgs.items.len - 1].object.get("stats").?;
+    try std.testing.expect(stats.object.get("stopped").?.bool == false);
 }
