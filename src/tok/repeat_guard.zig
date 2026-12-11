@@ -1,6 +1,6 @@
-//! Zinc's harness repetition guard (token level): a reply is looping when some
-//! n-gram span repeats 3+ times, or the same paragraph is restated 3+ times.
-//! Wired into Session, chat and the HTTP layer so a looping reply stops cleanly.
+//! Zinc's repetition guard (token level): a reply is looping when some n-gram span
+//! repeats 3+ times, or the same paragraph is restated 3+ times. Wired into Session,
+//! chat and the HTTP layer (harness and /v1 turns) so a looping reply stops cleanly.
 const std = @import("std");
 
 pub const max_span = 128;

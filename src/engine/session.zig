@@ -131,8 +131,8 @@ pub const Session = struct {
     think: ?*think_budget.Budget = null,
     /// Token counts of the reply being generated (sampler penalties), set by streamPlain.
     counts: ?*sampler.Counts = null,
-    /// Set by harness callers (zn chat / the agent loop): the repeat guard ends a
-    /// looping reply. /v1 never sets it, so API replies are never cut or altered.
+    /// Set by the caller (zn chat, the agent loop, /v1 turns): the repeat guard ends a
+    /// looping reply. Never altered: harness callers add a note, /v1 says length.
     guard_repeat: bool = false,
     /// Repetition guard (tok/repeat_guard.zig): a looping reply ends cleanly with
     /// `looping` set. Owned by the session while generating.
@@ -634,6 +634,7 @@ pub const Session = struct {
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
         self.granted = null;
+        self.looping = false; // the runner sets it only on a clean end: never a stale one
         if (self.runner) |r| {
             const Erased = struct {
                 fn cb(p: *anyopaque, id: u32) anyerror!void {
@@ -645,7 +646,6 @@ pub const Session = struct {
         self.last_fit = null;
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
-        self.looping = false;
         if (self.guard_repeat and self.guard == null) {
             self.guard_owned = repeat_guard.Guard.init(self.gpa, 0) catch null;
             if (self.guard_owned) |*gg| {

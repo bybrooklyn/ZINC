@@ -199,6 +199,11 @@ pub fn thinkClock() think_req.TimeCap {
     return .{ .seconds = think_req.seconds(), .rate_x10 = last_rate.load(.monotonic) };
 }
 
+/// A reply cut at max_tokens or by the repeat guard: the API's length / max_tokens.
+fn cutShort(lm: *const engine.Session) bool {
+    return lm.truncated or lm.looping;
+}
+
 pub fn freshSeed(io: ?std.Io) u64 {
     var b: [8]u8 = undefined;
     if (io) |i| {
@@ -1608,17 +1613,19 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const stop_id = tok.special_to_id.get("<|im_end|>");
             lm.generation_usage = &measurements;
             defer lm.generation_usage = null;
+            lm.guard_repeat = feats.repeat_guard;
+            defer lm.guard_repeat = false;
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
-            usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = lm.truncated };
+            usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = cutShort(lm) };
             reply_usage = usage;
             cached = ChatTimings.cachedOf(lm);
             logUsage(measurements, prompt.ids.len, lm);
-            reply_truncated = lm.truncated;
+            reply_truncated = cutShort(lm);
             const text = try tok.decode(alloc, gen_ids);
             errdefer alloc.free(text);
             const cut = cutAtStop(text, gp.stops);
-            // API replies are never cut or altered for repetition: no loop note here.
+            // a looping reply ends as at max_tokens (finish length); no loop note on an API turn
             if (cut.len == text.len) break :blk text;
             const result = try alloc.dupe(u8, cut);
             alloc.free(text);
@@ -1761,7 +1768,7 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
     defer lm.generation_usage = null;
     defer logUsage(meas, prompt.ids.len, lm);
     const produced = try lm.generateStream(alloc, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &live, Live.onToken);
-    live.em.truncated = lm.truncated;
+    live.em.truncated = cutShort(lm);
     try live.dec.feed(live.filt.rest(), &live.em, Em.onEvent);
     try live.dec.flush(&live.em, Em.onEvent);
     const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced });
@@ -1937,7 +1944,7 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
     defer lm.generation_usage = null;
     defer logUsage(usage, prompt_ids.len, lm);
     if (lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken)) |_| {
-        reply_truncated = lm.truncated;
+        reply_truncated = cutShort(lm);
     } else |err| {
         if (err != error.StopSequence) return err;
         reply_truncated = false;
@@ -2066,7 +2073,7 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
     defer lm.generation_usage = null;
     defer logUsage(meas, prompt_ids.len, lm);
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
-    reply_truncated = lm.truncated;
+    reply_truncated = cutShort(lm);
     try ctx.dec.feed(ctx.filt.rest(), &ctx, LiveAnt.onEvent);
     try ctx.dec.flush(&ctx, LiveAnt.onEvent);
     try ctx.close();
@@ -2597,6 +2604,8 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         };
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
+        lm.guard_repeat = feats.repeat_guard; // a looping reply ends with finish length
+        defer lm.guard_repeat = false;
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
@@ -4126,6 +4135,7 @@ test {
     _ = @import("tools_http.zig");
     _ = @import("agent_http_test.zig");
     _ = @import("grammar_http_test.zig");
+    _ = @import("api_guard_test.zig");
     _ = @import("vision_http_test.zig");
     _ = @import("http_proxy_test.zig");
 }

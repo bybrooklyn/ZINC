@@ -636,8 +636,8 @@ pub const Scheduler = struct {
 
     /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
     /// history is what the client was given and its next turn reuses it.
-    /// Harness turns (t.guard_repeat): the repeat guard is installed here, since the
-    /// scheduler path hands off before Session.installs its own (lane.zig).
+    /// With t.guard_repeat (harness and /v1 turns) the repeat guard is installed here, since
+    /// the scheduler path hands off before Session installs its own (lane.zig).
     pub fn emitWatched(s: *Scheduler, t: *Ticket, tok: u32) bool {
         if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) return s.emit(t, tok);
         if (t.guard_repeat) {

@@ -463,6 +463,8 @@ turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Fea
 | Pasted-URL prefetch | never | never | yes |
 | Read-ahead drafts, auto compaction | never | never | yes (compaction only when built) |
 | Thinking budget | client's explicit (`budget_tokens`/effort), else `high` and about 90 s at the measured rate; Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
+| Repeat guard (looping reply) | yes: ends it, `finish_reason: length` | yes | yes: ends it (`zn chat` adds a note) |
+| Doom guard (a failing tool call repeated) | never | never | yes |
 | Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
 
 Opting in to Zinc's tools, per request: `"zinc_tools": true` in the body or
@@ -482,8 +484,10 @@ answers. `ZINC_THINK_SECONDS` sets the seconds, `0` turns it off (owner decision
 Remote `zn chat` marks its `/v1/chat/completions` requests with `X-Zinc-Mode: harness`
 (read in `turn_mode.classify` where the mode is decided): the server treats that turn as a
 harness turn — Zinc's repeat/doom guards and Qwen sampling defaults apply, and the tools
-opt-in below is implied. A plain `/v1` client without the header stays an API turn: no
-guards, no injected defaults (only fields it sent, over the neutral base).
+opt-in below is implied. A plain `/v1` client without the header stays an API turn: only the
+repeat guard (owner decision 2026-12-11: a looping reply ends with `length`, not at
+`max_tokens`, 131072 by default), no doom guard, no injected defaults (only fields it sent,
+over the neutral base).
 - Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
   when it has nothing else to run, the tokens every new chat starts with (the template's first
   turn with the tool schemas, then the stable turn) and keeps the state as the shared prefix

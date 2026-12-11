@@ -20,10 +20,10 @@ pub const Ticket = struct {
     prng: std.Random.DefaultPrng,
     /// Token counts of this reply (sampler penalties), the scheduler's until done.
     counts: sampler.Counts = .{},
-    /// Harness turn (Session.guard_repeat at submit): the scheduler installs the
-    /// repeat guard itself, since the handoff to lane.run never reaches Session's.
+    /// Session.guard_repeat at submit: the scheduler installs the repeat guard
+    /// itself, since the handoff to lane.run never reaches Session's.
     guard_repeat: bool = false,
-    /// Reply was cut for repetition (harness only); read back by lane.run.
+    /// Reply was cut for repetition; read back by lane.run.
     looping: bool = false,
     guard: ?@import("../tok/repeat_guard.zig").Guard = null,
     /// The request's grammar (Session.constraint): only the scheduler touches it until done.
