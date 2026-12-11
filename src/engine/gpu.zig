@@ -1581,6 +1581,8 @@ pub const Gpu = struct {
         if (w.q8 and !w.fact and w.gl == 6 and self.act8 and m.cols % 64 == 0 and (dec_rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             try self.quantRows(x, m.cols, n, keep);
+            // its 16-byte reads: w a cuMemAlloc base + whole q8RowBytes rows, bq a base
+            if (comptime !hal.metal) if (!hal.vulkan()) std.debug.assert(pw % 16 == 0 and self.bq % 16 == 0);
             var pq = self.bq;
             var ps = self.bs;
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };

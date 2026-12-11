@@ -15,6 +15,16 @@ __device__ __forceinline__ int zdp4a(int a, int b, int c) {
 }
 #define __dp4a zdp4a
 #endif
+// clang (the sm_61 build) aligns *(int4 *)(sW + i) as sW's char, not as int4: a byte at a
+// time unless AL says 16. A uint4 copied memory to memory goes as two 8-byte halves, a zu4
+// as one 16-byte load. nvcc vectorizes all of these (mv_spec_test checks the sm_61 PTX).
+#if defined(__clang__) && !defined(ZINC_HIP)
+#define AL(p, n) __builtin_assume_aligned((p), (n))
+typedef unsigned zu4 __attribute__((ext_vector_type(4)));
+#else
+#define AL(p, n) (p)
+typedef uint4 zu4;
+#endif
 
 enum { BF16, F16, F32 };
 
@@ -1275,9 +1285,9 @@ extern "C" __global__ void k_xloop_copy(const unsigned long long *src, unsigned 
     for (int j = 0; j < 4; j++) {
         const unsigned char *a = (const unsigned char *)src[4 * t + j];
         unsigned char *b = scratch + t * sbytes + off[j];
-        if ((((size_t)a | n[j]) & 15) == 0) {
-            const uint4 *a4 = (const uint4 *)a;
-            uint4 *b4 = (uint4 *)b;
+        if ((((size_t)a | n[j]) & 15) == 0) { // (b: slot and offsets are multiples of 16, xcache.offsets)
+            const zu4 *a4 = (const zu4 *)a;
+            zu4 *b4 = (zu4 *)b;
             for (size_t i = i0; i < n[j] / 16; i += step) b4[i] = a4[i];
         } else {
             const unsigned short *a2 = (const unsigned short *)a; // (scales: 2-byte aligned)
@@ -1831,14 +1841,14 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8(const unsigned char *w
         {
             unsigned r = tid >> 2, c = tid & 3;
             int4 v = make_int4(0, 0, 0, 0);
-            if (r0 + r < rows) v = *(const int4 *)(w + (size_t)(r0 + r) * rb + g * 64 + c * 16);
-            *(int4 *)(sW + r * MM_S + c * 16) = v;
+            if (r0 + r < rows) v = *(const int4 *)AL(w + (size_t)(r0 + r) * rb + g * 64 + c * 16, 16);
+            *(int4 *)AL(sW + r * MM_S + c * 16, 16) = v;
         }
         if (tid < 128) {
             unsigned t = tid >> 2, c = tid & 3;
             int4 v = make_int4(0, 0, 0, 0);
-            if (t0 + t < n) v = *(const int4 *)(xq + (size_t)(t0 + t) * cols + g * 64 + c * 16);
-            *(int4 *)(sX + t * MM_S + c * 16) = v;
+            if (t0 + t < n) v = *(const int4 *)AL(xq + (size_t)(t0 + t) * cols + g * 64 + c * 16, 16);
+            *(int4 *)AL(sX + t * MM_S + c * 16, 16) = v;
         } else if (tid < 192) {
             unsigned r = tid - 128;
             sws[r] = r0 + r < rows ? __half2float(((const __half *)(w + (size_t)(r0 + r) * rb + cols))[g]) : 0.f;
@@ -1854,11 +1864,11 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8(const unsigned char *w
             for (int k = 0; k < 4; k++) ai[r][k] = 0;
 #pragma unroll
         for (int c = 0; c < 4; c++) {
-            int4 w0 = *(const int4 *)(sW + tr * MM_S + c * 16);
-            int4 w1 = *(const int4 *)(sW + (tr + 32) * MM_S + c * 16);
+            int4 w0 = *(const int4 *)AL(sW + tr * MM_S + c * 16, 16);
+            int4 w1 = *(const int4 *)AL(sW + (tr + 32) * MM_S + c * 16, 16);
 #pragma unroll
             for (int k = 0; k < 4; k++) {
-                int4 xv = *(const int4 *)(sX + (tt + 8 * k) * MM_S + c * 16);
+                int4 xv = *(const int4 *)AL(sX + (tt + 8 * k) * MM_S + c * 16, 16);
                 ai[0][k] = dp4a4(w0, xv, ai[0][k]);
                 ai[1][k] = dp4a4(w1, xv, ai[1][k]);
             }
@@ -2767,7 +2777,7 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
     auto fetch = [&](unsigned g) {
         if (tid < 8 * TB / 16) pr = ((const int4 *)(m + ((size_t)(rt0 + tid / (TB / 16)) * ng + g) * TB))[tid % (TB / 16)];
         unsigned t = tid >> 3;
-        px = srow[t] != 0xffffffffu ? *(const int4 *)(xq + (size_t)srow[t] * cols + g * 128 + (tid & 7) * 16) : make_int4(0, 0, 0, 0);
+        px = srow[t] != 0xffffffffu ? *(const int4 *)AL(xq + (size_t)srow[t] * cols + g * 128 + (tid & 7) * 16, 16) : make_int4(0, 0, 0, 0);
         if (tid < 64) {
             pf = 0.5f * __half2float(__ushort_as_half(ms[((size_t)(rt0 + (tid >> 3)) * ng + g) * 8 + (tid & 7)]));
         } else if (tid < 64 + 2 * XP_TN) {
@@ -2778,7 +2788,7 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
     fetch(0);
     for (unsigned g = 0; g < ng; g++) {
         if (tid < 8 * TB / 16) ((int4 *)raw)[tid] = pr;
-        *(int4 *)(sX + (tid >> 3) * XP_S + (tid & 7) * 16) = px;
+        *(int4 *)AL(sX + (tid >> 3) * XP_S + (tid & 7) * 16, 16) = px;
         if (tid < 64) sws[tid] = pf;
         else if (tid < 64 + 2 * XP_TN) sxs[tid - 64] = pf;
         __syncthreads();
@@ -2792,12 +2802,12 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
                 lo = ((nib4<1>(b0, 0) | nib4<2>(b1, 0) | nib4<3>(b2, 0)) + 0x79797979u) ^ 0x80808080u;
                 hi = ((nib4<1>(b0, 1) | nib4<2>(b1, 1) | nib4<3>(b2, 1)) + 0x79797979u) ^ 0x80808080u;
             } else { // 2c - 15 the same way
-                unsigned v = *(const unsigned *)(raw + rt * 512 + s * 32 + rr * 4);
+                unsigned v = *(const unsigned *)AL(raw + rt * 512 + s * 32 + rr * 4, 4);
                 unsigned a = v & 0x0F0F0F0Fu, b = (v >> 4) & 0x0F0F0F0Fu;
                 lo = ((__byte_perm(a, b, 0x5140) << 1) + 0x71717171u) ^ 0x80808080u;
                 hi = ((__byte_perm(a, b, 0x7362) << 1) + 0x71717171u) ^ 0x80808080u;
             }
-            *(uint2 *)(sW + r * XP_S + s * 8) = make_uint2(lo, hi);
+            *(uint2 *)AL(sW + r * XP_S + s * 8, 8) = make_uint2(lo, hi);
         }
         __syncthreads();
 #if XP_MMA
@@ -2837,11 +2847,11 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
                 for (int q = 0; q < 4; q++) ai[r][q] = 0;
 #pragma unroll
             for (int c = 0; c < 4; c++) {
-                int4 w0 = *(const int4 *)(sW + tr * XP_S + h * 64 + c * 16);
-                int4 w1 = *(const int4 *)(sW + (tr + 32) * XP_S + h * 64 + c * 16);
+                int4 w0 = *(const int4 *)AL(sW + tr * XP_S + h * 64 + c * 16, 16);
+                int4 w1 = *(const int4 *)AL(sW + (tr + 32) * XP_S + h * 64 + c * 16, 16);
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
-                    int4 xv = *(const int4 *)(sX + (tt + 8 * q) * XP_S + h * 64 + c * 16);
+                    int4 xv = *(const int4 *)AL(sX + (tt + 8 * q) * XP_S + h * 64 + c * 16, 16);
                     ai[0][q] = dp4a4(w0, xv, ai[0][q]);
                     ai[1][q] = dp4a4(w1, xv, ai[1][q]);
                 }

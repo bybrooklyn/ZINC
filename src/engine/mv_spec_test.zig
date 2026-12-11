@@ -54,6 +54,36 @@ test "every (width, T, RW) matvec is in both PTX builds" {
     }
 }
 
+/// Kernel `name`'s loads in `ptx`: 16-byte ones, and single bytes from shared memory.
+fn loads(ptx: []const u8, name: []const u8) ![2]usize {
+    var buf: [64]u8 = undefined;
+    const at = std.mem.indexOf(u8, ptx, try std.fmt.bufPrint(&buf, ".entry {s}(", .{name})) orelse return error.NoKernel;
+    const end = std.mem.indexOfPos(u8, ptx, at, "\n}") orelse return error.NoKernel;
+    var n: [2]usize = .{ 0, 0 };
+    var lines = std.mem.tokenizeScalar(u8, ptx[at..end], '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const op = words.next() orelse continue;
+        if (!std.mem.startsWith(u8, op, "ld.")) continue;
+        if (std.mem.indexOf(u8, op, ".v4.") != null) n[0] += 1;
+        if (std.mem.startsWith(u8, op, "ld.shared.")) for ([_][]const u8{ ".b8", ".u8", ".s8" }) |s| {
+            n[1] += @intFromBool(std.mem.endsWith(u8, op, s));
+        };
+    }
+    return n;
+}
+
+test "the sm_61 PTX reads the prefill tiles and the loop's copies 16 bytes at a time" {
+    // clang lost int4's alignment on the shared tiles (a byte at a time: GEMMs 4-14x slower)
+    // and copied uint4s as 8-byte halves (matvec.cu AL, zu4); nvcc's loads are the yardstick
+    for ([_][]const u8{ "mm_q8q8", "k_xpf_gu", "k_xpf_dn", "k_xloop_copy" }) |k| {
+        const nv = try loads(@embedFile("../gpu/matvec.ptx"), k);
+        const got = try loads(@embedFile("../gpu/matvec_sm61.ptx"), k);
+        try testing.expect(nv[0] > 0 and got[0] >= nv[0]);
+        try testing.expect(got[1] <= 8); // (k_xpf_gu's bit planes: 3)
+    }
+}
+
 /// y for every T and RW of a shape against the generic kernel: bit for bit at the default T.
 fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: usize, cols: usize) !void {
     const raw = try a.alloc(u16, rows * cols);

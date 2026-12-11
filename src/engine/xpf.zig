@@ -353,6 +353,8 @@ pub const XPf = struct {
                 x.own |= @as(u8, 1) << @intCast(i);
             }
         }
+        // xpTile reads rows of xq and aq (H, I multiples of 128) 16 bytes at a time
+        if (comptime !hal.metal) if (!hal.vulkan()) std.debug.assert(x.xq % 16 == 0 and x.aq % 16 == 0);
     }
 
     /// Give the VRAM back between prefills (decode's cache and attention want it); the next
