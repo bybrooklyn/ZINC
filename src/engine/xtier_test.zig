@@ -205,19 +205,17 @@ test "round: hysteresis keeps a resident expert the byte budget cannot re-add (b
     for (layers, model.layers) |*d, ly| d.* = ly.moe.bp.?;
     const t = try xtier.Tiers.create(gpa, layers, mapped, 0, false);
     defer t.destroy(gpa);
-    const n = t.counts.len;
-    // expert 0 of layer 0 is resident with a just-above-cutoff count; every other expert
-    // is hotter but not resident. The budget fits exactly one expert, so the wanted set
-    // offers swapping the resident one out for the hottest. Hysteresis must keep it:
-    // its count clears hyst * cutoff. (The audit form would also keep it; this round()
-    // test pins the behaviour either way and exercises the swap branch.)
-    @memset(t.hot, false);
-    t.hot[0] = true;
-    for (t.counts, 0..) |*c, i| c.store(if (i == 0) 60 else 100, .monotonic); // cut=100, floor=50
+    // expert 0 of layer 0 is resident; then, in one window, every other expert is a little
+    // hotter. The budget fits exactly one expert, so the round could swap it for the
+    // hottest. Hysteresis must keep it: 60 clears hyst * 100.
     t.hyst = 0.5;
-    t.max_hot = n;
+    t.max_hot = t.counts.len;
     const keep = t.expert_bytes[0];
     t.budget.store(keep, .release);
+    t.counts[0].store(60, .monotonic);
+    t.round(std.math.maxInt(u64));
+    try testing.expect(t.hot[0]);
+    for (t.counts, 0..) |*c, i| c.store(if (i == 0) 60 else 100, .monotonic);
     t.round(std.math.maxInt(u64));
     try testing.expect(t.hot[0]); // the resident expert survived the round
     var resident_bytes: u64 = 0;
