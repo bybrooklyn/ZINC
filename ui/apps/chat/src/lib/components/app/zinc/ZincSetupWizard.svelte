@@ -4,6 +4,7 @@
 	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
 	import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
 	import { onDestroy, onMount } from 'svelte';
+	import { retryPath, type SetupPath } from './setup-retry.ts';
 
 	interface SetupStatus {
 		set_up: boolean;
@@ -39,6 +40,7 @@
 	let status = $state<SetupStatus | null>(null);
 	let phase = $state<'choose' | 'running' | 'restarting'>('choose');
 	let advanced = $state(false);
+	let started = $state<SetupPath | null>(null);
 	let mtp = $state(false);
 	let gpu = $state(true);
 	let ctx = $state(0);
@@ -89,11 +91,13 @@
 
 	async function startPackage() {
 		error = null;
+		started = 'package';
 		if (await post('./zinc/setup/start', { ctx, package: true, gpu })) phase = 'running';
 	}
 
 	async function start() {
 		error = null;
+		started = 'raw';
 		if (await post('./zinc/setup/start', { ctx, download: true, experts: true, gpu, mtp }))
 			phase = 'running';
 	}
@@ -244,7 +248,12 @@
 				</div>
 			{:else if job?.done && job.error}
 				<p class="text-body-sm text-destructive">{job.error}</p>
-				<Button class="w-full" onclick={status.package.offered && !status.package.ok ? startPackage : start}>
+				<Button
+					class="w-full"
+					onclick={retryPath(started, !!status.package.offered && !status.package.ok) === 'package'
+						? startPackage
+						: start}
+				>
 					Try again
 				</Button>
 			{:else if phase === 'restarting'}
