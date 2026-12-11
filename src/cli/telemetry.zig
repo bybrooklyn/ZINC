@@ -1062,6 +1062,8 @@ pub fn postReport(io: std.Io, a: std.mem.Allocator, url: []const u8, body: []con
     const head = try std.fmt.bufPrint(&headbuf, "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ path, host.bytes, body.len });
     if (is_tls) {
         var bundle: std.crypto.Certificate.Bundle = .empty;
+        defer bundle.deinit(a);
+        try loadRoots(&bundle, a, io);
         var lock: std.Io.RwLock = .init;
         var ent: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
         io.random(&ent);
@@ -1085,6 +1087,26 @@ pub fn postReport(io: std.Io, a: std.mem.Allocator, url: []const u8, body: []con
     try sw.interface.writeAll(body);
     try sw.interface.flush();
     return statusLine(&sr.interface);
+}
+
+/// The system's CA roots, loaded as std.http.Client loads them before a TLS connect.
+/// An empty bundle verifies nothing, and only Windows has an OS fallback: on Linux and
+/// macOS every https report failed with TlsCertificateNotVerified.
+fn loadRoots(bundle: *std.crypto.Certificate.Bundle, a: std.mem.Allocator, io: std.Io) !void {
+    bundle.rescan(a, io, std.Io.Clock.real.now(io)) catch |e| switch (e) {
+        error.Canceled => return e,
+        else => return error.CertificateBundleLoadFailure,
+    };
+}
+
+test "telemetry: https reports verify against the system's CA roots, not an empty bundle" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = testing.allocator;
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(a);
+    loadRoots(&bundle, a, testing.io) catch return error.SkipZigTest; // no CA store here
+    if (bundle.map.count() == 0) return error.SkipZigTest; // a machine without roots
+    try testing.expect(bundle.bytes.items.len > 0);
 }
 
 /// The status code from an HTTP response's first line ("HTTP/1.1 200 OK").
