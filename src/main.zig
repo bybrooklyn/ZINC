@@ -289,9 +289,9 @@ fn run(init: std.process.Init) !u8 {
             return zinc.long_bench.run(io, arena, stdout);
         }
         if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) {
-            if (try zinc.cli_io.badBenchExperts(args[3..], stdout)) |c| return c;
-            if (args.len > 3 and std.mem.eql(u8, args[3], "--prefill-gpu")) return zinc.xpf_bench.run(io, arena, stdout);
-            return zinc.expert_bench.run(io, arena, stdout);
+            const o = zinc.cli_io.parseBenchExperts(args[3..]) orelse return zinc.cli_io.badBenchExperts(args[3..], stdout);
+            if (o.prefill_gpu) return zinc.xpf_bench.run(io, arena, o.threads, stdout);
+            return zinc.expert_bench.run(io, arena, o.threads, stdout);
         }
         if (args.len > 2 and std.mem.eql(u8, args[2], "defer")) return zinc.defer_bench.run(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "prefetch")) return zinc.prefetch_bench.main(io, arena, args[3..], stdout);
