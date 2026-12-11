@@ -205,6 +205,9 @@ pub const Gen = struct { prompt: usize, reused: usize, produced: usize, prompt_n
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 
+/// What a turn cut short by the context says (the context_full event's message).
+pub const context_full_text = "stopped: the next tool step does not fit the context (compact or start a new conversation)";
+
 pub const Outcome = struct {
     arena: std.heap.ArenaAllocator,
     content: []const u8 = "",
@@ -234,6 +237,8 @@ pub const Outcome = struct {
     /// turn. Set by the caller (agent.chatTurn keys it on turn_mode.features);
     /// false: API turns stay faithful (one-shot runs only).
     harness_warm: bool = false,
+    /// The turn stopped because its next step did not fit the context (finish "length").
+    context_full: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
     /// The turn's sources: one number per page (n, title, url, domain, date).
@@ -387,8 +392,13 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         const last = finishing or n + 1 >= env.max_steps;
         const choice: Choice = if (last) .none else if (n == 0) .request else .auto;
         const r = env.gen.step(env.gen.ctx, a, ids, choice, sink) catch |e| {
-            // a later step past the context ends the turn with what it has
+            // a later step past the context ends the turn with what it has, and says so:
+            // finish "length", an event for the UI and CLI, a line in the server's log
             if (n > 0 and (e == error.ContextTooLong or e == error.ContextTooLargeForMemory)) {
+                o.truncated = true;
+                o.context_full = true;
+                std.debug.print("zn: tool loop stopped at step {d}: the next step does not fit ({s}, {d} tokens)\n", .{ n, @errorName(e), ids.len });
+                try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"context_full\",\"step\":{d},\"tokens\":{d},\"error\":\"{s}\",\"message\":\"{s}\"}}", .{ n, ids.len, @errorName(e), context_full_text }) });
                 try sink.send(.{ .round_end = n });
                 break;
             }
@@ -1161,4 +1171,5 @@ fn sendEnd(a: std.mem.Allocator, sink: Sink, s: Step) !void {
 
 test {
     _ = @import("loop_test.zig");
+    _ = @import("loop_limit_test.zig");
 }

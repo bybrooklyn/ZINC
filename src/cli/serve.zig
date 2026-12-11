@@ -518,7 +518,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .grammar_vocab = if (gv) |*v| v else null,
         .experts_mode = load.experts_mode,
         .conv_store = cstore,
-        .compact = .{ .at = compact_at orelse 131072, .provisional = compact_at == null },
+        .compact = .{ .at = compact_at orelse @import("../server/compact.zig").defaultAt(fit), .provisional = compact_at == null },
         .home = home,
         .restart = restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),

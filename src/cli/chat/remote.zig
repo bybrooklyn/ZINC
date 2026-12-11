@@ -262,6 +262,11 @@ const Stream = struct {
             if (s.sink.tool) |f| try f(s.sink.ctx, json, str(o.get("summary")) orelse "", str(o.get("preview")) orelse "", ok, ms);
             return;
         }
+        if (std.mem.eql(u8, typ, "context_full")) { // the stats line says why the turn was cut
+            s.stats.context_full = true;
+            s.stats.truncated = true;
+            return;
+        }
         if (std.mem.eql(u8, typ, "tool_approval")) {
             const id = str(o.get("id")) orelse return;
             const conv = str(o.get("conversation")) orelse "";
