@@ -10,6 +10,10 @@
 		serving: boolean;
 		can_set_up: boolean;
 		data_dir: string | null;
+		package: {
+			ok: boolean;
+			offered: { name: string; bytes: number; gib: number; repo: string } | null;
+		};
 		checkpoint: { ok: boolean; missing_shards: number | null };
 		experts: boolean;
 		mtp: boolean;
@@ -18,7 +22,7 @@
 		job: {
 			running: boolean;
 			done: boolean;
-			step: 'download' | 'experts' | 'mtp' | null;
+			step: 'package' | 'download' | 'experts' | 'mtp' | null;
 			line: string;
 			percent: number | null;
 			error: string | null;
@@ -26,6 +30,7 @@
 	}
 
 	const STEP_NAMES = {
+		package: 'Downloading the ready-made package',
 		download: 'Downloading the model (~104 GiB, resumable)',
 		experts: 'Compiling the experts file (GPTQ, 13 GB)',
 		mtp: 'Downloading the MTP head (1.7 GB)'
@@ -33,6 +38,7 @@
 
 	let status = $state<SetupStatus | null>(null);
 	let phase = $state<'choose' | 'running' | 'restarting'>('choose');
+	let advanced = $state(false);
 	let mtp = $state(false);
 	let gpu = $state(true);
 	let ctx = $state(0);
@@ -81,6 +87,11 @@
 		return false;
 	}
 
+	async function startPackage() {
+		error = null;
+		if (await post('./zinc/setup/start', { ctx, package: true, gpu })) phase = 'running';
+	}
+
 	async function start() {
 		error = null;
 		if (await post('./zinc/setup/start', { ctx, download: true, experts: true, gpu, mtp }))
@@ -107,6 +118,7 @@
 
 	// a server in setup mode always shows it (ready: a button to start chatting)
 	let show = $derived(status !== null && !status.serving && (status.can_set_up || !status.set_up));
+	let ready = $derived(!!status && (status.package.ok || (status.checkpoint.ok && status.experts)));
 	let job = $derived(status?.job);
 </script>
 
@@ -116,6 +128,27 @@
 		<span class="font-medium">{name}</span>
 		<span class="text-caption text-muted-foreground">{detail}</span>
 	</li>
+{/snippet}
+
+{#snippet ctxControls()}
+	<div class="space-y-3 text-body-sm">
+		<label class="flex items-center gap-2">
+			<input bind:checked={gpu} type="checkbox" />
+			Use the GPU
+		</label>
+		<div class="space-y-1">
+			<div class="font-medium">Context window</div>
+			{#each status!.contexts as c (c.tokens)}
+				<label class="flex items-center gap-2">
+					<input bind:group={ctx} name="zinc-ctx" type="radio" value={c.tokens} />
+					{c.tokens.toLocaleString()} tokens
+					<span class="text-caption text-muted-foreground">
+						{c.gib.toFixed(1)} GiB of RAM{c.tokens === status!.recommended_ctx ? ' · recommended here' : ''}
+					</span>
+				</label>
+			{/each}
+		</div>
+	</div>
 {/snippet}
 
 {#if show && status}
@@ -134,6 +167,17 @@
 			</div>
 
 			<ul class="space-y-1 text-body-sm">
+				{#if status.package.ok || status.package.offered}
+					{@render item(
+						status.package.ok,
+						'Model package',
+						status.package.ok
+							? 'downloaded (signed)'
+							: status.package.offered
+								? `ready-made ${status.package.offered.name} variant, ${status.package.offered.gib.toFixed(1)} GiB, signed`
+								: ''
+					)}
+				{/if}
 				{@render item(
 					status.checkpoint.ok,
 					'Model',
@@ -155,32 +199,38 @@
 				<p class="text-body-sm">
 					Run <code>zn setup --web</code> (or <code>zn setup</code>) on this machine to set it up.
 				</p>
-			{:else if phase === 'choose' && !job?.done && !(status.checkpoint.ok && status.experts)}
-				<div class="space-y-3 text-body-sm">
-					<label class="flex items-center gap-2">
-						<input bind:checked={mtp} disabled={status.mtp} type="checkbox" />
-						Also download the MTP head (for speculative decoding)
-					</label>
-					<label class="flex items-center gap-2">
-						<input bind:checked={gpu} type="checkbox" />
-						Use the GPU
-					</label>
-					<div class="space-y-1">
-						<div class="font-medium">Context window</div>
-						{#each status.contexts as c (c.tokens)}
-							<label class="flex items-center gap-2">
-								<input bind:group={ctx} name="zinc-ctx" type="radio" value={c.tokens} />
-								{c.tokens.toLocaleString()} tokens
-								<span class="text-caption text-muted-foreground">
-									{c.gib.toFixed(1)} GiB of RAM{c.tokens === status.recommended_ctx
-										? ' · recommended here'
-										: ''}
-								</span>
-							</label>
-						{/each}
+			{:else if phase === 'choose' && !job?.done && !ready}
+				{#if status.package.offered}
+					<div class="space-y-3 text-body-sm">
+						<p class="text-muted-foreground">
+							The ready-made package needs no checkpoint download or experts compile, and
+							is checked against its signature as it downloads.
+						</p>
+						{@render ctxControls()}
+						<Button class="w-full" onclick={startPackage}>
+							Download the package ({status.package.offered.gib.toFixed(1)} GiB)
+						</Button>
+						<details open={advanced} ontoggle={(e) => (advanced = e.currentTarget.open)}>
+							<summary>Advanced: raw checkpoint (~104 GiB) + experts compile</summary>
+							<div class="mt-3 space-y-3">
+								<label class="flex items-center gap-2">
+									<input bind:checked={mtp} disabled={status.mtp} type="checkbox" />
+									Also download the MTP head (for speculative decoding)
+								</label>
+								<Button variant="secondary" class="w-full" onclick={start}>Start setup</Button>
+							</div>
+						</details>
 					</div>
-				</div>
-				<Button class="w-full" onclick={start}>Start setup</Button>
+				{:else}
+					<div class="space-y-3 text-body-sm">
+						<label class="flex items-center gap-2">
+							<input bind:checked={mtp} disabled={status.mtp} type="checkbox" />
+							Also download the MTP head (for speculative decoding)
+						</label>
+						{@render ctxControls()}
+						<Button class="w-full" onclick={start}>Start setup</Button>
+					</div>
+				{/if}
 			{:else if job && (job.running || phase === 'running') && !job.done}
 				<div class="space-y-2 text-body-sm">
 					<div class="font-medium">{job.step ? STEP_NAMES[job.step] : 'Starting…'}</div>
@@ -194,10 +244,12 @@
 				</div>
 			{:else if job?.done && job.error}
 				<p class="text-body-sm text-destructive">{job.error}</p>
-				<Button class="w-full" onclick={start}>Try again</Button>
+				<Button class="w-full" onclick={status.package.offered && !status.package.ok ? startPackage : start}>
+					Try again
+				</Button>
 			{:else if phase === 'restarting'}
 				<p class="text-body-sm">Loading the model… this page reloads when it is ready.</p>
-			{:else if status.checkpoint.ok && status.experts}
+			{:else if ready}
 				<p class="text-body-sm">Ready.</p>
 				<Button class="w-full" onclick={finish}>Start chatting</Button>
 			{/if}

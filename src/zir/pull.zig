@@ -68,7 +68,7 @@ fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8
 }
 
 /// Bytes already at the destination: complete shards plus their `.part` resumes.
-fn haveBytes(io: std.Io, a: std.mem.Allocator, dest: []const u8) u64 {
+pub fn haveBytes(io: std.Io, a: std.mem.Allocator, dest: []const u8) u64 {
     const cwd = std.Io.Dir.cwd();
     var d = cwd.openDir(io, std.fmt.allocPrint(a, "{s}/shards", .{dest}) catch return 0, .{ .iterate = true }) catch return 0;
     defer d.close(io);
