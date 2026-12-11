@@ -144,7 +144,7 @@ pub fn routed(logits: []const f32, n: usize, k: usize, E: usize, mask: *Mask) vo
 pub fn expert(issue: Issue, l: bpx.Layer, li: usize, e: u32) void {
     if (xtier.current) |t| {
         const ne = t.layers[0].gu.len;
-        if (li < t.layers.len and t.layers[li].gu.ptr == l.gu.ptr and t.hot[li * ne + e]) return;
+        if (li < t.layers.len and t.layers[li].gu.ptr == l.gu.ptr and @atomicLoad(bool, &t.hot[li * ne + e], .monotonic)) return;
     }
     var rs: [4][]const u8 = undefined;
     _ = prefetch.ranges(l, &.{e}, &rs);
