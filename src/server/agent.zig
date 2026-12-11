@@ -579,7 +579,7 @@ const Gen = struct {
         var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
-        var think = try think_req.budgetFor(a, g.tok, root, g.thinking, g.turn);
+        var think = try think_req.budgetFor(a, g.tok, root, g.thinking, g.turn, http.thinkClock());
         if (sink.answer_now != null and think != null) think.?.answer_now = sink.answer_now;
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
@@ -592,6 +592,7 @@ const Gen = struct {
             http.noteFrontFit(lm.last_fit);
             if (e != error.StopSequence) return e;
         };
+        http.noteRate(usage);
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn

@@ -194,6 +194,11 @@ pub fn noteRate(u: engine.Session.GenerationUsage) void {
     last_rate.store(@intFromFloat(@as(f64, @floatFromInt(u.tokens - 1)) * 1e10 / @as(f64, @floatFromInt(ns))), .monotonic);
 }
 
+/// An API turn's thinking time cap (think_req.TimeCap) at the last measured rate.
+pub fn thinkClock() think_req.TimeCap {
+    return .{ .seconds = think_req.seconds(), .rate_x10 = last_rate.load(.monotonic) };
+}
+
 pub fn freshSeed(io: ?std.Io) u64 {
     var b: [8]u8 = undefined;
     if (io) |i| {
@@ -1597,7 +1602,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer lm.stops = .{};
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
-            var think = try think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn_mode.classify(tools_arena.allocator(), req));
+            var think = try think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn_mode.classify(tools_arena.allocator(), req), thinkClock());
             lm.think = if (think) |*b| b else null;
             defer lm.think = null;
             const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1765,6 +1770,7 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
 
 /// The request line's figures from a reply's usage (reqlog.zig).
 fn logUsage(u: engine.Session.GenerationUsage, total: usize, lm: *const engine.Session) void {
+    noteRate(u); // every API path: the thinking time cap reads it
     const c = ChatTimings.cachedOf(lm);
     if (lm.runner == null) reqlog.source(lm.reuse_src); // serial serving; the scheduler's lane sets it
     const ms = std.time.ns_per_ms;
@@ -1929,7 +1935,6 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
     var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
-    defer noteRate(usage);
     defer logUsage(usage, prompt_ids.len, lm);
     if (lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken)) |_| {
         reply_truncated = lm.truncated;
@@ -2586,7 +2591,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         };
         defer unconstrain(alloc, lm, active);
-        var think = think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn_mode.classify(tools_arena.allocator(), req)) catch |err| {
+        var think = think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn, thinkClock()) catch |err| {
             reportChatFailure(fd, api_now, err, hs, lm.last_fit);
             return;
         };
