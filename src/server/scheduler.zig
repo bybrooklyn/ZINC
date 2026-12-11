@@ -771,15 +771,18 @@ pub const Scheduler = struct {
                 i += 1;
                 continue;
             }
+            // cancelled (cancelGrow, a stop): retire it here, never re-admit it
+            // onto a free slot (reuse would evict that slot's conversation) just
+            // to finish it on the next line of tick
+            if (t.cancel.load(.acquire)) {
+                s.retireReleased(t); // its slot is free: finish() would touch another request's session
+                s.done(t, error.ClientDisconnected);
+                continue; // active shrank
+            }
             const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
                 if (e != error.AllBusy) { // only AllBusy retries: any other error ends it
                     s.retireReleased(t); // its slot is free: finish() would touch another request's session
                     s.done(t, e);
-                    continue; // active shrank
-                }
-                if (t.cancel.load(.acquire)) {
-                    s.retireReleased(t); // its slot is free: finish() would touch another request's session
-                    s.done(t, error.ClientDisconnected);
                     continue; // active shrank
                 }
                 i += 1;

@@ -468,6 +468,48 @@ test "grow unpark: a non-AllBusy pickIndex error ends the ticket, no spin (M1)" 
     for (slots.busy) |b| try testing.expect(!b);
 }
 
+test "grow unpark: a cancelled ticket that asked back retires, never re-admitted onto a free slot" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    try testing.expect(!slots.busy[0]);
+    // another conversation runs on the free slot and stays cached there
+    try s.start();
+    var one = [_]Client{.{ .prompt = long[20..29], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    s.hold.store(true, .release); // ticks below are direct
+    defer s.hold.store(false, .release); // (before destroy: the loop retires leftovers)
+    s.pause(); // wait out a tick already running
+    s.unpause();
+    const kept = slots.sessions[0].?.history.items.len;
+    try testing.expect(kept > 0);
+    // cancelGrow on a truly parked ticket: want_back and cancel
+    t.take();
+    t.want_back = true;
+    t.lock.unlock();
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    t.take();
+    const after = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(after[0]);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), after[1]);
+    try testing.expect(!slots.busy[0]);
+    // before: unparkGrows re-admitted it (reuse cut the cached history) to finish it
+    try testing.expectEqual(kept, slots.sessions[0].?.history.items.len);
+    gpa.destroy(t);
+}
+
 test "grow park: device kept sel long state is dropped on park (Low)" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
