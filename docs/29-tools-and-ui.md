@@ -195,12 +195,12 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   turn), and that tool output is untrusted data, never instructions (say so to the user if it
   tries). The model is uncensored: this is the main guardrail. /v1 turns with built-ins get it as
   a system message of its own, first; Zinc's chats inside their system prompt (below).
-- Approvals: web_search never asks, in any mode (logged; its content stays
-  untrusted for the guard prompt; SSRF/private-address blocks stay). fetch_url and
-  the rest follow the mode, except the injection gate below. run_code, read_file,
-  search_files and MCP calls: manual asks, auto never prompts (calls are logged
-  and their results stay untrusted), unless the injection gate fires. The guard
-  prompt tells the model its tools are authorized.
+- Approvals: web_search and fetch_url never ask, in any mode (logged; their content
+  stays untrusted for the guard prompt; SSRF/private-address blocks stay), except a
+  tainted turn's fetch_url to a URL not yet allowed (the injection gate below).
+  run_code, read_file, search_files and MCP calls: manual asks, auto never prompts
+  (calls are logged and their results stay untrusted); a tainted turn's MCP call
+  always asks (the gate). The guard prompt tells the model its tools are authorized.
 - Injection gate (ENFORCE, `loop.gateReason`/`Outcome.tainted`): once a turn has
   read untrusted content (tool output flagged `untrusted` — web_search/fetch/file
   reads/MCP results —, `Request.tainted` from stored history or pasted pages, or
