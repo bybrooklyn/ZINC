@@ -57,6 +57,8 @@ pub const Ticket = struct {
     ended: bool = false, // the prompt is in the history (Session.endPrompt)
     produced: usize = 0,
     budget: usize = 0,
+    checked: usize = 0, // reply tokens RAM was last checked for (Scheduler.recheck)
+    grant: usize = 0, // the admitted budget: set before `admitted`, read by run()
     next: u32 = 0, // the pending token (handed over, not yet fed)
     rd: ?*@import("decode.zig").Round = null, // its decode buffers
     t0: u64 = 0,
@@ -133,6 +135,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
             if (s.generation_usage) |u| u.prompt_ns = t.prompt_ns;
         }
         t.lock.unlock();
+        if (s.granted == null and t.admitted.load(.acquire)) s.granted = t.grant; // think_budget's cap
         if (failure == null) {
             for (0..pings) |_| if (hook) |h| h.f(h.ctx) catch |e| {
                 failure = e;

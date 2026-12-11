@@ -418,6 +418,7 @@ pub const Scheduler = struct {
         const r = try ss.reuse(t.prompt);
         ttft.add(.lookup, t_look);
         ttft.note(t.prompt.len - r.start, r.start, 0, "");
+        var grant = @min(t.max_tokens, ss.max_context - t.prompt.len);
         if (t.spec) { // no switch to NVFP4, no refusal that forgets: a draft that does not fit is skipped
             // a draft BF16 cannot hold may start NVFP4 on an empty state (nothing to re-encode)
             const total = @min(ss.max_context, t.prompt.len);
@@ -425,7 +426,7 @@ pub const Scheduler = struct {
             if (dec != .keep and !ss.startNvfp4()) return error.NoRoom;
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
-        } else try ss.room(t.prompt.len, t.max_tokens);
+        } else grant = try ss.room(t.prompt.len, t.max_tokens);
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
@@ -446,7 +447,9 @@ pub const Scheduler = struct {
         t.restored = ss.restored_tokens;
         t.src = ss.reuse_src;
         t.restore_ns = ss.restore_ns;
-        t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
+        t.budget = grant;
+        t.grant = grant;
+        t.checked = @min(grant, engine.kv_room.replyFloor());
         t.t0 = now(s.io);
         if (t.grow_mode) { // streaming prefill: own the prompt, stash the reused end state
             try t.owned.appendSlice(s.gpa, t.prompt);
@@ -614,10 +617,21 @@ pub const Scheduler = struct {
         t.produced += 1;
         s.sessionOf(t.slot).tokens_generated += 1;
         s.tokens += 1;
+        if (t.produced >= t.checked and t.produced < t.budget) s.recheck(t);
         if (t.produced < t.budget) return true;
         t.truncated = true;
         s.finish(t);
         return false;
+    }
+
+    /// The reply passed what was last checked: free RAM moves while it grows, so check
+    /// again and cut it where its KV no longer fits (finish "length"), never past RAM or
+    /// the --ram share. Every replyFloor() tokens; budget never drops below produced.
+    fn recheck(s: *Scheduler, t: *Ticket) void {
+        const ss = s.sessionOf(t.slot);
+        const fits = engine.kv_room.reach(s.model, &ss.st, t.prompt.len +| t.budget, .keep) -| t.prompt.len;
+        t.budget = @max(t.produced, @min(t.budget, fits));
+        t.checked = t.produced +| @max(1, engine.kv_room.replyFloor());
     }
 
     /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
@@ -819,7 +833,7 @@ pub const Scheduler = struct {
             // from the reused end is handled by prefillChunk (t.fed reset)
             t.fed = r.start;
         }
-        try ss.room(t.prompt.len, t.max_tokens);
+        _ = try ss.room(t.prompt.len, t.max_tokens);
         // the stash belongs to the old slot: a rollback must restore THIS
         // slot's reused end, not the old slot's state (finish() restores it)
         if (t.stash) |sn| {

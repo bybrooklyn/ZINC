@@ -15,14 +15,13 @@ pub fn noModelBody(alloc: std.mem.Allocator) ![]u8 {
 
 pub const oom = "not enough memory for this request: free some RAM (close other apps), or start the server with --lite (a smaller footprint)";
 
-/// KV did not fit, with the fit count when known.
+/// KV did not fit: the prompt that would (Session.room's count, a short reply's room
+/// kept), and what to do about it.
 pub fn kvRefused(out: *std.Io.Writer, fits: ?usize, mode: turn_mode.Mode) !void {
-    const harness = mode == .harness;
-    if (fits) |n| {
-        if (harness) try out.print("the KV cache for this conversation does not fit in free RAM (about {d} tokens fit): free some RAM, /undo or /clear, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n", .{n}) else try out.print("the KV cache for this conversation does not fit in free RAM (about {d} tokens fit): free some RAM, start a new conversation, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n", .{n});
-    } else {
-        if (harness) try out.writeAll("the KV cache for this conversation does not fit in free RAM: free some RAM, /undo or /clear, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n") else try out.writeAll("the KV cache for this conversation does not fit in free RAM: free some RAM, start a new conversation, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n");
-    }
+    const fix = if (mode == .harness) "/undo or /clear" else "lower max_tokens or shorten the prompt (a new conversation)";
+    try out.writeAll("the KV cache for this conversation does not fit in free RAM");
+    if (fits) |n| try out.print(": a prompt of about {d} tokens fits, with room for a reply", .{n});
+    try out.print("; {s}, free some RAM, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n", .{fix});
 }
 
 /// The context the conversation needs vs the limit.
@@ -57,7 +56,8 @@ test "each friendly message names its fix; API wording never mentions zn chat" {
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     try kvRefused(&aw.writer, 4096, .api);
-    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "4096 tokens fit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "a prompt of about 4096 tokens fits") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "lower max_tokens or shorten the prompt") != null);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "zn chat") == null and std.mem.indexOf(u8, aw.written(), "/undo") == null);
     aw.clearRetainingCapacity();
     try kvRefused(&aw.writer, 4096, .harness);

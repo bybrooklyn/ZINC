@@ -19,6 +19,12 @@ const bf16ToF32 = @import("../pack/safetensors.zig").bf16ToF32;
 pub var nvfp4_after: usize = 131072;
 /// Reply tokens a request is checked for (a client's max_tokens may be the whole context).
 pub var reply_horizon: usize = 32768;
+
+/// The least reply worth admitting once prompt + horizon does not fit: an eighth of the
+/// horizon (4096). Session.room admits with the reply cut to what fits above it, else refuses.
+pub fn replyFloor() usize {
+    return reply_horizon / 8;
+}
 /// RAM left free after a request's KV. Applied to free RAM only (check), never to the
 /// --ram/--lite KV share: that share is already money spent, not slack.
 pub var margin: u64 = 1 << 30;
@@ -104,13 +110,18 @@ fn refuse(n: Need, tok: usize, freed: u64) error{ContextTooLargeForMemory} {
     return error.ContextTooLargeForMemory;
 }
 
-pub fn decide(n: Need) error{ContextTooLargeForMemory}!Choice {
-    last_fit = null;
-    const cur = switch (n.codec) {
+/// KV bytes a token in the state's codec as it is.
+fn curTok(n: Need) usize {
+    return switch (n.codec) {
         .bf16 => n.bf16_tok,
         .nvfp4 => n.nv_tok,
         .int8 => if (n.i8_tok > 0) n.i8_tok else n.nv_tok,
     };
+}
+
+pub fn decide(n: Need) error{ContextTooLargeForMemory}!Choice {
+    last_fit = null;
+    const cur = curTok(n);
     const freed: u64 = if (n.codec == .bf16) @as(u64, n.held) * (n.bf16_tok -| n.nv_tok) else 0;
     // BF16 first: a request that fits in BF16 stays exact, past `after` or not
     // (NVFP4 loses the GPU prefill-attention path, prefill_dev.zig). Once BF16
@@ -135,6 +146,24 @@ pub fn decide(n: Need) error{ContextTooLargeForMemory}!Choice {
 /// share smaller than that (--lite's is 768 MiB) would refuse every request.
 pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
     if (st.kv_f32) return .keep;
+    return decide(need(model, st, total));
+}
+
+/// The most tokens st can hold, counted as check() counts them: in its codec as it is, or
+/// with `as` .nvfp4 after the switch check() chose (the held BF16 rows' bytes freed);
+/// maxInt when free RAM is unknown. A reply is cut there (finish "length").
+pub fn reach(model: *const Model, st: *const State, total: usize, as: Choice) usize {
+    if (st.kv_f32) return std.math.maxInt(usize);
+    const n = need(model, st, total);
+    const free = n.avail orelse return std.math.maxInt(usize);
+    const sw = as == .nvfp4 and n.codec == .bf16;
+    const freed: u64 = if (sw) @as(u64, n.held) * (n.bf16_tok -| n.nv_tok) else 0;
+    const grow = (free +| freed) / @max(1, (if (sw) n.nv_tok else curTok(n)) + n.key_tok);
+    return n.held +| @as(usize, @intCast(@min(grow, std.math.maxInt(usize))));
+}
+
+/// What check() weighs for st growing to `total` tokens.
+fn need(model: *const Model, st: *const State, total: usize) Need {
     const nv_ok = model.cfg.head_dim % nvfp4.blk == 0;
     // the warm start's experts copy will still take its share, and past the working context
     // prefill's gathered K/V its pageable staging
@@ -146,7 +175,7 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
         room = cap -| cur -| (@as(u64, st.pos) * (groupBytes(model) / @max(1, model.cfg.idx_group)));
     }
     if (room) |r| free = if (free) |f| @min(f, r) else r;
-    return decide(.{
+    return .{
         .held = st.pos,
         .total = total,
         .codec = st.kv_codec,
@@ -157,7 +186,7 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
         .avail = free,
         .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),
         .margin = 0,
-    });
+    };
 }
 
 /// RAM prefill's gathered K/V may stage for a context of `total` tokens (pf_attn.zig).
@@ -271,4 +300,5 @@ pub fn capped(free: u64, root: []const u8) u64 {
 
 test {
     _ = @import("kv_room_test.zig");
+    _ = @import("kv_fit_test.zig");
 }

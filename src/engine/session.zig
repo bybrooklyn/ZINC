@@ -91,10 +91,13 @@ pub const Session = struct {
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
     reused_tokens: usize = 0,
-    /// Tokens that fit when the last generateStream refused for memory (kv_room.last_fit
-    /// on this thread; the scheduler's lane sets it from its ticket). HTTP reads this,
-    /// never the global: another thread's decide() may have reset it meanwhile.
+    /// The prompt tokens that fit when the last generateStream refused for memory
+    /// (kv_room.last_fit on this thread; the scheduler's lane sets it from its ticket).
+    /// HTTP reads this, never the global: another thread's decide() may have reset it.
     last_fit: ?usize = null,
+    /// The reply tokens the last admission granted (room: max_tokens cut to the context and
+    /// to RAM), known before the first token; think_budget sizes thinking by it.
+    granted: ?usize = null,
     /// The state at the end of the last prompt, and that prompt: the next request usually
     /// repeats it and adds a reply and a tool result, re-rendered a little differently.
     snap: ?Snapshot = null,
@@ -455,10 +458,45 @@ pub const Session = struct {
 
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep
     /// the codec, re-encode or start NVFP4 (decided from this request's length), or
-    /// error.ContextTooLargeForMemory with this session's last_fit set.
-    pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !void {
+    /// error.ContextTooLargeForMemory with kv_room.last_fit the prompt that would fit.
+    /// Returns the reply tokens granted: max_tokens, cut to the context and to what fits in
+    /// RAM now (the reply then ends with finish "length"). Refused for the reply's horizon
+    /// alone, a request is admitted with that cut while min(max_tokens, replyFloor()) fits,
+    /// in its codec as it is: the cut never switches it to NVFP4.
+    pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !usize {
         const total = @min(self.max_context, prompt_len +| @min(max_tokens, kv_room.reply_horizon));
-        if (try kv_room.check(self.model, &self.st, total) == .keep) return;
+        const floor = @min(max_tokens, kv_room.replyFloor());
+        var reach: usize = undefined;
+        if (kv_room.check(self.model, &self.st, total)) |c| {
+            // counted before a switch, as check() counted it (the BF16 rows it frees)
+            reach = kv_room.reach(self.model, &self.st, total, c);
+            // a context set to the RAM budget's fit clamps `total` to it, so the check
+            // passes whatever the reply's room: the same floor applies (RAM binds, not --ctx)
+            if (reach < prompt_len +| floor) return refuseFor(reach, floor);
+            if (c != .keep) try self.toNvfp4Now();
+        } else |e| {
+            if (e != error.ContextTooLargeForMemory) return e;
+            reach = kv_room.reach(self.model, &self.st, total, .keep);
+            if (reach < prompt_len +| floor) return refuseFor(reach, floor);
+            if (try kv_room.check(self.model, &self.st, reach) != .keep) return e;
+        }
+        self.granted = @min(max_tokens, self.max_context -| prompt_len, reach - prompt_len);
+        return self.granted.?;
+    }
+
+    /// Refused for memory: kv_room.last_fit is the prompt that fits with a short reply.
+    fn refuseFor(fit: usize, floor: usize) error{ContextTooLargeForMemory} {
+        kv_room.last_fit = fit -| floor;
+        return error.ContextTooLargeForMemory;
+    }
+
+    /// max_tokens as the last admission granted it (room's cut to the context and to RAM).
+    pub fn replyCap(self: *const Session, max_tokens: usize) usize {
+        return @min(max_tokens, self.granted orelse max_tokens);
+    }
+
+    /// kv_room chose NVFP4: start in it, or re-encode the held BF16 KV.
+    fn toNvfp4Now(self: *Session) !void {
         if (self.startNvfp4()) return; // empty state: nothing to re-encode
         // the snapshot shares the BF16 pages: drop it so they go back
         if (self.snap) |*sn| sn.release();
@@ -511,7 +549,7 @@ pub const Session = struct {
         errdefer self.st.dev = saved_dev;
         const part = if (self.prefixes != null) self.near(prompt) else 0;
         const r = try self.reuse(prompt);
-        try self.room(prompt.len, 0);
+        _ = try self.room(prompt.len, 0);
         var stash = try Snapshot.init(self.gpa, &self.st);
         errdefer stash.deinit();
         try stash.save(&self.st);
@@ -595,6 +633,7 @@ pub const Session = struct {
         ctx: anytype,
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
+        self.granted = null;
         if (self.runner) |r| {
             const Erased = struct {
                 fn cb(p: *anyopaque, id: u32) anyerror!void {
@@ -675,7 +714,7 @@ pub const Session = struct {
         const r = try self.reuse(prompt);
         const start = r.start;
         const kept = r.kept;
-        self.room(prompt.len, max_tokens) catch |e| {
+        const granted = self.room(prompt.len, max_tokens) catch |e| {
             self.last_fit = kv_room.last_fit;
             return e;
         };
@@ -729,7 +768,7 @@ pub const Session = struct {
         ttft.add(.push, push_start);
         defer if (dev) |d| d.pull(&self.st) catch {};
         defer self.st.decode_profile = null;
-        const budget = @min(max_tokens, self.max_context - prompt.len);
+        const budget = granted;
         if (self.constraint) |c| if (options == null or self.st.trace != null or self.st.calib != null or budget <= 1) {
             return constrained.run(self, alloc, logits, budget, stop_id, params, c, ctx, on_token);
         };

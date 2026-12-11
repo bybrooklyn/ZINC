@@ -3677,6 +3677,7 @@ test {
     _ = @import("slots.zig");
     _ = @import("scheduler.zig");
     _ = @import("http_sched_test.zig");
+    _ = @import("kv_fit_sched_test.zig");
     _ = @import("prefix_http_test.zig");
     _ = @import("sys_prompt.zig");
     _ = @import("prompt_srv.zig");
