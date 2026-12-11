@@ -73,7 +73,9 @@ if grep -q 'pull --ff-only' install.sh install.ps1; then bad "an installer still
   echo 2 > "$o/f"; g -C "$o" commit -qam two; g -C "$o" tag v1.0.1; echo 3 > "$o/f"; g -C "$o" commit -qam main-moved
   sync_src "$tmp/src" v1.0.1 "file://$o" >/dev/null 2>&1 # the second run, on the detached v1.0.0 clone
   [ "$(git -C "$tmp/src" rev-parse HEAD)" = "$(git -C "$o" rev-parse v1.0.1^{commit})" ]
-) && ok "sync_src: tag clone, then a re-run moves to the next tag (not main)" || bad "sync_src cannot clone then move to the next tag"
+  sync_src "$tmp/src" v1.0.1 "file://$o" >/dev/null 2>&1 # a plain re-install of the same release
+  [ "$(git -C "$tmp/src" rev-parse HEAD)" = "$(git -C "$o" rev-parse v1.0.1^{commit})" ]
+) && ok "sync_src: tag clone, a re-run moves to the next tag (not main), same tag again is fine" || bad "sync_src cannot clone, move to the next tag, or re-run the same tag"
 
 # --- 2: Zig checksum fails closed (a missing/empty sum must abort, not skip)
 if grep -q 'if \[ -z "\$EXPECTED_SHA" \]; then.*die' install.sh; then ok "install.sh dies on a missing Zig checksum"; else bad "install.sh does not fail closed on missing Zig checksum"; fi
