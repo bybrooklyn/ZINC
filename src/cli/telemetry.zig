@@ -1322,9 +1322,10 @@ pub fn setupAsk(ask: wizard_setupAsk, out: *std.Io.Writer, home: []const u8, io:
     const cfg = wizard.loadDeviceConfig(io, home);
     // already answered (either way): keep it, do not ask again
     if (cfg.telemetry_asked) return cfg.telemetry == .on;
-    if (ask.auto) {
-        // --yes takes every default (No here) but records NOTHING: asked stays
-        // false, so the next interactive setup still asks once (and keeps it off)
+    if (ask.auto or !ask.tty) {
+        // --yes, or no terminal (a pipe's `y` is not a person's answer: `yes | zn
+        // setup` is --yes), takes No and records NOTHING: asked stays false, so the
+        // next interactive setup still asks once (and keeps it off)
         return false;
     }
     const ans = try askYesNo(ask, out, "Send anonymous error reports and logs to help fix bugs? (you can see exactly what is sent with `zn telemetry preview`)", false);
@@ -1812,6 +1813,37 @@ test "telemetry: --yes in setup records nothing, asked stays false" {
     const cfg = wizard.loadDeviceConfig(io, home);
     try testing.expect(!cfg.telemetry_asked);
     try testing.expectEqual(wizard.Telemetry.off, cfg.telemetry);
+}
+
+test "telemetry: no terminal means No, even with a piped y; nothing recorded" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // Windows: no pipe()
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hb: [512]u8 = undefined;
+    const home = try telemetryHome(io, a, &tmp, &hb, "{\"version\": 2, \"telemetry\": \"off\", \"telemetry_asked\": false}");
+    var fds: [2]libc.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), libc.pipe(&fds));
+    defer _ = libc.close(fds[0]);
+    _ = libc.write(fds[1], "y\n", 2); // `yes | zn setup` with no terminal
+    _ = libc.close(fds[1]);
+    var outb: [256]u8 = undefined;
+    var ow: std.Io.Writer = .fixed(&outb);
+    try testing.expect(!try setupAsk(.{ .fd = fds[0], .tty = false }, &ow, home, io, a, false));
+    const cfg = wizard.loadDeviceConfig(io, home);
+    try testing.expect(!cfg.telemetry_asked);
+    try testing.expectEqual(wizard.Telemetry.off, cfg.telemetry);
+    // control: a person at a terminal typing y turns it on, and it is remembered
+    var fds2: [2]libc.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), libc.pipe(&fds2));
+    defer _ = libc.close(fds2[0]);
+    _ = libc.write(fds2[1], "y\n", 2);
+    _ = libc.close(fds2[1]);
+    var ow2: std.Io.Writer = .fixed(&outb);
+    try testing.expect(try setupAsk(.{ .fd = fds2[0], .tty = true }, &ow2, home, io, a, false));
+    const on = wizard.loadDeviceConfig(io, home);
+    try testing.expect(on.telemetry_asked and on.telemetry == .on);
 }
 
 test "telemetry: https to a refused loopback port fails fast, within the deadline" {
