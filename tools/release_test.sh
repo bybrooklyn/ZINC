@@ -57,10 +57,23 @@ if grep -qE "$pred" "$tmp/zinc/build.zig.zon"; then ok "predicate accepts .name 
 if grep -qE "$pred" "$tmp/notzinc/build.zig.zon"; then bad "predicate accepts .name = .other"; else ok "predicate rejects .name = .other"; fi
 if grep -qE "$pred" build.zig.zon; then ok "predicate accepts this repo's build.zig.zon"; else bad "predicate rejects this repo's build.zig.zon"; fi
 
-# --- 2: source fallback clones the release TAG, not main
-if grep -q 'git clone --branch "$RELEASE_TAG" --depth 1' install.sh; then ok "install.sh clones --branch \$RELEASE_TAG"; else bad "install.sh does not clone the release tag"; fi
-if grep -q 'git clone.*--branch' install.ps1; then ok "install.ps1 clones --branch"; else bad "install.ps1 does not clone a branch/tag"; fi
-if grep -q 'git clone --depth 1 https://github.com/bybrooklyn/Zinc.git' install.sh; then bad "install.sh still clones main (no --branch)"; else ok "install.sh no longer clones main bare"; fi
+# --- 2: source fallback clones the release TAG, not main; a re-run moves to the new tag
+# (install.sh's own sync_src against a local repo: in a tag clone the old `git pull
+# --ff-only` re-fetched only that tag, rc 0, so an upgrade rebuilt the old release)
+if grep -q 'sync_src "$SRC_DIR" "$RELEASE_TAG"' install.sh; then ok "install.sh fetches \$RELEASE_TAG"; else bad "install.sh does not fetch the release tag"; fi
+if grep -q 'git clone --branch $tag --depth 1' install.ps1 && grep -q 'refs/tags/${tag}:refs/tags/$tag' install.ps1; then ok "install.ps1 clones/fetches the tag"; else bad "install.ps1 does not clone/fetch the tag"; fi
+if grep -q 'pull --ff-only' install.sh install.ps1; then bad "an installer still pulls a branch"; else ok "no installer pulls a moving branch"; fi
+(
+  set -eu
+  g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main -c advice.detachedHead=false "$@"; }
+  o="$tmp/origin"; mkdir -p "$o"; g -C "$o" init -q; echo 1 > "$o/f"; g -C "$o" add f; g -C "$o" commit -qm one; g -C "$o" tag v1.0.0
+  eval "$(sed -n '/^sync_src() {/,/^}/p' install.sh)"
+  sync_src "$tmp/src" v1.0.0 "file://$o" >/dev/null 2>&1
+  [ "$(git -C "$tmp/src" rev-parse HEAD)" = "$(git -C "$o" rev-parse v1.0.0^{commit})" ]
+  echo 2 > "$o/f"; g -C "$o" commit -qam two; g -C "$o" tag v1.0.1; echo 3 > "$o/f"; g -C "$o" commit -qam main-moved
+  sync_src "$tmp/src" v1.0.1 "file://$o" >/dev/null 2>&1 # the second run, on the detached v1.0.0 clone
+  [ "$(git -C "$tmp/src" rev-parse HEAD)" = "$(git -C "$o" rev-parse v1.0.1^{commit})" ]
+) && ok "sync_src: tag clone, then a re-run moves to the next tag (not main)" || bad "sync_src cannot clone then move to the next tag"
 
 # --- 2: Zig checksum fails closed (a missing/empty sum must abort, not skip)
 if grep -q 'if \[ -z "\$EXPECTED_SHA" \]; then.*die' install.sh; then ok "install.sh dies on a missing Zig checksum"; else bad "install.sh does not fail closed on missing Zig checksum"; fi

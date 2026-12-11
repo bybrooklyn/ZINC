@@ -122,6 +122,20 @@ resolve_release_tag() {
   [ -n "$RELEASE_TAG" ]
 }
 
+# The Zinc checkout in $1 at release tag $2 (from $3): a fresh tag clone, or the tag
+# fetched into an existing clone and checked out. Never `git pull`: in an earlier run's
+# tag clone it re-fetches that same tag (an upgrade rebuilt the old release), and in an
+# older clone of main it floats on main.
+sync_src() {
+  local dir="$1" tag="$2" url="$3"
+  if [ -d "$dir/.git" ]; then
+    git -C "$dir" fetch --depth 1 "$url" "refs/tags/$tag:refs/tags/$tag" &&
+      git -C "$dir" checkout -q --detach "refs/tags/$tag"
+  else
+    git clone --branch "$tag" --depth 1 "$url" "$dir"
+  fi
+}
+
 # Back up an existing zn to zn.bak before replacing it. A zn.bak that is a regular
 # file is an earlier run's backup (of any older zn: every upgrade leaves one) and is
 # replaced. A link or a directory of that name was never made here (cp would write
@@ -239,15 +253,11 @@ build_source() {
   command -v git >/dev/null 2>&1 || die "git is required to build from source but is not found; install git and re-run, or use a released binary"
   if ! is_zinc_checkout "$SRC_DIR"; then
     SRC_DIR="$DATA_DIR/src"
-    if [ -d "$SRC_DIR/.git" ]; then
-      git -C "$SRC_DIR" pull --ff-only || die "cannot update the Zinc checkout in $SRC_DIR"
-    elif resolve_release_tag; then
-      echo "Cloning Zinc $RELEASE_TAG (the release this install fell back from) ..."
-      git clone --branch "$RELEASE_TAG" --depth 1 https://github.com/bybrooklyn/Zinc.git "$SRC_DIR" ||
-        die "cannot clone Zinc $RELEASE_TAG into $SRC_DIR (git is required for a source build)"
-    else
+    resolve_release_tag ||
       die "no release tag to clone (set ZINC_RELEASE_TAG or ZINC_RELEASE_URL to a tagged release)"
-    fi
+    echo "Fetching Zinc $RELEASE_TAG (the release this install fell back from) ..."
+    sync_src "$SRC_DIR" "$RELEASE_TAG" https://github.com/bybrooklyn/Zinc.git ||
+      die "cannot fetch Zinc $RELEASE_TAG into $SRC_DIR (git is required for a source build)"
   fi
   build_ui "$SRC_DIR"
   (cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast) ||

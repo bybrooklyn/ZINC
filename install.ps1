@@ -61,6 +61,20 @@ function Backup-Zn {
     Copy-Item $Zn $bak -Force
 }
 
+# The Zinc checkout in $dir at release tag $tag: a fresh tag clone, or the tag fetched
+# into an existing clone and checked out. Never `git pull`: in an earlier run's tag
+# clone it re-fetches that same tag (an upgrade rebuilt the old release), and in an
+# older clone of main it floats on main.
+function Sync-Src($dir, $tag, $url) {
+    if (Test-Path (Join-Path $dir ".git")) {
+        git -C $dir fetch --depth 1 $url "refs/tags/${tag}:refs/tags/$tag"
+        if ($LASTEXITCODE -eq 0) { git -C $dir checkout -q --detach "refs/tags/$tag" }
+    } else {
+        git clone --branch $tag --depth 1 $url $dir
+    }
+    if ($LASTEXITCODE -ne 0) { throw "zn: cannot fetch Zinc $tag into $dir (git is required for a source build)" }
+}
+
 if ([Environment]::Is64BitOperatingSystem -eq $false -or $env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
     throw "zn: Windows builds are x86_64 only"
 }
@@ -130,12 +144,10 @@ function Build-Source {
     $src = Get-Location
     if (-not (Test-ZincCheckout $src)) {
         $src = Join-Path $DataDir "src"
-        if (Test-Path (Join-Path $src ".git")) { git -C $src pull --ff-only }
-        else {
-            $tag = Get-ReleaseTag
-            if (-not $tag) { throw "zn: no release tag to clone (set ZINC_RELEASE_TAG or ZINC_RELEASE_URL to a tagged release)" }
-            git clone --branch $tag --depth 1 https://github.com/bybrooklyn/Zinc.git $src
-        }
+        $tag = Get-ReleaseTag
+        if (-not $tag) { throw "zn: no release tag to clone (set ZINC_RELEASE_TAG or ZINC_RELEASE_URL to a tagged release)" }
+        Write-Host "Fetching Zinc $tag (the release this install fell back from) ..."
+        Sync-Src $src $tag "https://github.com/bybrooklyn/Zinc.git"
     }
     # the chat UI needs bun and bash (scripts/get-ui.sh); without them zn serves a small page
     if ((Get-Command bun -ErrorAction SilentlyContinue) -and (Get-Command bash -ErrorAction SilentlyContinue)) {
