@@ -243,3 +243,18 @@ test "xtier round: copies stop short of vm.max_map_count, said once" {
     t.round(all);
     try testing.expectEqual(@as(u64, 3), t.moves);
 }
+
+test "xtier round: a tier whose budget holds every expert does not drop them all" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const t = f.t;
+    t.budget.store(t.total, .release);
+    for (0..t.counts.len) |i| f.route(i, 1);
+    t.round(all);
+    try testing.expectEqual(t.counts.len, f.nhot());
+    t.round(all); // every expert hot: the whole-copy reset is only for a smaller budget
+    try testing.expectEqual(t.counts.len, f.nhot());
+    try testing.expectEqual(@as(u64, 0), t.drops);
+}

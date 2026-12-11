@@ -179,8 +179,9 @@ pub const Tiers = struct {
     fn roundUntil(t: *Tiers, max_move: u64, until: u64) void {
         if (!os.linux) return;
         // from a whole copy, cold holes would split the mapping as badly: start from none
+        // (only to shrink: a tier whose budget holds every expert keeps them)
         const budget = t.budget.load(.acquire);
-        if (t.span.len > 0 and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
+        if (t.span.len > 0 and budget < t.total and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
         t.fold();
         const order = std.heap.page_allocator.alloc(u32, t.hot.len) catch return;
         defer std.heap.page_allocator.free(order);
