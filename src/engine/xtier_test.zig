@@ -302,3 +302,34 @@ test "round sorts a snapshot: counts bumped during a round never break the sort 
         for (order[1..], order[0 .. n - 1]) |b, a| try testing.expect(snap[a] >= snap[b]);
     }
 }
+
+test "unmove: a view mapped back is advised as mount's are (ZINC_EXPERTS_RANDOM, smaps rr)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const filemap = @import("filemap.zig");
+    const linux = std.os.linux;
+    const pg = std.heap.pageSize();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f = try tmp.dir.createFile(testing.io, "s0", .{ .read = true });
+    defer f.close(testing.io);
+    const buf = try testing.allocator.alloc(u8, 4 * pg);
+    defer testing.allocator.free(buf);
+    @memset(buf, 7);
+    try f.writePositionalAll(testing.io, buf, 0);
+    const res = try std.posix.mmap(null, 4 * pg, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    filemap.add(res, f.handle, 0);
+    defer {
+        filemap.remove(res);
+        std.posix.munmap(res);
+    }
+    const saved = filemap.random_views;
+    defer filemap.random_views = saved;
+    const at = @intFromPtr(res.ptr) + pg;
+    for ([_]bool{ true, false }) |on| {
+        filemap.random_views = on;
+        _ = linux.mmap(@ptrFromInt(at), 2 * pg, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .FIXED = true, .ANONYMOUS = true }, -1, 0);
+        try testing.expect(xtier.unmove(at, 2 * pg));
+        try testing.expectEqual(@as(?bool, on), filemap.randomAt(testing.allocator, at));
+        try testing.expectEqual(@as(u8, 7), res[pg]);
+    }
+}

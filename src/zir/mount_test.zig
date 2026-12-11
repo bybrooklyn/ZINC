@@ -813,6 +813,31 @@ test "zir load: experts stay demand-faulted under a small --ram budget" {
     try testing.expectEqualSlices(f32, want, got);
 }
 
+test "zir load: ZINC_EXPERTS_RANDOM advises the experts' file views themselves (smaps rr)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const o = opts(&f, "prand", false);
+    _ = try zb.build(io, testing.allocator, &o, null);
+    _ = try zv.verify(io, testing.allocator, o.out_dir, null);
+    const filemap = @import("../engine/filemap.zig");
+    const saved = filemap.random_views;
+    defer filemap.random_views = saved;
+    for ([_]bool{ true, false }) |on| {
+        filemap.random_views = on;
+        var sink: std.Io.Writer.Allocating = .init(f.arena.allocator());
+        defer sink.deinit();
+        var ck: Checkpoint = undefined;
+        var model = try load.model(io, testing.allocator, f.arena.allocator(), o.out_dir, &ck, &sink.writer);
+        defer ck.deinit();
+        defer model.deinit();
+        const w = ck.experts_window orelse return error.SkipZigTest; // single part: no views
+        const r = (w.file_ranges orelse return error.SkipZigTest)[0];
+        try testing.expectEqual(@as(?bool, on), filemap.randomAt(testing.allocator, @intFromPtr(w.ptr) + r[0]));
+    }
+}
+
 test "zir load: capResident never releases copied (non-file-backed) pages" {
     const page = std.heap.pageSize();
     const len = page * 64;

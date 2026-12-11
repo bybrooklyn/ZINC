@@ -342,6 +342,7 @@ pub fn unmove(at: usize, n: usize) bool {
         const len = @min(end, f.hi) - p;
         const rc = linux.mmap(@ptrFromInt(p), len, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.fd, @intCast(f.off));
         if (linux.errno(rc) != .SUCCESS) return false;
+        filemap.viewAdvice(p, len); // as mount advised the view (so it can merge back)
         p += len;
     }
     return true;

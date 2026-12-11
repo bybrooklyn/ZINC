@@ -146,6 +146,51 @@ pub fn scanOnce(ptr: [*]const u8, len: usize) void {
     releasePages(ptr, len);
 }
 
+/// ZINC_EXPERTS_RANDOM=1: the experts' file views fault in only the page touched
+/// (MADV_RANDOM), advised on each view once mapped: a MAP_FIXED view does not inherit the
+/// advice of the reservation under it, so mount's old call never took effect. Off by
+/// default: from cold, a 1.27 MB expert faults in 8x slower so than with the kernel's
+/// read-around (21.5-26 against 2.6-3.1 ms, 12-11 probe), a stream 3-27x (coldread3).
+pub var random_views: ?bool = null;
+
+pub fn viewAdvice(p: usize, len: usize) void {
+    if (@import("builtin").os.tag != .linux or len == 0) return;
+    const on = random_views orelse if (std.c.getenv("ZINC_EXPERTS_RANDOM")) |v| v[0] == '1' else false;
+    if (on) _ = std.os.linux.madvise(@ptrFromInt(p), len, 1); // MADV_RANDOM
+}
+
+/// Whether the mapping holding p was advised MADV_RANDOM (`rr` in its smaps VmFlags);
+/// null if unknown. Tests read viewAdvice back with it.
+pub fn randomAt(gpa: std.mem.Allocator, p: usize) ?bool {
+    // read() to the end: procfs reports a size of 0, so a stat-sized read gets nothing
+    const fd = std.c.open("/proc/self/smaps", .{});
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    while (true) {
+        b.ensureUnusedCapacity(gpa, 64 << 10) catch return null;
+        const k = std.c.read(fd, b.unusedCapacitySlice().ptr, b.unusedCapacitySlice().len);
+        if (k < 0) return null;
+        if (k == 0) break;
+        b.items.len += @intCast(k);
+    }
+    var in = false;
+    var it = std.mem.splitScalar(u8, b.items, '\n');
+    while (it.next()) |l| {
+        if (std.mem.startsWith(u8, l, "VmFlags:")) {
+            if (in) return std.mem.indexOf(u8, l, " rr") != null;
+            continue;
+        }
+        const dash = std.mem.indexOfScalar(u8, l, '-') orelse continue;
+        const sp = std.mem.indexOfScalarPos(u8, l, dash, ' ') orelse continue;
+        const lo = std.fmt.parseInt(usize, l[0..dash], 16) catch continue;
+        const hi = std.fmt.parseInt(usize, l[dash + 1 .. sp], 16) catch continue;
+        in = p >= lo and p < hi;
+    }
+    return null;
+}
+
 pub const At = struct { fd: c_int, off: usize };
 
 /// Bytes a WILLNEED asks for. The kernel reads at most max(device io size, file readahead)
