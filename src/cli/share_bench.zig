@@ -374,8 +374,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         try err.flush();
         return 4;
     }
-    const cpus = std.Thread.getCpuCount() catch 16;
-    const threads = if (o.threads > 0) o.threads else if (@import("../sys/os.zig").darwin) @import("../sys/os.zig").defaultThreads() else @max(1, cpus / 2);
+    const threads = if (o.threads > 0) o.threads else @import("../sys/os.zig").defaultThreads();
 
     // Load exactly as `zn gen` / `zn bench model` do; its messages go to stderr.
     var log: std.Io.Writer.Allocating = .init(a);
