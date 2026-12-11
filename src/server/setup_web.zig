@@ -133,10 +133,12 @@ fn freeBytesAt(_: std.mem.Allocator, path: []const u8) u64 {
     return (fsinfo.stat(at) orelse return 0).free;
 }
 
-/// The variant `zn pull` would pick here: `zir.pull.choose` over the published variants
-/// with this machine's RAM and the free disk at the package dir (0 free when none).
+/// The variant `zn pull` would pick here: the one an interrupted pull recorded (it resumes
+/// that one), else `zir.pull.choose` over the published variants with this machine's RAM
+/// and the free disk at the package dir.
 fn chosenVariant(io: std.Io, a: std.mem.Allocator, pkg_dir: []const u8, ram_gib: f64, free: u64) ?zir.pull.Variant {
     const vs = published();
+    if (zir.pull.storedVariant(io, a, pkg_dir)) |name| for (vs) |v| if (std.mem.eql(u8, v.name, name)) return v;
     return if (zir.pull.choose(&vs, ram_gib, free, zir.pull.haveBytes(io, a, pkg_dir))) |v| v.* else null;
 }
 
@@ -436,6 +438,19 @@ test "the variant shown matches choose() for given RAM and disk" {
     // and it is choose() itself over the published variants
     const vs = published();
     try std.testing.expectEqualStrings(zir.pull.choose(&vs, 16, plenty, 0).?.name, small_ram.name);
+}
+
+test "a resumed pull shows the variant it recorded, as zn pull resumes it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pkg = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    // 16 GiB RAM alone would pick lite; the pull already started on default
+    try std.testing.expectEqualStrings("lite", chosenVariant(std.testing.io, a, pkg, 16, 1 << 40).?.name);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = zir.pull.marker_name, .data = "default\n" });
+    try std.testing.expectEqualStrings("default", chosenVariant(std.testing.io, a, pkg, 16, 1 << 40).?.name);
 }
 
 test "package offered first when none exists, not when one does" {

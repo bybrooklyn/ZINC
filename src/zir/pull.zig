@@ -60,7 +60,7 @@ pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64, have: u64) ?*c
 /// File at the destination recording the chosen variant, so a resumed pull stays on it.
 pub const marker_name = "variant";
 
-fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8 {
+pub fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8 {
     const path = std.fmt.allocPrint(a, "{s}/" ++ marker_name, .{dest}) catch return null;
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096)) catch return null;
     const name = std.mem.trim(u8, raw, " \r\n");
