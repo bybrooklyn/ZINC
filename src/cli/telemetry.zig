@@ -1503,6 +1503,19 @@ test "telemetry: preview JSON carries only the allowed fields" {
     try testing.expect(v.object.get("log") != null);
 }
 
+test "telemetry: a report has exactly the documented keys" {
+    const a = testing.allocator;
+    const body = try buildReport(a, .{ .kind = "error", .command = "gen", .error_name = "OutOfMemory", .message = "x", .stack = &.{}, .log_lines = "", .install_id = "id", .os = "linux", .arch = "x86_64", .cpu = "c", .gpu = "none", .ram_bytes = 1, .zn_version = "1", .zn_commit = "x", .at_ns = 1 });
+    defer a.free(body);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{});
+    // README "Telemetry" lists these; a new field must be added there and here
+    const want = [_][]const u8{ "schema", "kind", "command", "error", "message", "zn_version", "zn_commit", "os", "arch", "cpu", "gpu", "ram_bytes", "install_id", "at_ns", "stack", "log" };
+    try testing.expectEqual(want.len, v.object.count());
+    for (want) |k| try testing.expect(v.object.get(k) != null);
+}
+
 // ---- the sender against a loopback mock (exactly one report, outbox emptied) ----
 
 const Mock = struct {
