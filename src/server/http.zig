@@ -1004,10 +1004,38 @@ pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.
     return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off, .images = images, .rendered = rendered };
 }
 
-// A read EOF can be a client half-close. Only cancel on a socket error or hangup.
+/// Whether an EOF from this thread's client means it left (connection() sets it once the
+/// request is read). One that had already shut its write side then (a half-close) may still
+/// be reading: for it only an error or a hangup counts.
+threadlocal var eof_means_gone: bool = false;
+
+/// Whether the client left. A proxy that gives up closes its socket: over TCP a FIN, which
+/// is no hangup until a write fails, and a buffered reply writes nothing until it is done
+/// (issue #71: each LiteLLM attempt that timed out ran on to the context limit). So the
+/// EOF is read.
 pub fn checkConnection(fd: libc.fd_t) !void {
-    var fds = [_]libc.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
-    if (libc.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
+    var fds = [_]libc.pollfd{.{ .fd = fd, .events = if (eof_means_gone) libc.POLL.IN else 0, .revents = 0 }};
+    if (libc.poll(&fds, fds.len, 0) <= 0) return;
+    if (fds[0].revents & ~@as(i16, libc.POLL.IN) != 0 or atEof(fd)) return error.ClientDisconnected;
+}
+
+/// After POLLIN: the client's EOF, or bytes past its request (read and dropped: one request
+/// a connection).
+fn atEof(fd: libc.fd_t) bool {
+    var buf: [512]u8 = undefined;
+    const n = libc.read(fd, &buf, buf.len);
+    return n == 0 or (n < 0 and libc.errno(n) != .INTR);
+}
+
+/// The client has shut its write side already (its EOF is waiting); surplus bytes are dropped.
+fn halfClosed(fd: libc.fd_t) bool {
+    for (0..64) |_| {
+        var fds = [_]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+        if (libc.poll(&fds, fds.len, 0) <= 0 or fds[0].revents & @as(i16, libc.POLL.IN) == 0) return false;
+        var buf: [512]u8 = undefined;
+        if (libc.read(fd, &buf, buf.len) <= 0) return true;
+    }
+    return false;
 }
 
 fn clientGone(ctx: *anyopaque) anyerror!void {
@@ -2168,11 +2196,19 @@ fn dispatch(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) void {
     }
     if (std.Thread.spawn(.{}, connectionThread, .{ alloc, cfg, cfd })) |t| {
         t.detach();
-    } else |_| {
+    } else |err| {
+        // never answered here: a chat request would wait for the model on the accept loop,
+        // and nothing else, not even /v1/models, would be accepted meanwhile
         _ = open_connections.fetchSub(1, .acq_rel);
-        connection(alloc, cfg, cfd);
+        const n = no_thread.fetchAdd(1, .monotonic) + 1;
+        if (n & (n - 1) == 0) std.debug.print("zn serve: cannot start a connection thread ({s}): 503 ({d} so far)\n", .{ @errorName(err), n });
+        sendHttpWith(cfd, "503 Service Unavailable", "application/json", "Retry-After: 1\r\n", "{\"error\":{\"type\":\"overloaded\",\"message\":\"no thread for this connection (out of memory or threads); retry\"}}");
+        _ = libc.close(cfd);
     }
 }
+
+/// Connections refused because no thread could be started (logged at 1, 2, 4, 8, ...).
+var no_thread: std.atomic.Value(u64) = .init(0);
 
 fn connectionThread(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) void {
     defer _ = open_connections.fetchSub(1, .acq_rel);
@@ -2195,6 +2231,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
     defer req_buf.deinit(alloc);
     var hdr_end: ?usize = null;
     var expected_total: usize = 0;
+    var saw_eof = false;
     // a client that drips bytes passes the per-read timeout; this bounds the whole read
     const deadline = nowMs() + cfg.read_timeout_ms;
 
@@ -2209,6 +2246,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
             return;
         }
         const n = libc.read(cfd, &tmp, tmp.len);
+        saw_eof = n == 0;
         if (n <= 0) break;
         req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
         if (hdr_end == null) {
@@ -2249,6 +2287,9 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
         sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"JSON nested deeper than 256 levels\"}}");
         return;
     }
+    // from here an EOF is a client that left, unless it had half-closed by now
+    eof_means_gone = !(saw_eof or halfClosed(cfd));
+    defer eof_means_gone = false;
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
     const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null) and verdict(cfg, req_buf.items, cfd) == .ok;
@@ -3630,6 +3671,7 @@ test "live streams stop on peer close and the fixture session can generate again
 
 /// For http_sched_test.zig.
 pub const testConnection = connection;
+pub const testDispatch = dispatch;
 
 test {
     _ = @import("slots.zig");
@@ -4079,6 +4121,7 @@ test {
     _ = @import("agent_http_test.zig");
     _ = @import("grammar_http_test.zig");
     _ = @import("vision_http_test.zig");
+    _ = @import("http_proxy_test.zig");
 }
 
 /// accept with CLOEXEC set (accept4 is Linux-only; elsewhere accept + fcntl).
