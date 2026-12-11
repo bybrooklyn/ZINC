@@ -307,7 +307,8 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
         };
         if (bg or engine.ram_budget.current != null) try @import("load_tier.zig").setup(io, m, bytes, out);
         const ver = std.mem.readInt(u32, bytes[4..8], .little);
-        try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (ver == 4) "per-expert formats (CPU only, not VRAM-cacheable)" else if (ver == 3) "per-layer formats (tcq3)" else if (ver == 2) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        const kern = @import("../cpu/kern.zig");
+        try bitplaneLine(out, path, ver, bytes.len, kern.label(kern.active()));
         return bytes;
     }
     const l = engine.xfile.attach(m, bytes) catch |e| {
@@ -347,6 +348,28 @@ pub fn name(f: Format) []const u8 {
         8 => "3-bit",
         else => "4-bit",
     };
+}
+
+/// The bitplane experts line, naming the kernel family actually dispatched (kern.label).
+fn bitplaneLine(out: *std.Io.Writer, path: []const u8, ver: u32, len: usize, kernels: []const u8) !void {
+    const fmt = if (ver == 4) "per-expert formats (CPU only, not VRAM-cacheable)" else if (ver == 3) "per-layer formats (tcq3)" else if (ver == 2) "per-layer formats" else "gate_up 3-bit, down 4-bit";
+    try out.print("zn: experts from {s}: bitplane ({s}, {s} kernels), {d:.2} GiB\n", .{ path, fmt, kernels, @as(f64, @floatFromInt(len)) / (1 << 30) });
+}
+
+test "the bitplane line names the kernels in use, not always AVX-512" {
+    const kern = @import("../cpu/kern.zig");
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try bitplaneLine(&w, "/m/e.q4x", 3, 3 << 30, kern.label(&kern.scalar));
+    try std.testing.expectEqualStrings("zn: experts from /m/e.q4x: bitplane (per-layer formats (tcq3), scalar kernels), 3.00 GiB\n", w.buffered());
+    if (@import("builtin").cpu.arch != .x86_64) return;
+    var f = @import("builtin").cpu.features;
+    for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .avx512vbmi }) |x| f.removeFeature(@backingInt(x));
+    for ([_]std.Target.x86.Feature{ .avx2, .f16c, .ssse3 }) |x| f.addFeature(@backingInt(x));
+    var w2: std.Io.Writer = .fixed(&buf);
+    try bitplaneLine(&w2, "/m/e.q4x", 1, 1 << 30, kern.label(kern.x86.pickForTest(f).?)); // ZINC_ISA=avx2's table
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "AVX2 kernels") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "AVX-512") == null);
 }
 
 /// When the lock fails: copy the experts into anonymous memory (2 MB pages where the kernel has

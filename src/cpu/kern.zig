@@ -215,6 +215,30 @@ pub fn use(t: *const Table) void {
     cur.store(t, .release);
 }
 
+/// The kernel family a table runs, for log lines ("AVX2 kernels").
+pub fn label(t: *const Table) []const u8 {
+    return switch (t.isa) {
+        // without the AVX-512 set in the build, x86's gemvs are the oracles
+        .x86 => if (builtin.cpu.arch != .x86_64) "scalar" else if (x86.gemm_ok) "AVX-512" else "scalar",
+        .zen5 => "AVX-512 (Zen 5 asm)",
+        .avx2 => "AVX2",
+        .neon => "NEON",
+        .dot => "NEON dot",
+        .i8mm => "NEON i8mm",
+        .scalar => "scalar",
+    };
+}
+
+test "label names the family each table runs" {
+    try std.testing.expectEqualStrings("scalar", label(&scalar));
+    if (builtin.cpu.arch != .x86_64) return;
+    var f = builtin.cpu.features;
+    for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .avx512vbmi }) |feat| f.removeFeature(@backingInt(feat));
+    for ([_]std.Target.x86.Feature{ .avx2, .f16c, .ssse3 }) |feat| f.addFeature(@backingInt(feat));
+    try std.testing.expectEqualStrings("AVX2", label(x86.pickForTest(f).?));
+    try std.testing.expectEqualStrings(if (x86.gemm_ok) "AVX-512" else "scalar", label(&x86.table));
+}
+
 test {
     _ = @import("kern_test.zig");
     _ = @import("zen5_test.zig");
