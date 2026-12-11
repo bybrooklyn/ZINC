@@ -423,6 +423,38 @@ test "grow park: a cancelled parked ticket finishes without touching the release
     for (slots.busy) |b| try testing.expect(!b);
 }
 
+test "grow park: a stop with a parked ticket whose tool still runs leaves the slot's new owner untouched (H2)" {
+    const shutdown = @import("../sys/shutdown.zig");
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    defer shutdown.reset();
+    const t = try admitGrow(s, long[0..6]);
+    _ = s.tick(); // prefill what arrived: fed > start, so a stray finish would append it
+    try testing.expect(t.fed > t.start);
+    s.releaseGrow(t); // the tool runs on (no want_back)
+    _ = s.tick(); // parkGrows keeps the fed prefix in the slot's history, releases it
+    try testing.expect(!slots.busy[0]);
+    const slot = try slots.pickIndex(long[0..9], &.{}); // another request owns it now
+    const hist = slots.sessions[slot].?.history.items.len;
+    shutdown.request();
+    _ = s.tick(); // a stop cancels every active ticket: the parked one only retires
+    t.take();
+    const after = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(after[0]);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), after[1]);
+    try testing.expect(slots.busy[slot]); // still the owner's
+    try testing.expectEqual(hist, slots.sessions[slot].?.history.items.len); // no fed slice appended
+    gpa.destroy(t);
+    slots.release(slot);
+}
+
 test "grow unpark: a non-AllBusy pickIndex error ends the ticket, no spin (M1)" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
