@@ -255,37 +255,43 @@ pub const Tee = struct {
 
 /// A Writer that forwards to `next` WITHOUT feeding the ring: for output that can
 /// carry user content (a rejected flag/command name, a model path, a server's error
-/// text). Callers keep their own buffer, like Tee's.
+/// text). Callers keep their own buffer, like Tee's. Over a Tee (main's stderr, as
+/// badFlag gets it) it writes to the Tee's own target, after flushing the Tee so
+/// earlier lines stay first: wrapping the Tee itself would feed the ring anyway.
 pub const Unmirrored = struct {
     w: std.Io.Writer,
     next: *std.Io.Writer,
+    tee: ?*std.Io.Writer = null,
+
+    // Through `next`'s public write API, not its vtable: a fixed/allocating target
+    // buffers via writeAll (Tee's drainNext is only safe on main's file writer).
+    fn forward(self: *Unmirrored, bytes: []const u8) std.Io.Writer.Error!void {
+        if (self.tee) |t| try t.flush();
+        try self.next.writeAll(bytes);
+    }
 
     fn drain(uw: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *Unmirrored = @fieldParentPtr("w", uw);
-        // Forward in order, like Tee — but hold the ring off while doing it.
-        // `self.next` is the fd-level writer in main (err_w), never the Tee, so
-        // nothing here feeds the ring. Go through `next`'s public write API, not
-        // its vtable directly: a fixed/allocating target buffers via writeAll and
-        // panics on a raw vtable drain (see Tee's drainNext, which is only safe
-        // because main's err_w drains like a file).
         if (uw.end > 0) {
-            try self.next.writeAll(uw.buffered());
+            try self.forward(uw.buffered());
             _ = uw.consumeAll();
         }
+        if (data.len == 0) return 0;
         var total: usize = 0;
-        for (data) |d| {
-            try self.next.writeAll(d);
+        for (data[0 .. data.len - 1]) |d| {
+            try self.forward(d);
             total += d.len;
         }
-        if (splat > 1 and data.len > 0) for (0..splat - 1) |_| {
-            try self.next.writeAll(data[data.len - 1]);
+        for (0..splat) |_| {
+            try self.forward(data[data.len - 1]);
             total += data[data.len - 1].len;
-        };
+        }
         return total;
     }
 
     fn flush(uw: *std.Io.Writer) std.Io.Writer.Error!void {
         const self: *Unmirrored = @fieldParentPtr("w", uw);
+        if (self.tee) |t| try t.flush();
         if (uw.end > 0) {
             try self.next.writeAll(uw.buffered());
             _ = uw.consumeAll();
@@ -294,7 +300,12 @@ pub const Unmirrored = struct {
     }
 
     pub fn init(target: *std.Io.Writer, buffer: []u8) Unmirrored {
-        return .{ .w = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = buffer }, .next = target };
+        const w: std.Io.Writer = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = buffer };
+        if (target.vtable.drain == &Tee.drain) {
+            const t: *Tee = @fieldParentPtr("w", target);
+            return .{ .w = w, .next = t.next, .tee = target };
+        }
+        return .{ .w = w, .next = target };
     }
 };
 
@@ -1737,6 +1748,25 @@ test "telemetry: unmirrored output never reaches the ring" {
     try testing.expect(std.mem.indexOf(u8, text, "secret prompt") == null);
     try testing.expect(std.mem.indexOf(u8, text, "ordinary engine line") != null);
     try testing.expect(std.mem.indexOf(u8, sink.written(), "secret prompt") != null); // still printed
+}
+
+test "telemetry: badFlag over main's Tee keeps the flag out of the ring, lines in order" {
+    ringReset();
+    defer ringReset();
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var teeb: [256]u8 = undefined;
+    var tee = Tee.init(&sink.writer, &teeb);
+    try tee.w.writeAll("zn: before\n"); // still in the Tee's buffer
+    // `zn pack --flag` passes main's stderr (the Tee) to cli_io.badFlag
+    _ = try @import("cli_io.zig").badFlag(&tee.w, "pack", "--my-secret-flag", "usage: zn pack\n");
+    try tee.w.writeAll("zn: after\n");
+    try tee.w.flush();
+    const text = try ringText(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "my-secret-flag") == null);
+    try testing.expectEqualStrings("zn: before\nzn: after\n", text);
+    try testing.expectEqualStrings("zn: before\nzn pack: unknown flag '--my-secret-flag'\nusage: zn pack\nzn: after\n", sink.written());
 }
 
 test "telemetry: --yes in setup records nothing, asked stays false" {
