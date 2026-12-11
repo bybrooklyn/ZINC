@@ -309,6 +309,7 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
         const ver = std.mem.readInt(u32, bytes[4..8], .little);
         const kern = @import("../cpu/kern.zig");
         try bitplaneLine(out, path, ver, bytes.len, kern.label(kern.active()));
+        try tcq3Line(out, tcq3Layers(m), m.layers.len, kern.active());
         return bytes;
     }
     const l = engine.xfile.attach(m, bytes) catch |e| {
@@ -354,6 +355,39 @@ pub fn name(f: Format) []const u8 {
 fn bitplaneLine(out: *std.Io.Writer, path: []const u8, ver: u32, len: usize, kernels: []const u8) !void {
     const fmt = if (ver == 4) "per-expert formats (CPU only, not VRAM-cacheable)" else if (ver == 3) "per-layer formats (tcq3)" else if (ver == 2) "per-layer formats" else "gate_up 3-bit, down 4-bit";
     try out.print("zn: experts from {s}: bitplane ({s}, {s} kernels), {d:.2} GiB\n", .{ path, fmt, kernels, @as(f64, @floatFromInt(len)) / (1 << 30) });
+}
+
+/// Layers with a tcq3 matrix (zn quant --alloc ... tcq3).
+fn tcq3Layers(m: *const engine.Model) usize {
+    var n: usize = 0;
+    for (m.layers) |l| if (l.moe.bp) |b| for (b.gu, b.dn) |g, d| if (g.kind == .tcq3 or d.kind == .tcq3) {
+        n += 1;
+        break;
+    };
+    return n;
+}
+
+/// Only an AVX-512 VBMI build has a tcq3 kernel: elsewhere those layers run the oracle.
+fn tcq3Line(out: *std.Io.Writer, n: usize, layers: usize, t: *const @import("../cpu/kern.zig").Table) !void {
+    const kern = @import("../cpu/kern.zig");
+    if (n == 0 or !kern.tcq3Slow(t)) return;
+    try out.print("zn: WARNING: {d} of {d} expert layers are tcq3, which has no {s} kernel: they run on the scalar path (slow)\n", .{ n, layers, kern.label(t) });
+}
+
+test "tcq3 layers without a tcq3 kernel are named at load" {
+    const kern = @import("../cpu/kern.zig");
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try tcq3Line(&w, 0, 40, &kern.scalar);
+    try tcq3Line(&w, 3, 40, &kern.scalar); // all scalar anyway: nothing to add
+    try std.testing.expectEqualStrings("", w.buffered());
+    if (@import("builtin").cpu.arch != .x86_64) return;
+    var f = @import("builtin").cpu.features;
+    for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .avx512vbmi }) |x| f.removeFeature(@backingInt(x));
+    for ([_]std.Target.x86.Feature{ .avx2, .f16c, .ssse3 }) |x| f.addFeature(@backingInt(x));
+    try tcq3Line(&w, 0, 40, kern.x86.pickForTest(f).?);
+    try tcq3Line(&w, 3, 40, kern.x86.pickForTest(f).?);
+    try std.testing.expectEqualStrings("zn: WARNING: 3 of 40 expert layers are tcq3, which has no AVX2 kernel: they run on the scalar path (slow)\n", w.buffered());
 }
 
 test "the bitplane line names the kernels in use, not always AVX-512" {

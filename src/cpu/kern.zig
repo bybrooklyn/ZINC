@@ -70,6 +70,7 @@ pub const x86 = struct {
     const gemm_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.gfni) and has(.f16c);
     pub const zen5 = gemm_ok and has(.avx512vl) and has(.avx512vbmi) and has(.bmi2) and builtin.os.tag != .windows; // the .S files are SysV asm, dropped on Windows (build.zig)
     pub const avx2_ok = has(.avx2) and has(.f16c) and has(.ssse3);
+    const tcq3_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.avx512vbmi) and has(.f16c); // gemv_tcq_avx512.c's #if
     // the default table for a feature set: x86 where its AVX-512 kernels are real,
     // otherwise avx2_table (the x86 table's gemvs fall back to oracles without them).
     pub fn pickTable(f: std.Target.Cpu.Feature.Set) ?*const Table {
@@ -227,6 +228,25 @@ pub fn label(t: *const Table) []const u8 {
         .i8mm => "NEON i8mm",
         .scalar => "scalar",
     };
+}
+
+/// Whether t runs tcq3 on the scalar oracle while its other formats have real kernels:
+/// only an AVX-512 VBMI build has a tcq3 kernel (AVX2 and NEON run the oracle).
+pub fn tcq3Slow(t: *const Table) bool {
+    if (std.mem.eql(u8, label(t), "scalar")) return false; // every format is scalar there
+    if (builtin.cpu.arch == .x86_64 and (t.isa == .x86 or t.isa == .zen5)) return !x86.tcq3_ok;
+    return true;
+}
+
+test "tcq3Slow: AVX2 and NEON run tcq3 on the oracle, the all-scalar tables do not count" {
+    try std.testing.expect(!tcq3Slow(&scalar));
+    if (builtin.cpu.arch == .x86_64) {
+        var f = builtin.cpu.features;
+        for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .avx512vbmi }) |feat| f.removeFeature(@backingInt(feat));
+        for ([_]std.Target.x86.Feature{ .avx2, .f16c, .ssse3 }) |feat| f.addFeature(@backingInt(feat));
+        try std.testing.expect(tcq3Slow(x86.pickForTest(f).?)); // its .tcq3 is the oracle
+        try std.testing.expectEqual(x86.gemm_ok and !x86.tcq3_ok, tcq3Slow(&x86.table));
+    } else if (arm) try std.testing.expect(tcq3Slow(&Arm("neon", .neon).table));
 }
 
 test "label names the family each table runs" {
