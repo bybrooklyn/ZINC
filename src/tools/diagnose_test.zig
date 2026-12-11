@@ -424,14 +424,15 @@ test "real zig ast-check smoke (skips when zig is absent)" {
     defer arena_state.deinit();
     const ar = arena_state.allocator();
     diagnose.resetProbesForTest();
+    // a real zig under a loaded gate can miss the 2 s default (12-11: twice at load 17)
     var t = try Tmp.init(ar);
     defer t.deinit();
     _ = try t.write(ar, "bad.zig", "const x = ;\n");
-    const text = diagnose.check(ar, testing.io, "bad.zig", t.dir, .{}) catch return error.SkipZigTest;
+    const text = diagnose.check(ar, testing.io, "bad.zig", t.dir, .{ .timeout_ms = 20_000 }) catch return error.SkipZigTest;
     if (text.len == 0) return error.SkipZigTest;
     try testing.expect(std.mem.indexOf(u8, text, "error") != null);
     _ = try t.write(ar, "good.zig", "const x = 1;\n");
-    try testing.expectEqualStrings("", try diagnose.check(ar, testing.io, "good.zig", t.dir, .{}));
+    try testing.expectEqualStrings("", try diagnose.check(ar, testing.io, "good.zig", t.dir, .{ .timeout_ms = 20_000 }));
 }
 
 test "real python py_compile smoke (skips when python3 is absent)" {
