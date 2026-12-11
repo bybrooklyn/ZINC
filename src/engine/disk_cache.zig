@@ -131,8 +131,9 @@ fn prune(io: std.Io, a: std.mem.Allocator, dir: []const u8) !void {
     while (try it.next(io)) |e| {
         if (e.kind != .file) continue;
         const st = d.statFile(io, e.name, .{}) catch continue;
-        // a save a crash cut short: gone after an hour
-        if (std.mem.endsWith(u8, e.name, ".new") and now - st.mtime.nanoseconds > std.time.ns_per_hour) d.deleteFile(io, e.name) catch {};
+        // a save a crash cut short (write's temporary name): gone after an hour
+        const tmp = std.mem.indexOf(u8, e.name, ".state.") != null and std.mem.endsWith(u8, e.name, ".new");
+        if (tmp and now - st.mtime.nanoseconds > std.time.ns_per_hour) d.deleteFile(io, e.name) catch {};
         if (!std.mem.endsWith(u8, e.name, ".state")) continue;
         try files.append(a, .{ .name = try a.dupe(u8, e.name), .t = st.mtime.nanoseconds });
     }
@@ -350,6 +351,20 @@ test "disk cache: save then load through the file" {
         const got = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(1 << 30));
         defer gpa.free(got);
         try std.testing.expectEqualSlices(u8, want, got);
+    }
+    { // a save prunes a crash's temporary file once it is an hour old, no other .new
+        var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
+        defer d.close(io);
+        const old: std.Io.Timestamp = .{ .nanoseconds = std.Io.Timestamp.now(io, .real).nanoseconds - 2 * std.time.ns_per_hour };
+        for ([_][]const u8{ "a.state.1f.new", "b.qpk.new" }) |name| {
+            const f = try d.createFile(io, name, .{});
+            defer f.close(io);
+            try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = old } });
+        }
+        try save(io, gpa, dir, &st, prompt[0..n], 2);
+        try std.testing.expectError(error.FileNotFound, d.access(io, "a.state.1f.new", .{}));
+        try d.access(io, "b.qpk.new", .{});
+        try d.deleteFile(io, "b.qpk.new");
     }
 
     var dst = try State.init(gpa, &model);
