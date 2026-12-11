@@ -1287,7 +1287,8 @@ pub fn previewBody(io: std.Io, a: std.mem.Allocator, home: []const u8) ?[]u8 {
     const sample = "zn: sample error (preview)\n";
     const combined = std.fmt.allocPrint(a, "{s}{s}", .{ raw_log, sample }) catch return null;
     defer a.free(combined);
-    const clean = scrub(a, combined, home, userName(), data) catch return null;
+    var hostb: [256]u8 = undefined; // as capture() scrubs: the preview is the report
+    const clean = scrubHost(a, combined, home, userName(), data, hostName(&hostb)) catch return null;
     defer a.free(clean);
     const id = installId(io, a, home) catch return null;
     defer a.free(id);
@@ -1854,6 +1855,26 @@ test "telemetry: no terminal means No, even with a piped y; nothing recorded" {
 test "telemetry: `zn telemetry ...` never starts the sender (off must not send first)" {
     try testing.expect(!sendOnStart("telemetry"));
     try testing.expect(sendOnStart("gen") and sendOnStart("other"));
+}
+
+test "telemetry: preview scrubs the host name as a report does" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var hb: [256]u8 = undefined;
+    const host = hostName(&hb);
+    // no host name to scrub (Windows, or unset), or it is the user name (scrubbed as <user>)
+    if (host.len < 2 or std.mem.eql(u8, host, userName())) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var homeb: [512]u8 = undefined;
+    const home = try telemetryHome(io, a, &tmp, &homeb, "{\"version\": 2, \"telemetry\": \"off\"}");
+    ringReset();
+    defer ringReset();
+    var lb: [320]u8 = undefined;
+    ringFeed(try std.fmt.bufPrint(&lb, "zn: listening on {s}:8080\n", .{host}));
+    const body = previewBody(io, a, home).?;
+    defer a.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "<host>:8080") != null);
 }
 
 test "telemetry: https to a refused loopback port fails fast, within the deadline" {
