@@ -480,6 +480,24 @@ fn collectEmit(ctx: *anyopaque, bytes: []const u8) void {
     c.appendSlice(std.heap.c_allocator, bytes) catch {};
 }
 
+/// Emitted bytes another thread polls while the pool appends: under a lock
+/// (an unlocked read races the append's realloc).
+const Got = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    buf: std.ArrayList(u8) = .empty,
+    fn put(ctx: *anyopaque, bytes: []const u8) void {
+        const g: *Got = @ptrCast(@alignCast(ctx));
+        while (!g.lock.tryLock()) std.atomic.spinLoopHint();
+        defer g.lock.unlock();
+        g.buf.appendSlice(std.heap.c_allocator, bytes) catch {};
+    }
+    fn seen(g: *Got, needle: []const u8) bool {
+        while (!g.lock.tryLock()) std.atomic.spinLoopHint();
+        defer g.lock.unlock();
+        return has(g.buf.items, needle);
+    }
+};
+
 test "warm stream: two bursts, marker never fed, past-cap output not fed" {
     var w: Ws = undefined;
     try w.init();
@@ -488,17 +506,17 @@ test "warm stream: two bursts, marker never fed, past-cap output not fed" {
     defer pool.deinit();
     // bursts with a pause: the first burst must arrive while the call still runs
     {
-        var got: std.ArrayList(u8) = .empty;
-        defer got.deinit(std.heap.c_allocator);
+        var got: Got = .{};
+        defer got.buf.deinit(std.heap.c_allocator);
         const Run = struct {
             pool: *warm.Pool,
             work: []const u8,
-            got: *std.ArrayList(u8),
+            got: *Got,
             res: ?warm.Result = null,
             err: ?anyerror = null,
             done: std.atomic.Value(bool) = .init(false),
             fn go(r: *@This()) void {
-                r.res = r.pool.runEmit(t.allocator, "c1", r.work, .bash, "printf 'burst-one\\n'; sleep 0.8; printf 'burst-two\\n'", .{}, .{ .ctx = r.got, .f = collectEmit }, 32 << 10) catch |e| {
+                r.res = r.pool.runEmit(t.allocator, "c1", r.work, .bash, "printf 'burst-one\\n'; sleep 0.8; printf 'burst-two\\n'", .{}, .{ .ctx = r.got, .f = Got.put }, 32 << 10) catch |e| {
                     r.err = e;
                     r.done.store(true, .release);
                     return;
@@ -511,7 +529,7 @@ test "warm stream: two bursts, marker never fed, past-cap output not fed" {
         var saw_first_early = false;
         var spins: usize = 0;
         while (!run.done.load(.acquire) and spins < 500) : (spins += 1) {
-            if (has(got.items, "burst-one")) {
+            if (got.seen("burst-one")) {
                 saw_first_early = true;
                 break;
             }
@@ -524,7 +542,7 @@ test "warm stream: two bursts, marker never fed, past-cap output not fed" {
         try t.expect(saw_first_early); // streamed live, not dumped at the end
         try t.expectEqual(@as(i32, 0), r.exit_code);
         try t.expectEqualStrings("burst-one\nburst-two\n", r.stdout);
-        try t.expectEqualStrings("burst-one\nburst-two\n", got.items);
+        try t.expectEqualStrings("burst-one\nburst-two\n", got.buf.items); // joined: no writer left
     }
     // past the cap: fed text stops at the cap (and never shows the marker)
     {
