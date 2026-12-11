@@ -296,6 +296,7 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
         try out.writeAll("zn: experts copy to RAM in the background once serving starts\n");
     }
     experts_mode = if (locked) "locked" else if (floored) "cgroup" else if (later or bytes.ptr != mapped.ptr) "ram" else "mapped";
+    engine.warm.fully_resident = !std.mem.eql(u8, experts_mode, "mapped");
     experts_bytes = bytes;
     try out.print("zn: experts residency: {s}\n", .{experts_mode});
     if (std.mem.eql(u8, experts_mode, "mapped")) try out.print("\n{s}\n\n", .{engine.placement.not_resident});

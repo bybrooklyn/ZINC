@@ -17,6 +17,7 @@ const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const math = @import("math.zig");
 const rs = @import("route_stats.zig");
+const topo = @import("../gov/topo.zig");
 
 pub const max_k = 16; // predicted experts kept (top-16 recall is logged)
 const max_e = 1024;
@@ -396,16 +397,31 @@ fn copySet(pr: []u32, s: []const u32) void {
     @memset(pr[s.len..], std.math.maxInt(u32));
 }
 
-/// The prefetcher with no ZINC_PREFETCH set: a partial RAM tier gets advise mode (the SSD tail is on the
-/// critical path); a whole-copy tier gets the layer-ahead load (measured on a 9700X + 3070 Ti, release, gate
-/// prompts: code 72.7 -> 79.3 tok/s, prose 79.2 -> 82.6, identical text) on machines with >= 8 logical cores,
-/// since it adds 3 threads. ZINC_PREFETCH=0 / ZINC_PREFETCH_OFF turn it off.
-pub fn defaultOpts(partial: bool, cores: usize, off: bool) ?Opts {
+/// The default with no ZINC_PREFETCH set (ZINC_PREFETCH=0/ZINC_PREFETCH_OFF turn every
+/// mode off, in Slot.get). Kept modes: 1. a partial RAM tier: advise (docs/38: the SSD tail
+/// is on the critical path, no core gate); 2. fully resident experts on 8+ physical cores:
+/// load, the layer-ahead prefetcher (measured on a 9700X + 3070 Ti, release, gate prompts:
+/// code 72.7 -> 79.3 tok/s, prose 79.2 -> 82.6, identical text). `phys` is a physical-core
+/// count (0 = unknown: see physicalCores); `resident=false` is file-mapped experts (and the
+/// no-tier gen/bench/eval case): never load mode, since touching mapped pages is disk reads.
+pub fn defaultOpts(partial: bool, resident: bool, phys: usize, off: bool) ?Opts {
     if (off) return null;
     if (partial) return Opts{ .mode = .advise };
-    if (cores >= 8) return Opts{};
+    if (resident and phys >= 8) return Opts{};
     return null;
 }
+
+/// Physical cores through the repo's one topology counter (gov/topo.cores: Linux sysfs,
+/// Windows GetLogicalProcessorInformationEx). 0 = unknown (macOS has no topo.cores, or no
+/// sysfs): Slot.get falls back to sys/os.defaultThreads() (perflevel0 physical CPUs on
+/// macOS, logical/2 elsewhere), still a physical-core estimate, never the logical count.
+pub fn physicalCores(io: std.Io) usize {
+    var cs: [topo.max_cpus]topo.Mask = undefined;
+    return topo.cores(io, &cs);
+}
+
+/// Test seam (like `force`): pins the physical-core count Slot.get sees, whatever the host.
+pub var phys_override: ?usize = null;
 
 /// Options from the environment, null when neither variable is set.
 pub fn envOpts() ?Opts {
@@ -448,22 +464,31 @@ pub const Slot = struct {
         s.tried = true;
         // Anti-regret (docs/38): with a partial RAM tier the SSD tail is on the critical
         // path, so the layer-ahead prefetch turns itself on in advise mode when no
-        // ZINC_PREFETCH/ZINC_ROUTE_PREDICT is set. A whole-copy tier (budget >= total) gets
-        // none of it. ZINC_PREFETCH=0 still turns it off (including an explicit =1 request
-        // being replaced by =0; force, used by tests, wins over the environment).
+        // ZINC_PREFETCH/ZINC_ROUTE_PREDICT is set. Otherwise (no tier, or a whole-copy tier)
+        // load mode turns on only for fully resident experts on 8+ physical cores: mapped
+        // experts would make its touches disk reads, and 3 helper threads on fewer physical
+        // cores steal from decode. ZINC_PREFETCH=0 still turns it off (including an explicit
+        // =1 request being replaced by =0); force, used by tests, wins over the environment.
         const tier = @import("xtier.zig").current;
         const partial = if (tier) |t| t.budget.load(.acquire) < t.total else false;
+        // Resident: a whole-copy tier (budget >= total, all_hot copy), or warm.fully_resident
+        // (load.zig: experts_mode ram/locked/cgroup). No tier + not resident = file-mapped.
+        const resident = if (tier) |t| t.budget.load(.acquire) >= t.total else @import("warm.zig").fully_resident;
+        const pool = st.pool orelse return skip("no thread pool");
+        const phys = phys_override orelse blk: {
+            const n = physicalCores(pool.io);
+            break :blk if (n > 0) n else @import("../sys/os.zig").defaultThreads();
+        };
         const o = force orelse blk: {
             if (flag_is("ZINC_PREFETCH", "0")) return null; // the documented off switch, even with a tier
             // GPU routing / the GPU loop are a different strategy for the same misses: an automatic
             // prefetcher would silently replace an explicit choice of theirs (only ZINC_PREFETCH=1 combines them)
             const xr = @import("xroute.zig");
-            break :blk envOpts() orelse defaultOpts(partial, std.Thread.getCpuCount() catch 1, flag("ZINC_PREFETCH_OFF") or xr.on or xr.loop) orelse return null;
+            break :blk envOpts() orelse defaultOpts(partial, resident, phys, flag("ZINC_PREFETCH_OFF") or xr.on or xr.loop) orelse return null;
         };
         const c = &model.cfg;
         const L = model.layers.len;
         if (L < 2) return null; // (an MTP head)
-        const pool = st.pool orelse return skip("no thread pool");
         if (model.layers[0].moe.bp == null) return skip("no bitplane experts file");
         if (c.top_k > max_k or c.num_experts > max_e or c.hidden_size > max_h) return skip("model too wide");
         const ls = gpa.alloc(bpx.Layer, L) catch return null;
@@ -505,11 +530,22 @@ const Model = @import("model.zig").Model;
 const XCache = @import("xcache.zig").XCache;
 const State = @import("state.zig").State;
 
-test "prefetch defaults: advise on a partial tier, layer-ahead load with 8+ cores, off when asked or on small machines" {
-    try std.testing.expectEqual(Mode.advise, defaultOpts(true, 4, false).?.mode);
-    try std.testing.expectEqual(Mode.load, defaultOpts(false, 16, false).?.mode);
-    try std.testing.expectEqual(@as(usize, 3), defaultOpts(false, 8, false).?.threads);
-    try std.testing.expect(defaultOpts(false, 4, false) == null);
-    try std.testing.expect(defaultOpts(true, 16, true) == null);
-    try std.testing.expect(defaultOpts(false, 16, true) == null);
+test "prefetch defaults: advise on a partial tier, layer-ahead load only for resident experts on 8+ physical cores" {
+    // kept: partial tier -> advise, any cores, any residency (docs/38 anti-regret)
+    try std.testing.expectEqual(Mode.advise, defaultOpts(true, false, 4, false).?.mode);
+    try std.testing.expectEqual(Mode.advise, defaultOpts(true, true, 16, false).?.mode);
+    // (a) mapped experts: never load mode automatically, whatever the cores
+    try std.testing.expect(defaultOpts(false, false, 16, false) == null);
+    try std.testing.expect(defaultOpts(false, false, 0, false) == null);
+    // (b) 4 physical cores (8 logical): off even when resident
+    try std.testing.expect(defaultOpts(false, true, 4, false) == null);
+    try std.testing.expect(defaultOpts(false, true, 7, false) == null);
+    // (c) resident on 8+ physical cores: on, load mode, 3 threads
+    try std.testing.expectEqual(Mode.load, defaultOpts(false, true, 8, false).?.mode);
+    try std.testing.expectEqual(@as(usize, 3), defaultOpts(false, true, 16, false).?.threads);
+    // (e) unknown physical count (0, the macOS/no-sysfs path before the fallback): off
+    try std.testing.expect(defaultOpts(false, true, 0, false) == null);
+    // the off switch beats every mode
+    try std.testing.expect(defaultOpts(true, false, 4, true) == null);
+    try std.testing.expect(defaultOpts(false, true, 16, true) == null);
 }

@@ -182,7 +182,7 @@ test "advise: the ranges are advised at handoff, before the layer's experts run"
     try testing.expect(spins < 10_000_000); // published while layer 0 has not released
 }
 
-test "auto-enable: a whole-copy tier loads ahead on 8+ cores, a partial tier advises, ZINC_PREFETCH=0 wins" {
+test "auto-enable: gated on resident experts and 8+ physical cores; env overrides both ways" {
     const gpa = testing.allocator;
     const rot = @import("rot_test.zig");
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -210,8 +210,12 @@ test "auto-enable: a whole-copy tier loads ahead on 8+ cores, a partial tier adv
     defer t.destroy(gpa);
     const saved_tier = xtier.current;
     const saved_force = pf.force;
+    const saved_phys = pf.phys_override;
+    const saved_res = @import("warm.zig").fully_resident;
     defer xtier.current = saved_tier;
     defer pf.force = saved_force;
+    defer pf.phys_override = saved_phys;
+    defer @import("warm.zig").fully_resident = saved_res;
     const saved_pf = std.c.getenv("ZINC_PREFETCH");
     const saved_off = std.c.getenv("ZINC_PREFETCH_OFF");
     const saved_rp = std.c.getenv("ZINC_ROUTE_PREDICT");
@@ -225,8 +229,7 @@ test "auto-enable: a whole-copy tier loads ahead on 8+ cores, a partial tier adv
     pf.force = null;
     var total: u64 = 0;
     for (t.expert_bytes) |b| total += b;
-    // fully copied ('ram'): the layer-ahead load prefetcher on 8+ logical cores (measured faster in
-    // release, identical text), none on smaller machines
+    // fully copied tier: layer-ahead load only when resident AND 8+ physical cores (injected)
     t.setBudget(total);
     xtier.current = t;
     _ = unsetenv("ZINC_PREFETCH");
@@ -241,13 +244,36 @@ test "auto-enable: a whole-copy tier loads ahead on 8+ cores, a partial tier adv
     }
     xr.on = false;
     xr.loop = false;
+    pf.phys_override = 8;
     var slot: pf.Slot = .{};
     const whole = slot.get(gpa, &model, &st, null);
-    if ((std.Thread.getCpuCount() catch 1) >= 8) {
-        try testing.expect(whole != null);
-        try testing.expectEqual(pf.Mode.load, whole.?.o.mode);
-    } else try testing.expect(whole == null);
+    try testing.expect(whole != null); // (c) resident, 8 physical: on
+    try testing.expectEqual(pf.Mode.load, whole.?.o.mode);
     slot.deinit();
+    pf.phys_override = 4; // 4 physical / 8 logical
+    var slot4: pf.Slot = .{};
+    try testing.expect(slot4.get(gpa, &model, &st, null) == null); // (b) off
+    slot4.deinit();
+    // (a) no tier, experts file-mapped (warm.fully_resident=false): off at any core count
+    xtier.current = null;
+    @import("warm.zig").fully_resident = false;
+    pf.phys_override = 16;
+    var slotm: pf.Slot = .{};
+    try testing.expect(slotm.get(gpa, &model, &st, null) == null);
+    slotm.deinit();
+    // no tier but resident (experts_mode ram/locked): on at 8+ physical, off at 4
+    @import("warm.zig").fully_resident = true;
+    var slotr: pf.Slot = .{};
+    const got_r = slotr.get(gpa, &model, &st, null);
+    try testing.expect(got_r != null);
+    try testing.expectEqual(pf.Mode.load, got_r.?.o.mode);
+    slotr.deinit();
+    pf.phys_override = 4;
+    var slotr4: pf.Slot = .{};
+    try testing.expect(slotr4.get(gpa, &model, &st, null) == null);
+    slotr4.deinit();
+    xtier.current = t;
+    pf.phys_override = 8;
     // partial tier: advise prefetcher turns itself on
     t.setBudget(total / 4);
     var slot2: pf.Slot = .{};
@@ -260,4 +286,15 @@ test "auto-enable: a whole-copy tier loads ahead on 8+ cores, a partial tier adv
     var slot3: pf.Slot = .{};
     try testing.expect(slot3.get(gpa, &model, &st, null) == null);
     slot3.deinit();
+    // (d) ZINC_PREFETCH=1 forces it on even mapped and on 4 physical cores
+    _ = setenv("ZINC_PREFETCH", "1", 1);
+    xtier.current = null;
+    @import("warm.zig").fully_resident = false;
+    pf.phys_override = 4;
+    var slot1: pf.Slot = .{};
+    const got1 = slot1.get(gpa, &model, &st, null);
+    try testing.expect(got1 != null);
+    try testing.expectEqual(pf.Mode.load, got1.?.o.mode);
+    slot1.deinit();
+    _ = unsetenv("ZINC_PREFETCH");
 }

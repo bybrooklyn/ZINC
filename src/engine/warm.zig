@@ -11,6 +11,9 @@ pub const Mode = enum { copy, populate, charge };
 pub const Phase = enum(u8) { idle, pending, experts, done };
 
 pub var phase: std.atomic.Value(Phase) = .init(.idle);
+/// The attached experts are fully resident (ram/locked/cgroup, set by cli/load from
+/// experts_mode; mapped stays false). The prefetcher's default gate reads it (prefetch.zig).
+pub var fully_resident: bool = false;
 pub var done_bytes: std.atomic.Value(u64) = .init(0);
 pub var total_bytes: u64 = 0;
 /// Called (on the warm thread) when it finishes: the memory governor's hook.

@@ -58,7 +58,9 @@ Cold experts fault in from the file. Two readers keep them off the critical path
   ranges instead of touching them, so the kernel reads them from NVMe in parallel
   while the current layer runs, and the expert is usually resident by its layer.
   `ZINC_PREFETCH=0` (via `ZINC_PREFETCH_OFF`) still disables it; `ZINC_PF_MODE=advise`
-  forces the mode. The prediction never changes a result — reads only.
+  forces the mode. The prediction never changes a result — reads only. With no partial
+  tier, the unset default is load mode only for fully resident experts on 8+ physical
+  cores (`prefetch.zig` `defaultOpts`/`Slot.get`); file-mapped experts get none.
 
 ## 4. Replay numbers (modelled and measured, labelled)
 
