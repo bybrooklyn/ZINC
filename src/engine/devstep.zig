@@ -144,6 +144,34 @@ pub const Dev = struct {
     k_ple: ?hal.Func = null,
     ple_off: bool = false, // refused once: not asked again
 
+    /// The GPU failed (sticky fault or a failed step): leave the device path for good.
+    /// Frees the mirrors and round buffers' device memory without touching the dead
+    /// context; Device state in VRAM is abandoned (callers rewind from snapshots).
+    pub fn retire(d: *Dev) void {
+        d.gpu.segAbort();
+        d.gpu.graphs_on = false;
+        d.ad_failed = true;
+        if (d.ad) |a| {
+            a.dropMirror();
+            d.ad = null;
+        }
+        if (d.pfa) |x| {
+            x.deinit();
+            d.pfa = null;
+        }
+        if (d.pfs) |x| {
+            x.deinit();
+            d.pfs = null;
+        }
+        d.pf.free(d);
+        d.dropScratch();
+        if (d.xpf) |x| {
+            x.release();
+            d.xpf = null;
+        }
+        d.xpf_off = true;
+    }
+
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
         const c = &model.cfg;

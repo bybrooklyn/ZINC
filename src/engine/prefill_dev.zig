@@ -216,7 +216,27 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         gpu.restore(l) catch restoreFailed(gpu, m);
     };
     // the chunk's VRAM before any chunk runs (so none fails halfway, its state half-advanced),
-    // halved while short (another process, the desktop); none at all: the caller's host path
+    // halved while short (another process, the desktop); none at all: the caller's host path.
+    // Plan first: mirrors and the expert cache give back what the chunk needs before it
+    // allocates (the oom_hook shrinks once here, not on a mid-chunk refusal).
+    {
+        var need: u64 = 0;
+        for (Bufs.allocSizes(c)) |sz| need += 4 * sz * @min(tokens.len, per);
+        need += 2 * @min(tokens.len, per) * c.hidden_size * c.hc_count * 4;
+        need += 4 * c.num_v_heads * (2 * 128 + 1) * @min(tokens.len, per);
+        if (d.ad) |a| need += a.bytes();
+        if (d.pfa) |x| need += PfAttn.slotBytes(c, x.slots, x.slots, x.cap, x.n_cap);
+        if (d.pfs) |x| {
+            var na: usize = 0;
+            for (c.layer_kinds) |k| na += @intFromBool(k == .indexed_attention);
+            need += PfSel.bytes(c, na, x.cap, x.n_cap);
+        }
+        const free = gpu.freeVram();
+        if (need > free) {
+            if (hal.oom_hook) |h| _ = h(@intCast(need - free));
+            if (d.ad) |a| a.dropMirror();
+        }
+    }
     while (true) {
         if (fit(d, b, c, @min(tokens.len, per))) |_| break else |e| {
             if (e != error.GpuOom) return e;
@@ -487,6 +507,7 @@ fn embedChunk(st: *const State, table: @import("mat.zig").Mat, chunk: []const u3
 /// The buffers for chunks of n, the GEMMs' input copy (F16 of the widest input) and the GDN
 /// core's scratch; on a refusal the buffers go back.
 fn fit(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
+    if (hal.ctxDead()) return error.NoVramForPrefill; // a dead context: the host path
     errdefer b.free(d);
     try b.ensure(d, c, n);
     try d.gpu.ensureBq(2 * n * c.hidden_size * c.hc_count);

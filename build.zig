@@ -173,6 +173,20 @@ pub fn build(b: *std.Build) void {
     lowram_run.addPassthruArgs();
     b.step("bench-lowram", "Synthetic low-RAM benches: PLE direct reads, expert tiers, resume, KV spill").dependOn(&lowram_run.step);
 
+    const vram_hold = b.addExecutable(.{
+        .name = "vram-hold",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/vram_hold.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zinc", .module = lib }},
+        }),
+    });
+    const vram_hold_run = b.addRunArtifact(vram_hold);
+    vram_hold_run.addPassthruArgs();
+    b.step("vram-hold", "Hold all but N MB of VRAM (deterministic pressure): zig build vram-hold -- <free_mb> [secs]").dependOn(&vram_hold_run.step);
+
     const grammar_bench = b.addExecutable(.{
         .name = "bench-grammar",
         .root_module = b.createModule(.{

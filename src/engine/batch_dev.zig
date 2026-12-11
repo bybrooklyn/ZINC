@@ -100,6 +100,22 @@ pub const BatchDev = struct {
         b.* = undefined;
     }
 
+    /// st's VRAM GDN state back on the host (its slot stays): so a host snapshot
+    /// taken now is the state the round started from, and a host replay after a
+    /// GPU failure starts from the right recurrent state.
+    pub fn landGdn(b: *BatchDev, st: *State) !void {
+        const s = b.find(st) orelse return;
+        try b.d.plePull(st);
+        switch (s.where) {
+            .host => {},
+            .slot => for (st.layers, s.gdn) |*ls, g| if (g) |x| {
+                try b.d.gpu.get(ls.gdn.?.s, x.s);
+                try b.d.gpu.get(ls.gdn.?.hist, x.hist);
+            },
+            .resident => try b.d.pull(st),
+        }
+    }
+
     fn freeSlot(b: *BatchDev, s: *Slot) void {
         for (s.gdn) |g| if (g) |x| {
             b.d.gpu.freeDev(x.s);
@@ -168,6 +184,61 @@ pub const BatchDev = struct {
     pub fn slotted(b: *BatchDev, st: *const State) bool {
         const s = b.find(st) orelse return false;
         return s.gdn.len > 0;
+    }
+
+    /// The GPU failed: free every slot's device state without touching the dead
+    /// context, clear the round buffers, and mark all streams host-resident.
+    /// States rewind from their snapshots (their VRAM GDN copies are gone with it).
+    pub fn retireAll(b: *BatchDev) void {
+        b.d.retire();
+        for (b.slots.items) |s| {
+            for (s.gdn) |g| if (g) |x| {
+                b.d.gpu.freeDev(x.s);
+                b.d.gpu.freeDev(x.hist);
+            };
+            b.gpa.free(s.gdn);
+            s.gdn = &.{};
+            b.freeSaves(s);
+            if (s.ad) |a| {
+                a.dropMirror();
+                a.deinit();
+                s.ad = null;
+            }
+            s.where = .host;
+            s.ga = null;
+            s.len = 0;
+        }
+        b.resident = null;
+        b.freeBufs();
+        b.pp.deinit(b.d.gpu);
+        b.pp = .{};
+        std.debug.print("zn: GPU retired: decode continues on the host\n", .{});
+    }
+
+    /// VRAM the mirror planning must leave for one stream's slot, round buffers and
+    /// saves (before they are made): GDN state+history a layer, save copies, and a
+    /// share of the round buffers. Bytes, counted against free VRAM at planning time.
+    pub fn planBytes(b: *const BatchDev, m: *const Model, rows: usize) u64 {
+        const c = &m.cfg;
+        var gdn: u64 = 0;
+        for (b.d.gdn) |g| gdn += if (g != null) (b.slen + b.hlen) * 4 else 0;
+        const pw = projWidth(c);
+        const vd = c.num_v_heads * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        var bufs: u64 = 0;
+        for (prefill_dev_alloc_bytes(c)) |sz| bufs += 4 * sz;
+        bufs += rows * (pw + c.vocab_size + c.hidden_size) * 4;
+        var gl: u64 = 0;
+        for (m.layers) |l| if (l.gdn != null) {
+            gl += rows * (cd + vd + 2 * c.num_v_heads) * 4;
+        };
+        return gdn * 2 + bufs + gl + (256 << 20);
+    }
+
+    fn prefill_dev_alloc_bytes(c: anytype) [24]u64 {
+        var out: [24]u64 = undefined;
+        for (@import("prefill_dev.zig").Bufs.allocSizes(c), 0..) |sz, i| out[i] = sz;
+        return out;
     }
 
     /// st starts decoding: its host GDN state goes to a VRAM slot, or stays on the host
@@ -402,9 +473,18 @@ pub const BatchDev = struct {
         };
     }
 
-    /// Round buffers for n rows.
+    /// Round buffers for n rows. Before growing them, give the expert cache and
+    /// mirrors back what the new buffers need (shrink before, never after): the
+    /// oom_hook's job, done here at plan time so the round does not fail halfway.
     pub fn ensure(b: *BatchDev, m: *const Model, n: usize) !void {
         const c = &m.cfg;
+        if (n > b.cap) {
+            const need = b.planBytes(m, n);
+            const free = b.d.gpu.freeVram();
+            if (need > free) {
+                if (hal.oom_hook) |h| _ = h(@intCast(need - free));
+            }
+        }
         try b.d.pf.ensure(b.d, c, n);
         if (n <= b.cap) return;
         b.freeBufs();

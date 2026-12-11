@@ -77,7 +77,11 @@ pub const Backend = struct {
         zinc_mtl_limits(&m, &u);
         return .{ .max_buffer = m, .unified = u };
     }
+    pub fn lastError() c_int {
+        return 0; // Metal has no sticky context code; failures are per-call
+    }
     pub fn alloc(bytes: usize) !DevPtr {
+        if (hal.ctxDead()) return error.GpuDead;
         if (hal.refuse_above) |r| if (bytes > r) return error.GpuOom;
         const p = zinc_mtl_buf_alloc(bytes);
         return if (p != 0) p else error.GpuOom;
@@ -98,12 +102,15 @@ pub const Backend = struct {
     }
     pub fn vmmUnmap(_: DevPtr, _: usize, _: u64) void {}
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_mtl_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_mtl_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
     }
     pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_mtl_buf_copy(dst, src, bytes, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
@@ -113,6 +120,7 @@ pub const Backend = struct {
         zinc_mtl_stream_destroy(s);
     }
     pub fn syncStream(s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuSyncFailed;
         if (!zinc_mtl_stream_sync(s)) return error.GpuSyncFailed;
     }
     /// The flag is set once s drains (handoff.zig takes copies on Metal).

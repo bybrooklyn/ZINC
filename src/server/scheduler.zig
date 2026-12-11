@@ -517,9 +517,35 @@ pub const Scheduler = struct {
         ss.st.pf_ahead = 0;
         s.drafts.leave(t.slot, saved);
         const out = fed catch |e| {
-            if (e != error.ClientDisconnected) return s.fail(t, e);
-            t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
-            return s.finish(t);
+            if (e == error.ClientDisconnected) {
+                t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
+                return s.finish(t);
+            }
+            if ((e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead or e == error.GpuOom) and s.gpuRecover(t, &ss.st)) {
+                // host path from here: the state was rewound to 0 (t.fed/t.start reset),
+                // so re-feed the whole prompt prefix [0, end) on the CPU.
+                const retry = s.model.prefillFed(&ss.st, t.prompt[0..end], last, null, sink);
+                const out2 = retry catch |e2| return s.fail(t, e2);
+                t.fed = end;
+                if (end == mk) ss.share(t.prompt, .marked);
+                t.take();
+                t.pings += 1;
+                t.lock.unlock();
+                if (!last) return;
+                if (t.spec) ss.share(t.prompt, .marked);
+                ss.endPrompt(t.prompt, t.start) catch |e2| return s.fail(t, e2);
+                t.ended = true;
+                t.take();
+                t.prompt_ns = @max(1, now(s.io) - t.t0);
+                t.lock.unlock();
+                if (t.budget == 0) return s.finish(t);
+                const tok = s.verify(t, @constCast(out2.?), null) catch |e2| return s.fail(t, e2);
+                ttft.report();
+                if (!s.emitWatched(t, tok)) return;
+                t.next = tok;
+                return;
+            }
+            return s.fail(t, e);
         };
         t.fed = end;
         if (end == mk) ss.share(t.prompt, if (std.mem.indexOfScalar(usize, &(s.marks.get(t) orelse [3]usize{ 0, 0, 0 }), mk) == null) .periodic else .marked);
@@ -546,7 +572,15 @@ pub const Scheduler = struct {
         ttft.report();
         if (!s.emitWatched(t, tok)) return;
         t.next = tok;
-        if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
+        if (s.bd) |*b| {
+            // plan before allocating: a slot with no headroom stays on the host
+            const need = b.planBytes(s.model, 1);
+            if (b.d.gpu.freeVram() < need) {
+                b.on_host += 1;
+            } else {
+                b.attach(&ss.st) catch |e| return s.fail(t, e);
+            }
+        }
     }
 
     /// Hand tok over to t's client; false when t ended there (a stop, or its budget).
@@ -804,6 +838,38 @@ pub const Scheduler = struct {
         ss.forget();
         s.retire(t);
         s.done(t, e);
+    }
+
+    /// The device path failed: retire it (host from now on) and rewind t to its
+    /// chunk start so prefillChunk re-feeds the chunk on the host. The ticket's
+    /// `fed` is the chunk start (it only advances on success), and `forget()`
+    /// clears the half-advanced state (including any reused prefix, which the
+    /// prompt slice re-feeds from t.start). Returns false without a device path.
+    pub fn gpuRecover(s: *Scheduler, t: *Ticket, st: *engine.State) bool {
+        _ = st;
+        const bd = s.bd orelse return false;
+        bd.d.gpu.fail(error.GpuSyncFailed);
+        var b = bd;
+        b.retireAll();
+        s.bd = null;
+        s.retireDevices();
+        const ss = s.sessionOf(t.slot);
+        ss.forget();
+        t.fed = 0;
+        t.start = 0;
+        return true;
+    }
+
+    /// Detach the retired device trunk from every slot: host steps and the host
+    /// prefill must not take the device path (st.dev/st.trunk) or the per-matvec
+    /// GPU (st.gpu) again. The slots' states go back to the host (forgetting the
+    /// in-flight ones is the caller's job; here just the wiring).
+    pub fn retireDevices(s: *Scheduler) void {
+        for (s.slots.sessions) |*x| if (x.*) |*ss| {
+            ss.st.dev = null;
+            ss.st.trunk = null;
+            ss.st.gpu = null;
+        };
     }
 
     fn retire(s: *Scheduler, t: *Ticket) void {

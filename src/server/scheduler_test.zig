@@ -89,9 +89,11 @@ pub const Client = struct {
     }
 };
 
-/// Each client's reply from a fresh session of its own.
+/// Each client's reply from a fresh session of its own. After a GPU retirement
+/// the shared Gpu/Dev are dead: the reference runs on the host path (null, null).
 fn alone(gpa: std.mem.Allocator, rig: *Rig, c: *const Client) ![]u32 {
-    return aloneOn(gpa, &rig.model, rig.gpu, rig.dev, c);
+    const dead = @import("../gpu/hal.zig").ctxDead();
+    return aloneOn(gpa, &rig.model, if (dead) null else rig.gpu, if (dead) null else rig.dev, c);
 }
 
 pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: ?*devstep.Dev, c: *const Client) ![]u32 {
@@ -109,7 +111,7 @@ pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: 
 /// The clients at once: none starts before all are queued, admitted in order (the first
 /// prefills alone, so the next joins it: batches that do not hang on thread timing).
 pub fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
-    var ts: [8]std.Thread = undefined;
+    var ts: [16]std.Thread = undefined;
     s.hold.store(true, .release);
     s.pause(); // waits out a tick already running
     s.unpause();
@@ -705,4 +707,78 @@ test "scheduler: a stop ends decoding and prefilling streams at the next tick, r
     defer late[0].got.deinit(gpa);
     late[0].run(s, &rig.model);
     try testing.expectEqual(@as(?anyerror, error.ShuttingDown), late[0].err);
+}
+
+test "scheduler: an injected GPU fault mid-decode recovers on the host, later requests still work" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    if (s.bd) |*b| b.margin = 0;
+    try s.start();
+    defer s.stop();
+    // arm one failure: the next device sync/transfer fails (a batched round)
+    hal.fail_ops = 1;
+    defer hal.resetForTest();
+    var cs = [_]Client{
+        .{ .prompt = long[0..30], .max = 20 },
+        .{ .prompt = &.{ 11, 22, 33, 44, 55 }, .max = 20 },
+        .{ .prompt = long[0..9], .max = 16 },
+        .{ .prompt = &.{ 3, 141, 59, 26, 5 }, .max = 16 },
+    };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    hal.fail_ops = 0;
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    // the device path retired: the scheduler is on the host now, and a fresh
+    // request still completes correctly (it is not poisoned)
+    try testing.expect(s.bd == null);
+    try expectAlone(s, &rig, .{ .prompt = long[0..12], .max = 20 });
+    try expectAlone(s, &rig, .{ .prompt = &.{ 9, 8, 7, 6 }, .max = 20 });
+}
+
+test "scheduler: 4/8/16 concurrent streams under VRAM pressure all complete (greedy)" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    // pressure: allocations above 1 MiB refused -> slots/buffers stay small, the
+    // host path serves the overflow; every stream must still complete correctly
+    const saved = hal.refuse_above;
+    defer hal.refuse_above = saved;
+    hal.refuse_above = 1 << 20;
+    for ([_]usize{ 4, 8, 16 }) |n| {
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), n, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        defer s.stop();
+        var cs: [16]Client = undefined;
+        for (cs[0..n], 0..n) |*c, i| {
+            c.* = .{ .prompt = long[0 .. 5 + (i % 20)], .max = 16 };
+        }
+        try runAll(s, &rig.model, cs[0..n]);
+        for (cs[0..n]) |*c| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            const want = try alone(gpa, &rig, c);
+            defer gpa.free(want);
+            try testing.expectEqualSlices(u32, want, c.got.items);
+        }
+        for (cs[0..n]) |*c| c.got.deinit(gpa);
+    }
 }

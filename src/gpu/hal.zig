@@ -74,6 +74,54 @@ extern "c" fn zinc_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
 extern "c" fn zinc_cuda_unload_module(mod: Module) void;
 extern "c" fn zinc_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
+extern "c" fn zinc_cuda_last_error() c_int;
+extern "c" fn zinc_cuda_clear_last_error() void;
+extern "c" fn zinc_hip_clear_last_error() void;
+
+/// Faults after which the CUDA context is dead (every later call fails): illegal
+/// address (700), launch failure (719), context destroyed/launch timeout/pending
+/// launch (711/712/715), invalid context (711), unspecified launch (715/750 class).
+pub fn stickyCode(code: c_int) bool {
+    return switch (code) {
+        700, 711, 712, 715, 719, 750 => true,
+        else => false,
+    };
+}
+
+/// The context is dead: allocations fail as GpuOom and memory info disappears, yet
+/// host math still works. Recover by falling back to the host path for good (there
+/// is no portable context rebuild: every device pointer and graph dies with it).
+pub var ctx_dead = false;
+
+/// Tests only: clear the latch between tests (a real sticky fault kills the process's
+/// GPU use for good; the runner would otherwise poison every later GPU test).
+pub fn resetForTest() void {
+    if (!@import("builtin").is_test) return;
+    ctx_dead = false;
+    fail_ops = 0;
+    if (!metal and !vulkan() and api == .cuda) {
+        zinc_cuda_clear_last_error();
+        if (hip) zinc_hip_clear_last_error();
+    }
+}
+
+pub fn ctxDead() bool {
+    if (ctx_dead) return true;
+    if (metal or vulkan() or api != .cuda) return false;
+    if (stickyCode(Cuda.lastError())) {
+        ctx_dead = true;
+        return true;
+    }
+    return false;
+}
+
+/// Tests: the next `fail_ops` sync/transfer calls fail (injected fault), once each.
+pub var fail_ops: usize = 0;
+pub fn injectFailure() bool {
+    if (fail_ops == 0) return false;
+    fail_ops -= 1;
+    return true;
+}
 
 /// ZINC_HIP=1 selects the AMD HIP HAL (hip_hal.c) over CUDA: the same calls, kernels from
 /// source through hipRTC (docs/37). Set by Backend.init; never the default.
@@ -88,6 +136,7 @@ inline fn c(comptime name: []const u8) *const @TypeOf(@field(@This(), "zinc_cuda
 extern "c" fn zinc_hip_load_source(src: [*:0]const u8, n: c_int, names: [*]const [*:0]const u8, texts: [*]const [*:0]const u8) Module;
 extern "c" fn zinc_hip_status() [*:0]const u8;
 extern "c" fn zinc_hip_arch() [*:0]const u8;
+extern "c" fn zinc_hip_last_error() c_int;
 
 /// A named header for hipRTC (kernel source `#include "name"`).
 pub const Header = struct { name: [*:0]const u8, text: [*:0]const u8 };
@@ -163,14 +212,19 @@ const Dispatch = struct {
         return if (vulkan()) Vk.info() else Cuda.info();
     }
     pub fn memInfo() ?struct { free: u64, total: u64 } {
+        if (ctxDead()) return null;
         if (vulkan()) {
             const m = Vk.memInfo() orelse return null;
             return .{ .free = m.free, .total = m.total };
         }
-        const m = Cuda.memInfo() orelse return null;
+        const m = Cuda.memInfo() orelse {
+            if (stickyCode(Cuda.lastError())) ctx_dead = true;
+            return null;
+        };
         return .{ .free = m.free, .total = m.total };
     }
     pub fn alloc(bytes: usize) !DevPtr {
+        if (ctxDead()) return error.GpuDead;
         if (refuse_above) |r| if (bytes > r) return error.GpuOom; // (tests: CUDA's and Vulkan's)
         if (!vulkan()) return Cuda.alloc(bytes);
         const p = Vk.alloc(bytes);
@@ -200,12 +254,15 @@ const Dispatch = struct {
         if (vulkan()) Vk.free(ptr) else Cuda.free(ptr);
     }
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
+        if (injectFailure()) return error.GpuTransferFailed;
         return if (vulkan()) Vk.upload(dst, src, s) else Cuda.upload(dst, src, s);
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
+        if (injectFailure()) return error.GpuTransferFailed;
         return if (vulkan()) Vk.download(dst, src, s) else Cuda.download(dst, src, s);
     }
     pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        if (injectFailure()) return error.GpuTransferFailed;
         return if (vulkan()) Vk.copy(dst, src, bytes, s) else Cuda.copy(dst, src, bytes, s);
     }
     pub fn createStream() Stream {
@@ -215,9 +272,11 @@ const Dispatch = struct {
         if (vulkan()) Vk.destroyStream(s) else Cuda.destroyStream(s);
     }
     pub fn syncStream(s: Stream) !void {
+        if (injectFailure()) return error.GpuSyncFailed;
         return if (vulkan()) Vk.syncStream(s) else Cuda.syncStream(s);
     }
     pub fn waitFlag(f: *const volatile u32, s: Stream) !void {
+        if (injectFailure()) return error.GpuSyncFailed;
         return if (vulkan()) Vk.waitFlag(f, s) else Cuda.waitFlag(f, s);
     }
     pub fn createEvent() Event {
@@ -284,6 +343,9 @@ const Dispatch = struct {
     pub fn paramSizes(f: Func, out: *[24]u8) ?usize {
         return if (vulkan()) Vk.paramSizes(f, out) else null;
     }
+    pub fn lastError() c_int {
+        return if (vulkan() or metal) 0 else Cuda.lastError();
+    }
     pub fn graphsAvailable() bool {
         return !vulkan() and Cuda.graphsAvailable();
     }
@@ -341,6 +403,9 @@ const Cuda = struct {
             if (q != 0) return q;
         };
         return error.GpuOom;
+    }
+    pub fn lastError() c_int {
+        return if (hip) zinc_hip_last_error() else zinc_cuda_last_error();
     }
     /// Virtual memory (xslab.zig): slab granularity, 0 if unsupported.
     pub fn vmmGranularity() usize {

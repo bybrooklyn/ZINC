@@ -51,6 +51,8 @@ const gpu = [_][]const u8{
     // and these tests in mixed files
     "ZINC_PTX=61 loads",
     "on the GPU",
+    "an injected GPU fault",
+    "concurrent streams under VRAM pressure",
     "GPU trunk",
     "device",
     "drafts kept and cut per request",

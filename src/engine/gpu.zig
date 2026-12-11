@@ -1078,11 +1078,26 @@ pub const Gpu = struct {
             return false;
         };
         self.run(w, m, n, x, y) catch |e| {
-            if (!softHostError(e)) self.failed = true;
+            if (!softHostError(e)) self.fail(e);
             std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
         return true;
+    }
+
+    /// One GPU failure ends GPU use for this process: latch `failed`, abort any open
+    /// capture/buffered segment, and (sticky code) mark the HAL context dead.
+    /// The host path then serves everything; the next request must not re-fail here.
+    pub fn fail(self: *Gpu, e: anyerror) void {
+        self.segAbort();
+        self.failed = true;
+        if (e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead) {
+            hal.ctx_dead = true;
+        }
+        if (hal.stickyCode(hal.Backend.lastError())) hal.ctx_dead = true;
+    }
+    pub fn dead(self: *const Gpu) bool {
+        return self.failed or hal.ctx_dead;
     }
 
     /// Errors a host-path multiply falls back from for that matrix alone: the CPU computes it
@@ -1175,7 +1190,7 @@ pub const Gpu = struct {
         var ws: [max_group]Hit = undefined;
         for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
         self.runMany(ws[0..ms.len], ms, n, x, ys) catch |e| {
-            if (!softHostError(e)) self.failed = true;
+            if (!softHostError(e)) self.fail(e);
             std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };

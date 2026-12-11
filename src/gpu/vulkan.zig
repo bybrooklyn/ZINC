@@ -91,18 +91,22 @@ pub const Backend = struct {
         return std.mem.sliceTo(buf, 0);
     }
     pub fn alloc(bytes: usize) DevPtr {
+        if (hal.ctxDead()) return 0;
         return zinc_vk_buf_alloc(bytes);
     }
     pub fn free(ptr: DevPtr) void {
         zinc_vk_buf_free(ptr);
     }
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_vk_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_vk_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
     }
     pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_vk_buf_copy(dst, src, bytes, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
@@ -112,9 +116,11 @@ pub const Backend = struct {
         zinc_vk_stream_destroy(s);
     }
     pub fn syncStream(s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuSyncFailed;
         if (!zinc_vk_stream_sync(s)) return error.GpuSyncFailed;
     }
     pub fn waitFlag(f: *const volatile u32, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuSyncFailed;
         if (!zinc_vk_wait_flag(f, s)) return error.GpuSyncFailed;
     }
     pub fn createEvent() Event {
