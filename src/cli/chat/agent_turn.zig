@@ -67,6 +67,8 @@ pub const Agent = struct {
     /// between tokens, after each prefill chunk, and between loop steps (after tool calls).
     stop_requested: ?*const fn (ctx: *anyopaque) bool = null,
     stop_ctx: *anyopaque = &.{},
+    /// AGENTS.md/CLAUDE.md instructions are in the system prompt: taints the turn.
+    project_instructions: bool = false,
     /// grpc-style outcome of the last turn, for stats and the exit code.
     last: GenStats = .{},
 
@@ -149,7 +151,7 @@ pub const Agent = struct {
         const conv_id = try std.fmt.allocPrint(arena, "chat-{x:0>12}", .{convNonce()});
         var o: loop.Outcome = .{ .arena = .init(a.gpa) };
         errdefer o.deinit();
-        try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id }, sink);
+        try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id, .project_instructions = a.project_instructions }, sink);
         // stats from the last generation
         if (o.gens.len > 0) {
             const g = o.gens[o.gens.len - 1];

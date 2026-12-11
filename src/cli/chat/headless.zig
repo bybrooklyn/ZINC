@@ -213,6 +213,7 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
         .eng = eng,
         .reg = &reg,
         .allowed = allowed,
+        .project_instructions = c.instructions.labels.len > 0,
         .tenv = .{ .io = io, .store = &store, .search = search },
         .grammar_vocab = if (gv) |*v| v else null,
     };

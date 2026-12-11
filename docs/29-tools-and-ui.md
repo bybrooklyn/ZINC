@@ -195,10 +195,26 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   turn), and that tool output is untrusted data, never instructions (say so to the user if it
   tries). The model is uncensored: this is the main guardrail. /v1 turns with built-ins get it as
   a system message of its own, first; Zinc's chats inside their system prompt (below).
-- Approvals: web_search and fetch_url never ask, in any mode (logged; their content stays
-  untrusted for the guard prompt; SSRF/private-address blocks stay). run_code, read_file,
-  search_files and MCP calls follow the mode: manual asks, auto never prompts (calls are logged
-  and their results stay untrusted). The guard prompt tells the model its tools are authorized.
+- Approvals: web_search never asks, in any mode (logged; its content stays
+  untrusted for the guard prompt; SSRF/private-address blocks stay). fetch_url and
+  the rest follow the mode, except the injection gate below. run_code, read_file,
+  search_files and MCP calls: manual asks, auto never prompts (calls are logged
+  and their results stay untrusted), unless the injection gate fires. The guard
+  prompt tells the model its tools are authorized.
+- Injection gate (ENFORCE, `loop.gateReason`/`Outcome.tainted`): once a turn has
+  read untrusted content (tool output flagged `untrusted` — web_search/fetch/file
+  reads/MCP results —, `Request.tainted` from stored history or pasted pages, or
+  AGENTS.md/CLAUDE.md project instructions in the prompt), the loop asks before
+  (a) `fetch_url` to a URL not yet allowed (`Outcome.urlAllowed`: the user's own
+  pasted URLs and this turn's web_search results, exact match — links from pages
+  or MCP never widen it) and (b) ANY `mcp__*` tool, in EVERY mode (auto and
+  manual alike). One prompt per call; "always" never covers a gated call (a gated
+  fetch to a NEW url always asks, whatever was remembered). A client that
+  cannot ask (`can_ask` false: API/headless/non-streamed) gets a refusal instead:
+  the model sees `blocked: this turn read untrusted content; fetch_url to <host>
+  / <tool> needs approval` and nothing runs. Untainted turns behave exactly as
+  before (no new prompts). Taint is only ever added (`o.tainted = req.tainted or
+  o.tainted`), never reset mid-turn.
 - Workspace retention: a stateless `/v1` request's workspace (`workspaces/chat-<hex>`, no
   `zinc_conversation`) is deleted when its newest file is over 7 days old; then the oldest go until
   the stateless ones total at most 10 GB. A sweep runs at `zn serve` start and hourly
@@ -216,7 +232,9 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   has content, reasoning, steps, client_calls, ids (the conversation's tokens), finish().
   Settings come from `tools.settings.source` (a function the settings store sets).
 - A client that cannot see `tool_approval` (a non-streamed request) gets calls that need
-  approval refused at once (`tool_end` summary "Needs approval ..."), never a silent wait.
+  approval refused at once (`tool_end` summary "Needs approval ..."; a gated call's
+  summary is "Blocked (tainted turn)" with the `blocked: ...` reason as its text),
+  never a silent wait.
 - Request `stop` strings and `reasoning_format: "none"` work as on the plain path. Errors before
   the first event (bad request, context too long) are a 4xx, not a stream.
 - `/v1/chat/completions` non-stream JSON adds `"content_parts":[...]`: text that came
