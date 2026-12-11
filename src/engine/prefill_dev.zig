@@ -77,12 +77,19 @@ pub const Bufs = struct {
 
     pub fn ensure(b: *Bufs, d: *Dev, c: anytype, n: usize) !void {
         if (n <= b.cap) return;
-        b.free(d);
-        errdefer b.free(d); // a partial set: drop what was made
-        for (b.all(), allocSizes(c), 0..) |p, sz, i| {
-            if (!aliased(i)) p.* = try d.gpu.allocF32(n * sz);
+        // alloc-before-free: a refused grow keeps the old set (contents are scratch).
+        var np: [24]Ptr = @splat(0);
+        for (b.all(), allocSizes(c), 0..) |_, sz, i| {
+            if (aliased(i)) continue;
+            np[i] = d.gpu.allocF32(n * sz) catch |e| {
+                hal.noteGrowFail("prefill_dev.ensure", n * sz * 4);
+                for (np) |q| if (q != 0) d.gpu.freeDev(q);
+                return e;
+            };
         }
+        b.free(d);
         const ps = b.all();
+        for (ps, np) |p, q| p.* = q;
         for (aliases) |a| ps[a[0]].* = ps[a[1]].*;
         b.cap = n;
     }

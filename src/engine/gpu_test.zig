@@ -2162,3 +2162,56 @@ test "ktune: the tuner picks among real variants; picks match the reference bit 
     }
     try testing.expect(!gpu.failed);
 }
+
+test "a refused scratch grow is logged once and keeps the old scratch working" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xbeef);
+    const rnd = prng.random();
+    // one resident matrix; matvecs drive reserve() through runMany
+    const rows: usize = 64;
+    const cols: usize = 64;
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.upload(m);
+    defer gpu.drop(m);
+    const x = try a.alloc(f32, cols);
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    const want = try a.alloc(f32, rows);
+    const got = try a.alloc(f32, rows);
+    mat.matvec(m, x, want);
+    try testing.expect(gpu.matvec(m, x, got));
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+    try testing.expect(gpu.cap > 0);
+    // Refuse the next grow: a bigger x (cols 128) needs reserve beyond cap. The
+    // old cap-sized scratch must survive (alloc-before-free) and the failure be
+    // logged once per site; the CPU path then still serves via matvecs=false.
+    const m2raw = try a.alloc(u16, rows * 128);
+    for (m2raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m2: Mat = .{ .enc = .bf16, .rows = rows, .cols = 128, .data = std.mem.sliceAsBytes(m2raw) };
+    try gpu.upload(m2);
+    defer gpu.drop(m2);
+    const x2 = try a.alloc(f32, 128);
+    for (x2) |*v| v.* = rnd.floatNorm(f32);
+    const got2 = try a.alloc(f32, rows);
+    const before = hal.growFails("gpu.reserve").n;
+    const saved = hal.refuse_above;
+    defer hal.refuse_above = saved;
+    hal.refuse_above = 256; // refuse the 512-byte grow (the old 256-byte scratch fits)
+    const ok = gpu.matvec(m2, x2, got2);
+    hal.refuse_above = saved;
+    try testing.expect(!ok); // fell back for this matrix
+    try testing.expect(hal.growFails("gpu.reserve").n > before); // logged
+    try testing.expectEqual(@as(usize, 128), hal.growFails("gpu.reserve").last_bytes / 4);
+    // old scratch intact: a refused grow kept dx/dy/cap (alloc-before-free);
+    // the host path serves this call (matmats latched failed on the OOM, by
+    // design: one GPU failure ends GPU use for the process).
+    try testing.expect(gpu.dx != 0 and gpu.dy != 0 and gpu.cap >= 64);
+    @memset(got, 0);
+    mat.matvec(m, x, got);
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+}

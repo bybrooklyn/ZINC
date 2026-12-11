@@ -409,8 +409,13 @@ pub const Dev = struct {
         const need = nv * ((n + 63) / 64) * 64 * (2 * 128 + 1);
         if (need <= d.scr_cap) return;
         try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
+        const p = d.gpu.allocF32(need) catch |e| {
+            hal.noteGrowFail("devstep.gdnScratch", need * 4);
+            d.dropScratch();
+            return e;
+        };
         d.dropScratch();
-        d.scr = try d.gpu.allocF32(need);
+        d.scr = p;
         d.scr_cap = need;
     }
 
@@ -643,14 +648,23 @@ pub const Dev = struct {
         if (n <= d.cap) return;
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        // alloc-before-free: the new set first (contents are scratch); on failure
+        // drop the old set and fail, so pointers are never left freed-but-set.
+        var nb: [6]Ptr = @splat(0);
+        const sz = [_]usize{ cd, vd, c.num_v_heads, c.num_v_heads, vd, cd };
+        for (&nb, sz) |*p, s| p.* = d.gpu.allocF32(n * s) catch |e| {
+            hal.noteGrowFail("devstep.ensureChunk", n * s * 4);
+            for (nb) |q| if (q != 0) d.gpu.freeDev(q);
+            d.freeChunk();
+            return e;
+        };
         d.freeChunk();
-        errdefer d.freeChunk(); // a partial set: drop what was made
-        d.c_raw = try d.gpu.allocF32(n * cd);
-        d.c_z = try d.gpu.allocF32(n * vd);
-        d.c_a = try d.gpu.allocF32(n * c.num_v_heads);
-        d.c_b = try d.gpu.allocF32(n * c.num_v_heads);
-        d.c_o = try d.gpu.allocF32(n * vd);
-        d.c_qkv = try d.gpu.allocF32(n * cd);
+        d.c_raw = nb[0];
+        d.c_z = nb[1];
+        d.c_a = nb[2];
+        d.c_b = nb[3];
+        d.c_o = nb[4];
+        d.c_qkv = nb[5];
         d.cap = n;
     }
 

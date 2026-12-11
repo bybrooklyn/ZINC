@@ -148,6 +148,41 @@ pub var refuse_above: ?usize = null;
 /// Tests: memInfo reports this many free bytes (VRAM pressure at planning time).
 pub var fake_free: ?u64 = null;
 
+const GrowTable = struct {
+    var seen: [32][]const u8 = @splat("");
+    var lock: std.atomic.Mutex = .unlocked;
+    var fails: [32]u64 = @splat(0); // per site, for tests
+    var last: [32]u64 = @splat(0); // its last asked bytes
+};
+
+/// Grow-by-realloc sites (engine buffers that free then take a bigger one) report a
+/// failed grow here: once per site per run, with the size asked and the free VRAM then,
+/// so a fragmentation failure (free >= ask, refused anyway) reads apart from a plain
+/// shortage. Cheap: a small static table keyed by site name, no allocation, no clock.
+pub fn noteGrowFail(site: []const u8, bytes: usize) void {
+    while (!GrowTable.lock.tryLock()) std.atomic.spinLoopHint();
+    defer GrowTable.lock.unlock();
+    var i: usize = 0;
+    while (i < GrowTable.seen.len and GrowTable.seen[i].len != 0 and !std.mem.eql(u8, GrowTable.seen[i], site)) i += 1;
+    if (i == GrowTable.seen.len) return; // table full: stay silent rather than spam
+    const first = GrowTable.seen[i].len == 0;
+    if (first) GrowTable.seen[i] = site;
+    GrowTable.fails[i] += 1;
+    GrowTable.last[i] = bytes;
+    if (!first) return;
+    const free = if (Backend.memInfo()) |m| m.free else 0;
+    std.debug.print("zn: VRAM grow failed at {s}: asked {d} bytes, {d} bytes free ({s})\n", .{ site, bytes, free, if (free >= bytes) "free covered the ask: fragmentation?" else "plain shortage" });
+}
+
+/// Tests: failed grows logged for `site` this run (and the last size asked).
+pub fn growFails(site: []const u8) struct { n: u64, last_bytes: u64 } {
+    while (!GrowTable.lock.tryLock()) std.atomic.spinLoopHint();
+    defer GrowTable.lock.unlock();
+    for (GrowTable.seen, GrowTable.fails, GrowTable.last) |s, n, b| {
+        if (std.mem.eql(u8, s, site)) return .{ .n = n, .last_bytes = b };
+    }
+    return .{ .n = 0, .last_bytes = 0 };
+}
 /// Apple GPUs run the Metal HAL (metal.zig); elsewhere CUDA or Vulkan, picked at init.
 pub const metal = @import("builtin").os.tag.isDarwin();
 pub const Backend = if (metal) @import("metal.zig").Backend else Dispatch;

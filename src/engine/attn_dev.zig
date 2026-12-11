@@ -249,13 +249,27 @@ pub const AttnDev = struct {
 
     /// Room for cap tokens' scores (the mirror's own buffers are build's).
     pub fn reserve(a: *AttnDev, cap: usize) !void {
+        // Alloc-before-free, as in Gpu.reserve: scores contents are wipe-on-use,
+        // so a refused grow keeps the old buffers usable at the old cap.
+        const ng = cap / a.m.gsz;
+        const cs_bytes = if (a.g2[2] != null and a.g2[3] != null and ng >= two_from) topBlocks(ng) * a.m.kb * 8 else 0;
+        const ns: Ptr = a.gpu.allocF32(ng) catch |e| {
+            hal.noteGrowFail("attn_dev.reserve", ng * 4);
+            return e;
+        };
+        errdefer a.gpu.freeDev(ns);
+        var ncs: Ptr = 0;
+        if (cs_bytes != 0) {
+            ncs = B.alloc(cs_bytes) catch |e| {
+                hal.noteGrowFail("attn_dev.reserve", cs_bytes);
+                return e;
+            };
+        }
         if (a.scores != 0) B.free(a.scores);
         if (a.cs != 0) B.free(a.cs);
-        a.scores = 0;
-        a.cs = 0;
-        a.scores = try a.gpu.allocF32(cap / a.m.gsz);
+        a.scores = ns;
+        a.cs = ncs;
         a.cap = cap;
-        if (a.twoLevel()) a.cs = try B.alloc(topBlocks(cap / a.m.gsz) * a.m.kb * 8);
     }
 
     /// Scores a block of the first top-k level (matvec.cu TK_CH).

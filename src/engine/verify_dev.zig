@@ -220,11 +220,24 @@ fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
     var prof: round_dev.Prof = .{};
     if (d.vf) |v| if (v.cap < n) {
         prof = v.prof;
+        // log-only (no alloc-before-free): the new set is built whole, so its
+        // buffers' pointers are captured in graphs that alloc-before-free into
+        // a live set would break; a failed grow is dropped and retried next round.
+        d.vf = Verify.init(d, m, st, n) catch |e| {
+            hal.noteGrowFail("verify_dev.ensure", n * m.cfg.vocab_size * 4);
+            return e;
+        };
+        d.vf.?.prof = prof;
         v.deinit(d);
-        d.vf = null;
+        const nv2 = d.vf.?;
+        if (gdn_round.old() or nv2.scratch) try nv2.stateBufs(d, gdn_round.old());
+        return nv2;
     };
     if (d.vf == null) {
-        d.vf = try Verify.init(d, m, st, n);
+        d.vf = Verify.init(d, m, st, n) catch |e| {
+            hal.noteGrowFail("verify_dev.ensure", n * m.cfg.vocab_size * 4);
+            return e;
+        };
         d.vf.?.prof = prof;
     }
     const v = d.vf.?;

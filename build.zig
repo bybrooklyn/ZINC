@@ -187,6 +187,21 @@ pub fn build(b: *std.Build) void {
     vram_hold_run.addPassthruArgs();
     b.step("vram-hold", "Hold all but N MB of VRAM (deterministic pressure): zig build vram-hold -- <free_mb> [secs]").dependOn(&vram_hold_run.step);
 
+    const vram_frag = b.addExecutable(.{
+        .name = "vram-frag",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/vram_frag.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zinc", .module = lib }},
+        }),
+    });
+    const vram_frag_run = b.addRunArtifact(vram_frag);
+    vram_frag_run.addPassthruArgs();
+    b.step("vram-frag", "Fragment VRAM into holes, then try a grow: zig build vram-frag -- [hole_mb] [grow_mb] [count]").dependOn(&vram_frag_run.step);
+    b.step("bench-vram-frag", "bench-vram-frag: run vram-frag (the GPU-visible alias)").dependOn(&vram_frag_run.step);
+
     const grammar_bench = b.addExecutable(.{
         .name = "bench-grammar",
         .root_module = b.createModule(.{

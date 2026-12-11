@@ -486,26 +486,71 @@ pub const BatchDev = struct {
                 if (hal.oom_hook) |h| _ = h(@intCast(need - free));
             }
         }
-        try b.d.pf.ensure(b.d, c, n);
+        b.d.pf.ensure(b.d, c, n) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", @intCast(b.planBytes(m, n)));
+            return e;
+        };
         if (n <= b.cap) return;
-        b.freeBufs();
-        errdefer b.freeBufs();
+        // alloc-before-free needs the owned list's pointers to stay untouched while
+        // the new set is made, so the alloc helper took a list to append into.
+        var owned: std.ArrayList(Ptr) = .empty;
+        errdefer {
+            for (owned.items) |p| b.d.gpu.freeDev(p);
+            owned.deinit(b.gpa);
+        }
+        const GpuT = @TypeOf(b.d.gpu);
+        const allocInto = struct {
+            fn f(gpa: std.mem.Allocator, gpu: GpuT, list: *std.ArrayList(Ptr), n2: usize) !Ptr {
+                try list.ensureUnusedCapacity(gpa, 1);
+                const p = try gpu.allocF32(n2);
+                list.appendAssumeCapacity(p);
+                return p;
+            }
+        }.f;
         const pw = projWidth(c);
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         const nv = c.num_v_heads;
-        b.sc = try batch.Scratch.init(b.gpa, m, n);
-        b.proj = try b.alloc(n * pw);
-        b.logits = try b.alloc(n * c.vocab_size);
-        b.xrow = try b.alloc(c.hidden_size);
-        b.hproj = try b.gpa.alloc(f32, n * pw);
-        b.gproj = try b.gpa.alloc(?Proj, m.layers.len);
-        for (m.layers, b.gproj) |l, *g| {
+        const sc = try batch.Scratch.init(b.gpa, m, n);
+        var proj: Ptr = 0;
+        var logits: Ptr = 0;
+        var xrow: Ptr = 0;
+        var gproj: []?Proj = &[_]?Proj{};
+        var hp: []f32 = &.{};
+        proj = allocInto(b.gpa, b.d.gpu, &owned, n * pw) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", n * pw * 4);
+            return e;
+        };
+        logits = allocInto(b.gpa, b.d.gpu, &owned, n * c.vocab_size) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", n * c.vocab_size * 4);
+            return e;
+        };
+        xrow = allocInto(b.gpa, b.d.gpu, &owned, c.hidden_size) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", c.hidden_size * 4);
+            return e;
+        };
+        hp = try b.gpa.alloc(f32, n * pw);
+        errdefer b.gpa.free(hp);
+        gproj = try b.gpa.alloc(?Proj, m.layers.len);
+        errdefer b.gpa.free(gproj);
+        for (m.layers, gproj) |l, *g| {
             g.* = null;
             if (l.gdn == null) continue;
-            const p = try b.alloc(n * (cd + vd + 2 * nv));
+            const p = allocInto(b.gpa, b.d.gpu, &owned, n * (cd + vd + 2 * nv)) catch |e| {
+                hal.noteGrowFail("batch_dev.ensure", n * (cd + vd + 2 * nv) * 4);
+                return e;
+            };
             g.* = .{ .raw = p, .z = Dev.off(p, n * cd), .a = Dev.off(p, n * (cd + vd)), .b = Dev.off(p, n * (cd + vd + nv)) };
         }
+        b.freeBufs();
+        b.sc = sc;
+        b.proj = proj;
+        b.logits = logits;
+        b.xrow = xrow;
+        b.hproj = hp;
+        b.gproj = gproj;
+        b.owned.deinit(b.gpa);
+        b.owned = owned;
         b.cap = n;
     }
 

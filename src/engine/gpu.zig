@@ -1517,17 +1517,22 @@ pub const Gpu = struct {
         if (w_bytes <= self.q6w_cap and y_bytes <= self.q6y_cap) return;
         try self.segEnd(); // allocating syncs: not inside a capture
         if (w_bytes > self.q6w_cap) {
+            var p = B.alloc(w_bytes) catch |e| {
+                hal.noteGrowFail("gpu.ensureQ6", w_bytes);
+                return e;
+            };
             B.free(self.q6w);
-            self.q6w = 0;
-            self.q6w_cap = 0;
-            self.q6w = try B.alloc(w_bytes);
+            self.q6w = p;
             self.q6w_cap = w_bytes;
+            _ = &p;
         }
         if (y_bytes > self.q6y_cap) {
+            const p = B.alloc(y_bytes) catch |e| {
+                hal.noteGrowFail("gpu.ensureQ6", y_bytes);
+                return e;
+            };
             B.free(self.q6y);
-            self.q6y = 0;
-            self.q6y_cap = 0;
-            self.q6y = try B.alloc(y_bytes);
+            self.q6y = p;
             self.q6y_cap = y_bytes;
         }
     }
@@ -1628,10 +1633,18 @@ pub const Gpu = struct {
     pub fn ensureBq(self: *Gpu, bytes: usize) !void {
         if (bytes <= self.bcap) return;
         try self.segEnd(); // allocating syncs: not inside a capture
-        // freed and zeroed first: a failed alloc below leaves nothing freed twice
+        const bq = B.alloc(bytes) catch |e| {
+            hal.noteGrowFail("gpu.ensureBq", bytes);
+            return e;
+        };
+        errdefer B.free(bq);
+        const bs = B.alloc(bytes / 16) catch |e| {
+            hal.noteGrowFail("gpu.ensureBq", bytes / 16);
+            return e;
+        };
         self.dropBq();
-        self.bq = try B.alloc(bytes);
-        self.bs = try B.alloc(bytes / 16);
+        self.bq = bq;
+        self.bs = bs;
         self.bcap = bytes;
     }
 
@@ -1953,12 +1966,34 @@ pub const Gpu = struct {
 
     fn reserve(self: *Gpu, n: usize) !void {
         if (n <= self.cap) return;
-        self.freeScratch();
         const cap = std.math.ceilPowerOfTwo(usize, n) catch n;
-        self.dx = try B.alloc(cap * 4);
-        self.dy = try B.alloc(cap * 4);
-        self.hx = try B.allocHostRing(cap * 4);
-        self.hy = try B.allocHostRing(cap * 4);
+        // Alloc-before-free: the new pair first, so a refused grow keeps the old
+        // scratch usable (never traded for a hole that may not fit). The caller
+        // falls back for this call; the next smaller request still runs.
+        const dx = B.alloc(cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            return e;
+        };
+        errdefer B.free(dx);
+        const dy = B.alloc(cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            return e;
+        };
+        errdefer B.free(dy);
+        var hx = B.allocHostRing(cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            return e;
+        };
+        const hy = B.allocHostRing(cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            B.freeHostRing(&hx);
+            return e;
+        };
+        self.freeScratch();
+        self.dx = dx;
+        self.dy = dy;
+        self.hx = hx;
+        self.hy = hy;
         self.cap = cap;
     }
 
