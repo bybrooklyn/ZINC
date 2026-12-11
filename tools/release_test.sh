@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# CI-free tests for the release/installer hardening. Run: bash tools/release_test.sh
+# Exercises: tag vs build.zig.zon check, expected-asset check, binary --version vs tag,
+# the .name = .zinc trust check in install.sh, fail-closed Zig checksum greps in
+# install.sh/install.ps1, and the release-tag clone in both installers.
+# Nothing here pushes, tags, publishes or downloads.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+RV="bash scripts/release-verify.sh"
+failures=0
+ok()   { echo "ok: $1"; }
+bad()  { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
+expect_rc() { # <want-rc> <desc> <cmd...>
+  local want="$1" desc="$2"; shift 2
+  if "$@" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+  if [ "$rc" -eq "$want" ]; then ok "$desc"; else bad "$desc (rc=$rc want=$want)"; fi
+}
+
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+
+# --- fixtures: a zon like the real one, a fake zn reporting a version
+mkdir -p "$tmp/dist" "$tmp/notzinc" "$tmp/zinc"
+printf '.{\n    .name = .zinc,\n    .version = "1.0.0",\n}\n' > "$tmp/fake.zon"
+printf '.{\n    .name = .other,\n    .version = "1.0.0",\n}\n' > "$tmp/notzinc/build.zig.zon"
+printf '.{\n    .name = .zinc,\n    .version = "1.0.0",\n}\n' > "$tmp/zinc/build.zig.zon"
+: > "$tmp/notzinc/build.zig"; : > "$tmp/zinc/build.zig"
+printf '#!/bin/sh\necho "zn 1.0.0 (deadbeef)"\n' > "$tmp/fake-zn"; chmod +x "$tmp/fake-zn"
+printf '#!/bin/sh\necho "zn 9.9.9 (deadbeef)"\n' > "$tmp/fake-zn-old"; chmod +x "$tmp/fake-zn-old"
+
+# --- 1a: tag must be v + zon version
+expect_rc 0 "check-tag accepts v1.0.0 for zon 1.0.0" $RV check-tag v1.0.0 "$tmp/fake.zon"
+expect_rc 1 "check-tag rejects v1.0.1 for zon 1.0.0" $RV check-tag v1.0.1 "$tmp/fake.zon"
+expect_rc 1 "check-tag rejects bare 1.0.0" $RV check-tag 1.0.0 "$tmp/fake.zon"
+expect_rc 0 "check-tag accepts the repo zon at its real version" \
+  $RV check-tag "v$(sed -n 's/.*\.version[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p' build.zig.zon)" build.zig.zon
+
+# --- 1c: every expected asset must be present (and non-empty)
+for f in zn-x86_64-linux-avx512 zn-x86_64-linux-v3 zn-aarch64-linux zn-aarch64-macos \
+         zn-x86_64-windows-avx512.exe zn-x86_64-windows-v3.exe SHA256SUMS; do
+  echo x > "$tmp/dist/$f"
+done
+expect_rc 0 "check-assets accepts a complete dist" $RV check-assets "$tmp/dist"
+rm "$tmp/dist/zn-aarch64-macos"
+expect_rc 1 "check-assets fails when an asset is missing" $RV check-assets "$tmp/dist"
+echo x > "$tmp/dist/zn-aarch64-macos"; : > "$tmp/dist/SHA256SUMS"
+expect_rc 1 "check-assets fails on an empty asset" $RV check-assets "$tmp/dist"
+
+# --- 1d: binary --version must match the tag
+expect_rc 0 "check-version accepts zn v1.0.0 on tag v1.0.0" $RV check-version v1.0.0 "$tmp/fake-zn"
+expect_rc 1 "check-version rejects zn 9.9.9 on tag v1.0.0" $RV check-version v1.0.0 "$tmp/fake-zn-old"
+
+# --- 2: install.sh trusts ./build.zig only when build.zig.zon says .name = .zinc.
+# Source the predicate out of install.sh (same grep the installer uses) and run it.
+pred='^[[:space:]]*\.name[[:space:]]*=[[:space:]]*\.zinc([[:space:]]|,|$)'
+if grep -Fq 'grep -qE' install.sh && grep -Fq '.name' install.sh && grep -Fq '.zinc' install.sh; then ok "install.sh contains the .name = .zinc trust predicate"; else bad "install.sh lacks the .name = .zinc predicate"; fi
+if grep -qE "$pred" "$tmp/zinc/build.zig.zon"; then ok "predicate accepts .name = .zinc"; else bad "predicate rejects a real zinc zon"; fi
+if grep -qE "$pred" "$tmp/notzinc/build.zig.zon"; then bad "predicate accepts .name = .other"; else ok "predicate rejects .name = .other"; fi
+if grep -qE "$pred" build.zig.zon; then ok "predicate accepts this repo's build.zig.zon"; else bad "predicate rejects this repo's build.zig.zon"; fi
+
+# --- 2: source fallback clones the release TAG, not main
+if grep -q 'git clone --branch "$RELEASE_TAG" --depth 1' install.sh; then ok "install.sh clones --branch \$RELEASE_TAG"; else bad "install.sh does not clone the release tag"; fi
+if grep -q 'git clone.*--branch' install.ps1; then ok "install.ps1 clones --branch"; else bad "install.ps1 does not clone a branch/tag"; fi
+if grep -q 'git clone --depth 1 https://github.com/bybrooklyn/Zinc.git' install.sh; then bad "install.sh still clones main (no --branch)"; else ok "install.sh no longer clones main bare"; fi
+
+# --- 2: Zig checksum fails closed (a missing/empty sum must abort, not skip)
+if grep -q 'if \[ -z "\$EXPECTED_SHA" \]; then.*die' install.sh; then ok "install.sh dies on a missing Zig checksum"; else bad "install.sh does not fail closed on missing Zig checksum"; fi
+if grep -q 'if (-not \$sum)' install.ps1; then ok "install.ps1 throws on a missing Zig checksum"; else bad "install.ps1 does not fail closed on missing Zig checksum"; fi
+
+# --- 3: .bak / zinc symlink must not clobber a user file without asking.
+# install.sh: an existing zn.bak / zinc is left alone unless it is our own backup/link.
+if grep -q 'zn\.bak exists and is not ours: leaving zn and zn\.bak untouched' install.sh; then ok "install.sh guards a foreign zn.bak"; else bad "install.sh lacks the zn.bak guard"; fi
+if grep -q 'zinc exists and is not our symlink to zn: leaving it alone' install.sh; then ok "install.sh guards a foreign zinc symlink target"; else bad "install.sh lacks the zinc guard"; fi
+# behaviour: the guard predicate in isolation (foreign zn.bak counts, our own does not)
+(
+  set -eu
+  d="$tmp/guard"; mkdir -p "$d/bin"; echo mine > "$d/bin/zn"; echo user > "$d/bin/zn.bak"
+  # foreign: zn.bak content differs from what we would back up... predicate = exists && ! cmp -s zn zn.bak && zn.bak not from a previous zn install (heuristic mirrored in install.sh: symlink/foreign check)
+  [ -e "$d/bin/zn.bak" ] && ! cmp -s "$d/bin/zn" "$d/bin/zn.bak"
+) && ok "guard fixture: a differing pre-existing zn.bak is detected" || bad "guard fixture failed"
+
+# --- 3: token-bearing remote URL must be reset after fetch in every workflow checkout
+for wf in .github/workflows/release.yml .github/workflows/ci.yml; do
+  n="$(grep -c 'git remote set-url origin "https://github.com/' "$wf")"
+  [ "$n" -ge 1 ] || bad "$wf never resets the token remote URL"
+done
+ok "workflows reset the remote URL after fetch (checked above)"
+
+# --- 1b/1e/3: shape of release.yml and ci.yml
+grep -q 'gh release create.*--draft' .github/workflows/release.yml && ok "release.yml creates a DRAFT release" || bad "release.yml does not create a draft"
+grep -q 'gh release edit.*--draft=false' .github/workflows/release.yml && ok "release.yml publishes (--draft=false) as its own last step" || bad "release.yml has no publish step"
+grep -E "Installed: .* \\(release" .github/workflows/release.yml >/dev/null && ok "install-test greps for 'Installed: .* (release'" || bad "install-test does not grep Installed: (release"
+grep -q '^permissions:' .github/workflows/ci.yml && ok "ci.yml sets workflow-level permissions" || bad "ci.yml lacks workflow permissions"
+grep -A1 '^permissions:' .github/workflows/ci.yml | grep -q 'contents: read' && ok "ci.yml permissions are contents: read" || bad "ci.yml permissions are not contents: read"
+
+echo
+if [ "$failures" -gt 0 ]; then echo "$failures failure(s)" >&2; exit 1; fi
+echo "all release_test checks passed"

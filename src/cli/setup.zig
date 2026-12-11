@@ -48,11 +48,56 @@ pub const Ask = struct {
         try out.print("{s} [{s}]: ", .{ q, if (default) "Y/n" else "y/N" });
         try out.flush();
         var buf: [16]u8 = undefined;
-        const a = self.line(&buf);
-        if (a.len == 0) return default;
-        return a[0] == 'y' or a[0] == 'Y';
+        return decide(self.auto, self.line(&buf), default);
+    }
+
+    /// A download/compile gate: only a typed `y` (or --yes) proceeds. Enter, EOF
+    /// and a --yes-less non-terminal never start a large download or a long compile.
+    pub fn download(self: Ask, out: *std.Io.Writer, q: []const u8) !bool {
+        if (self.auto) {
+            try out.print("{s} yes (--yes)\n", .{q});
+            return true;
+        }
+        try out.print("{s} [y/N]: ", .{q});
+        try out.flush();
+        var buf: [16]u8 = undefined;
+        return setupDecision(self.auto, self.line(&buf));
     }
 };
+
+/// Pure answer for a plain y/n question: --yes always yes, else the typed
+/// answer, else (Enter/EOF) `default`.
+pub fn decide(auto: bool, answer: []const u8, default: bool) bool {
+    if (auto) return true;
+    if (answer.len == 0) return default;
+    return answer[0] == 'y' or answer[0] == 'Y';
+}
+
+/// Pure answer for a download/compile gate: --yes, or a typed `y` only.
+/// Enter and EOF (including a --yes-less non-terminal at EOF) mean No.
+pub fn setupDecision(auto: bool, answer: []const u8) bool {
+    if (auto) return true;
+    return answer.len > 0 and (answer[0] == 'y' or answer[0] == 'Y');
+}
+
+test "setupDecision: download gates need --yes or a typed y" {
+    // --yes downloads without asking (even on an empty/EOF answer)
+    try std.testing.expect(setupDecision(true, ""));
+    try std.testing.expect(setupDecision(true, "n"));
+    // typed yes proceeds, on a terminal or a pipe alike
+    try std.testing.expect(setupDecision(false, "y"));
+    try std.testing.expect(setupDecision(false, "Y"));
+    try std.testing.expect(setupDecision(false, "yes"));
+    // Enter, EOF and an explicit no never download/compile
+    try std.testing.expect(!setupDecision(false, ""));
+    try std.testing.expect(!setupDecision(false, "n"));
+    try std.testing.expect(!setupDecision(false, "no"));
+    // the plain-question default still honours Enter/EOF when the default is yes
+    try std.testing.expect(decide(false, "", true));
+    try std.testing.expect(!decide(false, "", false));
+    try std.testing.expect(decide(true, "", false));
+    try std.testing.expect(!decide(false, "n", true));
+}
 
 pub const Paths = struct {
     home: []const u8,
@@ -184,13 +229,14 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     if (model_ok and !steps.expertsOk(io, a, p.model, p.experts)) {
         const cores = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
         const q = try std.fmt.allocPrint(a, "Compile the experts file (GPTQ, rotation, mixed precision; reads ~60 GB, writes 15 GB, about {d} min here)?", .{steps.gptqMinutes(@intCast(cores))});
-        if (try ask.yes(out, q, true)) {
+        // only a typed yes or --yes compiles; Enter/EOF do not start the long run
+        if (try ask.download(out, q)) {
             const work = try std.fmt.allocPrint(a, "{s}/compile", .{data_dir});
             const args = [_][]const u8{ "compile", "--model", p.model, "--experts", p.experts, "--work", work };
             if (!runSelf(io, a, &args, out)) try out.writeAll("zn: compiling the experts file failed; `zn setup` resumes it\n");
         }
     }
-    if (model_ok and !exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
+    if (model_ok and !exists(io, p.mtp) and try ask.download(out, "Download the MTP head (1.7 GB, only its tensors)?")) {
         if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zn: the MTP download failed; `zn setup` retries it\n");
     }
 

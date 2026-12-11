@@ -22,6 +22,38 @@ $Zn = Join-Path $BinDir "zn.exe"
 
 function Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
 
+# Trust a checkout here only if its build.zig.zon says .name = .zinc; any other
+# build.zig (another project) is not built, the release tag is cloned instead.
+function Test-ZincCheckout($dir) {
+    $zon = Join-Path $dir "build.zig.zon"
+    return (Test-Path (Join-Path $dir "build.zig")) -and (Test-Path $zon) -and
+        ((Get-Content $zon -Raw) -match '(?m)^\s*\.name\s*=\s*\.zinc(\s|,|$)')
+}
+
+# The tag the source fallback clones: $env:ZINC_RELEASE_TAG, else a tagged
+# $env:ZINC_RELEASE_URL, else the latest release's tag. Never floating main.
+function Get-ReleaseTag {
+    if ($env:ZINC_RELEASE_TAG) { return $env:ZINC_RELEASE_TAG }
+    if ($ReleaseUrl -match '/releases/download/(v[^/]+)') { return $Matches[1] }
+    try {
+        $r = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/bybrooklyn/Zinc/releases/latest"
+        if ($r.tag_name) { return $r.tag_name }
+    } catch {}
+    return $null
+}
+
+# Back up an existing zn.exe to zn.exe.bak, without clobbering a .bak that is not
+# already a copy of the current zn.exe (a user file or an older backup): stop.
+function Backup-Zn {
+    if (-not (Test-Path $Zn)) { return }
+    $bak = "$Zn.bak"
+    if (Test-Path $bak) {
+        if ((Get-FileHash $Zn -Algorithm SHA256).Hash -eq (Get-FileHash $bak -Algorithm SHA256).Hash) { return }
+        throw "zn: zn.exe.bak exists and is not ours: leaving zn.exe and zn.exe.bak untouched; move it aside and re-run"
+    }
+    Copy-Item $Zn $bak -Force
+}
+
 if ([Environment]::Is64BitOperatingSystem -eq $false -or $env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
     throw "zn: Windows builds are x86_64 only"
 }
@@ -47,7 +79,7 @@ function Install-Release($variant) {
         $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $name)).Hash.ToLower()
         if ($got -ne $want) { throw "zn: checksum of $name is wrong: not installing it" }
         # back up an existing zn.exe before replacing it (idempotent re-runs keep zn.bak)
-        if (Test-Path $Zn) { Copy-Item $Zn "$Zn.bak" -Force }
+        Backup-Zn
         Copy-Item (Join-Path $tmp $name) $Zn -Force
         Write-Host "Installed: $Zn (release, $variant)"
         return $true
@@ -79,7 +111,8 @@ function Build-Source {
             Invoke-WebRequest -UseBasicParsing -Uri "https://ziglang.org/download/$ZigVer/$file" -OutFile $zip
             $index = Invoke-RestMethod -UseBasicParsing -Uri "https://ziglang.org/download/index.json"
             $sum = $index.$ZigVer.'x86_64-windows'.shasum
-            if ($sum -and (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $sum) { throw "zn: the Zig download's checksum is wrong" }
+            if (-not $sum) { throw "zn: no checksum for Zig $ZigVer in the download index: not using it" }
+            if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $sum) { throw "zn: the Zig download's checksum is wrong: not using it" }
             Expand-Archive -Path $zip -DestinationPath (Join-Path $DataDir "toolchain") -Force
             Remove-Item $zip -Force
         }
@@ -88,10 +121,14 @@ function Build-Source {
 
     Step "Building zn.exe with -Dcpu=native --release=fast"
     $src = Get-Location
-    if (-not (Test-Path (Join-Path $src "build.zig"))) {
+    if (-not (Test-ZincCheckout $src)) {
         $src = Join-Path $DataDir "src"
         if (Test-Path (Join-Path $src ".git")) { git -C $src pull --ff-only }
-        else { git clone --depth 1 https://github.com/bybrooklyn/Zinc.git $src }
+        else {
+            $tag = Get-ReleaseTag
+            if (-not $tag) { throw "zn: no release tag to clone (set ZINC_RELEASE_TAG or ZINC_RELEASE_URL to a tagged release)" }
+            git clone --branch $tag --depth 1 https://github.com/bybrooklyn/Zinc.git $src
+        }
     }
     # the chat UI needs bun and bash (scripts/get-ui.sh); without them zn serves a small page
     if ((Get-Command bun -ErrorAction SilentlyContinue) -and (Get-Command bash -ErrorAction SilentlyContinue)) {
@@ -102,13 +139,13 @@ function Build-Source {
     $rc = $LASTEXITCODE
     Pop-Location
     if ($rc -ne 0) { throw "zn: the build failed" }
-    if (Test-Path $Zn) { Copy-Item $Zn "$Zn.bak" -Force }
+    Backup-Zn
     Copy-Item (Join-Path $src "zig-out\bin\zn.exe") $Zn -Force
     Write-Host "Installed: $Zn (built for this CPU)"
 }
 
 Step "1/3 Installing zn"
-if (-not $env:ZINC_FROM_SOURCE -and -not (Test-Path (Join-Path (Get-Location) "build.zig")) -and (Install-Release "v3")) {
+if (-not $env:ZINC_FROM_SOURCE -and -not (Test-ZincCheckout (Get-Location)) -and (Install-Release "v3")) {
     if (Wants-Avx512) { $null = Install-Release "avx512" }
 } else {
     Build-Source
