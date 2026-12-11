@@ -344,7 +344,13 @@ fn prog(err: *std.Io.Writer, comptime fmt: []const u8, args: anytype) !void {
     try err.flush();
 }
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err_in: *std.Io.Writer) !u8 {
+    // model paths (relative ones too, which the scrubber keeps) and the load lines are the
+    // user's: they go out unmirrored, never into a telemetry ring (main passes its Tee)
+    var ub: [512]u8 = undefined;
+    var un = @import("telemetry.zig").Unmirrored.init(err_in, &ub);
+    defer un.w.flush() catch {};
+    const err = &un.w;
     const saved_current = engine.placement.current;
     const saved_mtp = engine.placement.mtp_pending;
     const saved_cap = @import("../engine/attn_dev.zig").max_cap;
@@ -582,6 +588,24 @@ test "share without a model is a clear error, nothing on stdout" {
     try testing.expectEqual(@as(usize, 0), out.written().len);
     try testing.expect(std.mem.indexOf(u8, err.written(), "no model") != null);
     try testing.expect(std.mem.indexOf(u8, err.written(), "zn pull") != null);
+}
+
+test "share: a model path given to bench --share stays out of the telemetry ring" {
+    const testing = std.testing;
+    const tel = @import("telemetry.zig");
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var teeb: [256]u8 = undefined;
+    var tee = tel.Tee.init(&sink.writer, &teeb); // main's stderr
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const rc = try run(testing.io, testing.allocator, &.{ "--model", "my-models/zn-share-secret-xyz" }, &out.writer, &tee.w);
+    try testing.expect(rc != 0);
+    try tee.w.flush();
+    const ring = try tel.ringText(testing.allocator);
+    defer testing.allocator.free(ring);
+    try testing.expect(std.mem.indexOf(u8, ring, "zn-share-secret-xyz") == null);
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "zn-share-secret-xyz") != null); // still printed
 }
 
 test "share --dry runs the tiny model end to end, markdown only on stdout" {
