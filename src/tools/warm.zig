@@ -21,7 +21,8 @@ const builtin = @import("builtin");
 const sb = @import("sandbox.zig");
 const ws = @import("sandbox_files.zig");
 const seccomp = @import("seccomp.zig");
-const Emit = @import("tool.zig").Ctx.Emit;
+const tool = @import("tool.zig");
+const Emit = tool.Ctx.Emit;
 
 pub const Limits = sb.Limits;
 pub const Result = sb.Result;
@@ -361,7 +362,7 @@ pub const Pool = struct {
             }
             return out.result;
         }
-        return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits, .emit = capEmit(a, emit, emit_cap) });
+        return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits, .emit = tool.capEmit(a, emit, emit_cap) });
     }
 
     /// One warm attempt. Null: no shell could serve (pool full, matching shell busy).
@@ -913,29 +914,6 @@ const Emitter = struct {
 
 fn owned(a: std.mem.Allocator, items: []const u8) []u8 {
     return a.dupe(u8, items) catch @constCast(&[_]u8{});
-}
-
-/// Cap one-shot stdout like the warm path: `cap` bytes on a UTF-8 boundary
-/// (tool.capBytes), so streamed never overruns shown. A cap of 0 emits none.
-fn capEmit(arena: std.mem.Allocator, emit: ?Emit, cap: usize) ?Emit {
-    const e = emit orelse return null;
-    if (cap == 0) return null;
-    const Ctx = struct {
-        inner: Emit,
-        cap: usize,
-        fed: usize = 0,
-        fn put(ctx: *anyopaque, bytes: []const u8) void {
-            const c: *@This() = @ptrCast(@alignCast(ctx));
-            if (c.fed >= c.cap) return;
-            var n = @min(bytes.len, c.cap - c.fed);
-            while (n > 0 and n < bytes.len and (bytes[n] & 0xC0) == 0x80) n -= 1;
-            if (n > 0) c.inner.put(bytes[0..n]);
-            c.fed += n;
-        }
-    };
-    const c = arena.create(Ctx) catch return null; // arena-lived, freed with the call
-    c.* = .{ .inner = e, .cap = cap };
-    return .{ .ctx = c, .f = Ctx.put };
 }
 
 /// A bash syntax error from the parse check: prompt, shell alive (died=false).

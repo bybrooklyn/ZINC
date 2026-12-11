@@ -95,7 +95,7 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     c.send(header);
     var r = (if (use_warm) blk: {
         break :blk c.env.warm.?.runEmit(a, c.conversation, work, lang, try need(args, "code"), .{}, c.emit, emit_cap);
-    } else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code"), .emit = capOneShot(a, c.emit, emit_cap) })) catch |e| switch (e) {
+    } else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code"), .emit = tool.capEmit(a, c.emit, emit_cap) })) catch |e| switch (e) {
         error.BwrapMissing => return .{ .ok = false, .text = sandbox.missing_hint, .summary = "No sandbox" },
         else => return e,
     };
@@ -114,29 +114,6 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     for (r.files) |f| try w.writer.print(" {s}", .{f.name});
     const text = try tool.clip(a, w.written(), c.env.max_result);
     return .{ .ok = r.exit_code == 0, .text = text, .summary = try std.fmt.allocPrint(a, "Exit {d} in {d} ms", .{ r.exit_code, r.ms }), .files = out };
-}
-
-/// Cap one-shot stdout like the warm path: `cap` bytes on a UTF-8 boundary
-/// (tool.capBytes), so streamed never overruns shown. A cap of 0 emits none.
-fn capOneShot(arena: std.mem.Allocator, emit: ?tool.Ctx.Emit, cap: usize) ?tool.Ctx.Emit {
-    const e = emit orelse return null;
-    if (cap == 0) return null;
-    const Cap = struct {
-        inner: tool.Ctx.Emit,
-        cap: usize,
-        fed: usize = 0,
-        fn put(ctx: *anyopaque, bytes: []const u8) void {
-            const c: *@This() = @ptrCast(@alignCast(ctx));
-            if (c.fed >= c.cap) return;
-            var n = @min(bytes.len, c.cap - c.fed);
-            while (n > 0 and n < bytes.len and (bytes[n] & 0xC0) == 0x80) n -= 1;
-            if (n > 0) c.inner.put(bytes[0..n]);
-            c.fed += n;
-        }
-    };
-    const c = arena.create(Cap) catch return null; // arena-lived, freed with the call
-    c.* = .{ .inner = e, .cap = cap };
-    return .{ .ctx = c, .f = Cap.put };
 }
 
 fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
