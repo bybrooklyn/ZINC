@@ -1,6 +1,6 @@
-//! /v1 turns with the repeat guard, on the tiny model: a looping reply ends early with
-//! length (serial and scheduler, buffered and streamed); one that does not loop comes
-//! back token for token as it would without the guard.
+//! /v1 turns' guards, on the tiny model: a looping reply ends early with length (serial
+//! and scheduler, buffered and streamed); one that does not loop comes back token for
+//! token as it would without the guard; every API path notes the rate the thinking cap reads.
 const std = @import("std");
 const testing = std.testing;
 const http = @import("http.zig");
@@ -133,5 +133,44 @@ test "an API reply that does not loop is the same with the guard as without it" 
         defer alloc.free(text);
         try testing.expectEqualStrings(text, get(p.value, &.{ "choices", "0", "message", "content" }).string);
         try testing.expectEqual(@as(i64, @intCast(ids.len)), get(p.value, &.{ "usage", "completion_tokens" }).integer);
+    }
+}
+
+test "every API path notes the decode rate the thinking time cap reads" {
+    const alloc = testing.allocator;
+    var tok = try sched_test.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const cfg: http.ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = max };
+    const off = "\"temperature\":0,\"chat_template_kwargs\":{\"enable_thinking\":false}";
+    const Case = struct { path: []const u8, body: []const u8, streamed: bool = false };
+    const cases = [_]Case{
+        .{ .path = "/v1/messages", .body = "{\"max_tokens\":20," ++ off ++ "," ++ user ++ "}" },
+        .{ .path = "/v1/responses", .body = "{\"max_output_tokens\":20," ++ off ++ ",\"input\":\"abc\"}" },
+        .{ .path = "/v1/chat/completions", .body = "{\"max_tokens\":20," ++ off ++ "," ++ user ++ "}" },
+        .{ .path = "/v1/messages", .body = "{\"stream\":true,\"max_tokens\":20," ++ off ++ "," ++ user ++ "}", .streamed = true },
+        .{ .path = "/v1/responses", .body = "{\"stream\":true,\"max_output_tokens\":20," ++ off ++ ",\"input\":\"abc\"}", .streamed = true },
+    };
+    for (cases) |c| {
+        http.noteRate(.{ .tokens = 2, .first_ns = 1, .last_ns = 1 + 10 * std.time.ns_per_s }); // 0.1 tok/s
+        try testing.expectEqual(@as(u32, 1), http.thinkClock().rate_x10);
+        if (c.streamed) {
+            var p = try stream(alloc, cfg, c.path, c.body);
+            p.body.deinit(alloc);
+        } else {
+            const p = try post(alloc, cfg, c.path, c.body);
+            p.deinit();
+        }
+        // the tiny model's own rate now: far above 0.1 tok/s
+        testing.expect(http.thinkClock().rate_x10 > 10) catch |e| {
+            std.debug.print("{s} streamed={}: rate_x10 {d}\n", .{ c.path, c.streamed, http.thinkClock().rate_x10 });
+            return e;
+        };
     }
 }

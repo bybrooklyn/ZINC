@@ -183,7 +183,8 @@ pub fn reseed(cfg: ServerConfig, lm: *engine.Session, seed: ?u64) void {
 
 var seed_counter: std.atomic.Value(u64) = .init(0);
 
-/// For /health (zn status): when serve started, the last streamed reply's tok/s x 10.
+/// For /health (zn status): when serve started; the last reply's decode tok/s x 10 (also
+/// the API thinking time cap's rate, thinkClock).
 var started_s: std.atomic.Value(i64) = .init(0);
 var last_rate: std.atomic.Value(u32) = .init(0);
 extern "c" fn time(t: ?*i64) i64;
