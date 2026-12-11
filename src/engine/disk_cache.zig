@@ -441,3 +441,7 @@ test "fuzz: disk cache state files" {
     defer gpa.free(good);
     try @import("../fuzz.zig").run("disk_cache", &.{ good, good[0..@sizeOf(Header)] }, .{}, FuzzCtx{ .model = &model, .dst = &dst, .prompt = &prompt }, fuzzOne);
 }
+
+test {
+    _ = @import("disk_saver.zig");
+}

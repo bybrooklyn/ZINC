@@ -15,6 +15,7 @@ const ttft = @import("../engine/ttft.zig");
 const Slots = @import("slots.zig").Slots;
 const lane = @import("lane.zig");
 const Snapshot = @import("../engine/snapshot.zig").Snapshot;
+const Saver = @import("../engine/disk_saver.zig").Saver;
 const decode = @import("decode.zig");
 const Drafts = @import("drafts.zig").Drafts;
 const Ticket = lane.Ticket;
@@ -49,6 +50,7 @@ pub const Scheduler = struct {
     active: std.ArrayList(*Ticket) = .empty,
     marks: std.AutoHashMapUnmanaged(*Ticket, [3]usize) = .empty, // Session.marks
     drafts: Drafts,
+    saver: Saver, // the disk cache's writes, off this thread (Session.disk)
     logits: []f32, // a batched round's [rows][vocab]
     rows: []f32, // and final streams
     seats: std.atomic.Value(usize) = .init(0),
@@ -95,7 +97,7 @@ pub const Scheduler = struct {
         errdefer gpa.free(rows);
         var drafts = try Drafts.init(gpa, n, opts.mtp, set.speculative);
         errdefer drafts.deinit();
-        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
+        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .saver = .init(gpa, io), .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
         if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
         s.cache.spill = slots.settings.conv; // evicted prefixes worth reading back go to disk
         if (opts.prefix_every) |ev| s.cache.every = ev;
@@ -123,10 +125,12 @@ pub const Scheduler = struct {
     }
 
     pub fn stop(s: *Scheduler) void {
-        const t = s.thread orelse return;
-        s.quit.store(true, .release);
-        t.join();
-        s.thread = null;
+        if (s.thread) |t| {
+            s.quit.store(true, .release);
+            t.join();
+            s.thread = null;
+        }
+        s.saver.stop(); // a save in flight ends (a stop cuts it short), its thread joins
     }
 
     /// For front sessions (Session.front).
@@ -403,6 +407,7 @@ pub const Scheduler = struct {
 
     pub fn begin(s: *Scheduler, t: *Ticket, slot: usize) !void {
         const ss = s.sessionOf(slot);
+        if (ss.disk) |*d| d.saver = &s.saver;
         ss.st.dev = null; // decode steps go through batch_dev
         ss.prefixes = &s.cache;
         ss.images = t.images;
@@ -802,6 +807,7 @@ pub const Scheduler = struct {
 
     fn beginParked(s: *Scheduler, t: *Ticket, slot: usize) !void {
         const ss = s.sessionOf(slot);
+        if (ss.disk) |*d| d.saver = &s.saver;
         ss.st.dev = null;
         ss.prefixes = &s.cache;
         ss.images = t.images;
@@ -1016,5 +1022,6 @@ test {
     _ = @import("scheduler_test.zig");
     _ = @import("defer_sched_test.zig");
     _ = @import("stop_sched_test.zig");
+    _ = @import("disk_sched_test.zig");
     _ = @import("draft_test.zig");
 }

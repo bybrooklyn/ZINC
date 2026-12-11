@@ -7,6 +7,7 @@ const Snapshot = @import("snapshot.zig").Snapshot;
 const gdn_round = @import("gdn_round.zig");
 const ttft = @import("ttft.zig");
 const disk_cache = @import("disk_cache.zig");
+const disk_saver = @import("disk_saver.zig");
 const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
 const Gpu = @import("gpu.zig").Gpu;
@@ -100,8 +101,9 @@ pub const Session = struct {
     /// Host rounds through the GDN layers (gdn_round), made on the first.
     gdn_rd: ?gdn_round.Round = null,
     /// Long prompts' end states are also kept on disk here (serve sets it), so a restart
-    /// or a new agent launch with the same system prompt skips that prefill.
-    disk: ?struct { io: std.Io, dir: []const u8, variant: u64 } = null,
+    /// or a new agent launch with the same system prompt skips that prefill. With a saver
+    /// (the scheduler's) the file is written on its thread, rate-limited; else here.
+    disk: ?struct { io: std.Io, dir: []const u8, variant: u64, saver: ?*disk_saver.Saver = null } = null,
     disk_loads: u64 = 0,
     /// Saved conversations (serve and chat set it): saveConv files the end-of-prompt state,
     /// reuse restores the longest one a prompt extends when memory has less.
@@ -479,9 +481,9 @@ pub const Session = struct {
         try self.snap_tokens.appendSlice(self.gpa, prompt);
         self.conv_saved = 0;
         // only after real work: a routine turn that added a little should not rewrite 300 MB
-        if (self.disk) |d| {
-            if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
-        }
+        if (self.disk) |d| if (prompt.len - start >= 1024) {
+            if (d.saver) |sv| sv.offer(&self.st, prompt, d.dir, d.variant) else disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
+        };
     }
 
     /// Streaming prefill (tools/loop.zig): begin fixes `prompt`'s prefix (reuse +
