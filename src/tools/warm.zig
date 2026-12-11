@@ -823,6 +823,7 @@ const Emitter = struct {
     buf: std.ArrayList(u8) = .empty, // held back, not yet emitted
     marked: bool = false, // the end marker was seen (and dropped)
     dead: bool = false, // a push failed: stop emitting (never a partial chunk)
+    full: bool = false, // the cap was reached: nothing more is emitted or held
 
     fn deinit(e: *Emitter, a: std.mem.Allocator) void {
         e.buf.deinit(a);
@@ -839,7 +840,7 @@ const Emitter = struct {
     /// everything but a tail that could be a marker straddling reads, and
     /// nothing from the marker on.
     fn push(e: *Emitter, a: std.mem.Allocator, chunk: []const u8) void {
-        if (e.emit == null or e.cap == 0 or e.marked or e.dead or e.fed >= e.cap) return;
+        if (e.emit == null or e.cap == 0 or e.marked or e.dead or e.full or e.fed >= e.cap) return;
         // a dropped chunk would make the emitted text a hole in the result:
         // latch emission off instead (finish()'s prefix check then refuses)
         e.buf.appendSlice(a, chunk) catch {
@@ -874,12 +875,17 @@ const Emitter = struct {
         }
         // cut like tool.capBytes: never inside a UTF-8 sequence, so the
         // streamed text stays a prefix of the shown (clipped) text
-        var cand = @min(safe, e.cap - e.fed);
+        const room = e.cap - e.fed;
+        var cand = @min(safe, room);
         while (cand > 0 and cand < e.buf.items.len and (e.buf.items[cand] & 0xC0) == 0x80) cand -= 1;
         const n = cand;
         if (n > 0) e.emit.?.put(e.buf.items[0..n]);
         e.fed += n;
-        if (e.marked or e.fed >= e.cap) {
+        // the cap binds (room <= safe): nothing past it can stream, even when a
+        // sequence straddling it cut n short; stop, or buf keeps (and rescans)
+        // every later chunk for the rest of the run
+        if (room <= safe) e.full = true;
+        if (e.marked or e.full or e.fed >= e.cap) {
             e.buf.clearRetainingCapacity();
         } else {
             e.take(n);
@@ -1469,5 +1475,18 @@ test "emitter: byte at a time, marker split across writes, cap on a utf-8 bounda
         try std.testing.expectEqualStrings("ab", got.items);
         e.finish("ab\xc3\xa9cd\xc3\xa9");
         try std.testing.expectEqualStrings("ab", got.items);
+    }
+    // the cap cut short by a straddling sequence still ends emission: later
+    // output is neither streamed (a hole) nor kept in buf (it grew unbounded)
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 3, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        e.push(a, "ab\xc3\xa9");
+        const xs: [1024]u8 = @splat('x');
+        for (0..64) |_| e.push(a, &xs);
+        try std.testing.expectEqualStrings("ab", got.items);
+        try std.testing.expectEqual(@as(usize, 0), e.buf.items.len);
     }
 }
