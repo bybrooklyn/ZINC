@@ -106,7 +106,8 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --host IP: the bind address (config "host", default 127.0.0.1); config "tailscale": also
 /// the Tailscale address. Peers other than loopback and Tailscale need the key (access.zig).
-/// --ctx N: the context cap (default 1M); nothing is reserved for it, KV grows in pages.
+/// --ctx N: the context cap (default 1M, or under --ram/--lite what the RAM budget's KV share
+/// holds: kv_room.budgetFit); nothing is reserved for it, KV grows in pages.
 /// --long-reserve: VRAM for a long context's index keys and gathered K/V at startup (else
 /// taken from the expert cache when a conversation passes 32K, given back after).
 /// --kv-nvfp4-after N: a request past N tokens (default 128K) whose BF16 KV would not
@@ -120,6 +121,14 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// --conv-budget GB (default 10% of the disk's free space, 2-20 GB; 0: off): conversations idle --conv-idle MIN (default 5),
 /// evicted or open at shutdown (SIGINT/SIGTERM) are saved to <data dir>/cache/conv and
 /// restored when a prompt extends one (engine/conv_store.zig).
+/// The context a RAM budget gives: what its KV share holds, or a --ctx past it (refused or
+/// cut there for memory). Sets friendly_err's advice: more RAM, not a larger --ctx.
+fn fitLine(out: *std.Io.Writer, ctx: usize, fit: usize, given: bool) !void {
+    @import("../server/friendly_err.zig").ctx_from_ram = !given and ctx == fit;
+    if (!given and ctx == fit) return out.print("zn serve: context: {d} tokens fit in the RAM budget (--ctx N sets another cap)\n", .{fit});
+    if (ctx > fit) try out.print("zn serve: --ctx {d} is past the {d} tokens the RAM budget holds: longer conversations are refused for memory, and replies are cut there\n", .{ ctx, fit });
+}
+
 /// A flag zn serve does not know, or one without its value or with a bad one: say which.
 fn badFlag(err: *std.Io.Writer, flag: []const u8, code: u8) u8 {
     _ = @import("cli_io.zig").badFlag(err, "serve", flag, "usage: zn serve --model DIR [--port 8080] [--spec N] [--mtp FILE]\n") catch {};
@@ -134,6 +143,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var port: u16 = @import("running.zig").servePort(io, arena, home); // ZINC_PORT, config.json
     var threads: usize = @import("../sys/os.zig").defaultThreads();
     var ctx: usize = 1 << 20;
+    var ctx_given = false; // --ctx: kept as given, even past what a RAM budget holds
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
     if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
@@ -200,7 +210,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return badFlag(err, a, usage);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else return badFlag(err, a, usage);
+        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) {
+            ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage);
+            ctx_given = true;
+        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else return badFlag(err, a, usage);
     }
     // the startup log: header, one row a stage, the ready line (--verbose: every line)
     ui.force_ascii = ascii_only or ascii_output;
@@ -273,6 +286,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     load.background = true;
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
     sp.mark("experts");
+    // the RAM budget is split now: without --ctx the context is what its KV share holds, so
+    // replies, compaction and /v1/models follow it (before the GPU plan reads want.ctx)
+    const fit = engine.kv_room.budgetFit(&model);
+    ctx = engine.kv_room.contextCap(ctx, ctx_given, fit);
+    engine.placement.want.ctx = ctx;
+    if (fit) |f| try fitLine(out, ctx, f, ctx_given);
     // after the experts: the row cache's size goes by the RAM they leave
     load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
     sp.mark("ple");

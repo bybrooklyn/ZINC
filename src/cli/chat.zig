@@ -58,6 +58,7 @@ const Opts = struct {
     gpu: gpu_opt.Spec = .{},
     threads: usize = 1,
     ctx: usize = 1 << 20, // a cap: KV grows as used
+    ctx_given: bool = false, // --ctx: kept as given, even past what a RAM budget holds
     mtp: ?[]const u8 = null,
     spec: usize = 0,
     prompt: ?[]const u8 = null,
@@ -175,7 +176,10 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             continue;
         }
         o.local = true; // the rest configure the engine
-        if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) o.ctx = std.fmt.parseInt(usize, v, 10) catch return null else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return null else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
+        if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) {
+            o.ctx = std.fmt.parseInt(usize, v, 10) catch return null;
+            o.ctx_given = true;
+        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return null else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
     }
     return o;
 }
@@ -318,11 +322,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         return @backingInt(config.ExitCode.pack_invalid);
     };
     engine.startup.mark("experts");
+    // under a RAM budget (zn chat runs local then) the context is what its KV share holds
+    const fit = engine.kv_room.budgetFit(&model);
+    const ctx_cap = engine.kv_room.contextCap(o.ctx, o.ctx_given, fit);
+    engine.placement.want.ctx = ctx_cap; // before the GPU plan
+    @import("../server/friendly_err.zig").ctx_from_ram = fit != null and !o.ctx_given and ctx_cap == fit.?;
     const pool = try engine.Pool.create(gpa, io, o.threads);
     defer pool.destroy();
     var session = try engine.Session.init(gpa, &model, pool);
     defer session.deinit();
-    session.max_context = o.ctx;
+    session.max_context = ctx_cap;
     // a /load-ed or repeated long conversation comes back from disk; this one goes there at exit
     session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), null);
     defer session.saveConv();

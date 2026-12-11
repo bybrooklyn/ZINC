@@ -1,6 +1,7 @@
 //! `--ram N` / `--lite`: one resident-RAM budget split among the experts' RAM tier, the PLE row
-//! cache, the KV of live conversations and the fixed overheads. Context is never capped:
-//! past the KV share conversations are evicted (the spill store is not wired to the pages).
+//! cache, the KV of live conversations and the fixed overheads. One conversation's KV is
+//! capped at the KV + other-conversations shares (kv_room.check), and serve's default
+//! context is what they hold (kv_room.budgetFit); the spill store is not wired to the pages.
 const std = @import("std");
 const placement = @import("placement.zig");
 
@@ -90,8 +91,17 @@ fn gib(b: u64) f64 {
     return @as(f64, @floatFromInt(b)) / GiB;
 }
 
-pub fn format(b: Budget, out: *std.Io.Writer) !void {
-    try out.print("zn: RAM budget {d:.1} GB: experts {d:.2} GB resident ({d}/256 per layer hot, the rest read from the file), PLE cache {d:.2} GB, KV {d:.2} GB before eviction, other conversations {d:.2} GB, fixed {d:.2} GB (context stays up to 1M)\n", .{ gib(b.total), gib(b.experts), b.hot_per_layer, gib(b.ple), gib(b.kv), gib(b.sessions), gib(b.fixed) });
+/// The budget line; `fit`: the context its KV + other-conversations shares hold (kv_room.budgetFit).
+pub fn format(b: Budget, fit: ?usize, out: *std.Io.Writer) !void {
+    try out.print("zn: RAM budget {d:.1} GB: experts {d:.2} GB resident ({d}/256 per layer hot, the rest read from the file), PLE cache {d:.2} GB, KV {d:.2} GB before eviction, other conversations {d:.2} GB, fixed {d:.2} GB", .{ gib(b.total), gib(b.experts), b.hot_per_layer, gib(b.ple), gib(b.kv), gib(b.sessions), gib(b.fixed) });
+    if (fit) |f| try out.print("; context: about {d} tokens fit", .{f});
+    try out.writeAll("\n");
+}
+
+/// Tokens the KV + other-conversations shares hold at `per_tok` bytes a token (an estimate
+/// for `zn plan`, which has no model; serve counts with the model: kv_room.budgetFit).
+pub fn fitAt(b: Budget, per_tok: u64) usize {
+    return @intCast(@min((b.kv +| b.sessions) / @max(1, per_tok), std.math.maxInt(usize)));
 }
 
 pub fn refusal(z: placement.Sizes, n: u64, p: Params, out: *std.Io.Writer) !void {

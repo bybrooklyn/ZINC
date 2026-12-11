@@ -30,7 +30,8 @@ pub const Collect = struct {
 
 pub const KvCodec = enum { bf16, nvfp4, int8 };
 
-fn kvCodecEnv() KvCodec {
+/// The codec a fresh state starts in when --kv did not say (ZINC_KV, else BF16).
+pub fn kvCodecEnv() KvCodec {
     // tests choose their codec themselves; the environment must not change their bounds
     if (@import("builtin").is_test) return .bf16;
     const v = libc.getenv("ZINC_KV") orelse return .bf16;

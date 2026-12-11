@@ -189,6 +189,31 @@ fn need(model: *const Model, st: *const State, total: usize) Need {
     };
 }
 
+/// Tokens one conversation reaches in --ram/--lite's KV + other-conversations shares, in
+/// the codec a new one starts in. A BF16 share past nvfp4_after goes on in NVFP4, so it
+/// reaches the NVFP4 count; below that BF16 is the limit (no earlier switch). Null: no budget.
+pub fn budgetFit(model: *const Model) ?usize {
+    const b = @import("ram_budget.zig").current orelse return null;
+    const cap = b.kv +| b.sessions;
+    const key = groupBytes(model) / @max(1, model.cfg.idx_group);
+    const codec = start_codec orelse @import("state.zig").kvCodecEnv();
+    const tok = switch (codec) {
+        .bf16 => tokenBytes(model, .bf16),
+        .nvfp4 => tokenBytes(model, .nvfp4),
+        .int8 => tokenBytes(model, if (model.cfg.head_dim % int8kv.blk == 0) .int8 else .nvfp4),
+    };
+    const fit: usize = @intCast(@min(cap / @max(1, tok + key), std.math.maxInt(usize)));
+    if (codec != .bf16 or model.cfg.head_dim % nvfp4.blk != 0 or fit <= nvfp4_after) return fit;
+    return @max(fit, @as(usize, @intCast(@min(cap / @max(1, tokenBytes(model, .nvfp4) + key), std.math.maxInt(usize)))));
+}
+
+/// The context cap: --ctx as given; else the saved or default one, lowered under a RAM
+/// budget to what its share holds (budgetFit), so replies, compaction and /v1/models follow.
+pub fn contextCap(asked: usize, explicit: bool, fit: ?usize) usize {
+    if (explicit) return asked;
+    return if (fit) |f| @min(asked, @max(f, 1)) else asked;
+}
+
 /// RAM prefill's gathered K/V may stage for a context of `total` tokens (pf_attn.zig).
 /// Only the GPU prefill path stages it; a CPU run stages nothing.
 pub fn gatherRam(model: *const Model, st: *const State, total: usize) u64 {

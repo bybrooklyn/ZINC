@@ -93,3 +93,43 @@ test "kv fit: refused only when not even a short reply fits; the count is the pr
     defer testing.allocator.free(out);
     try testing.expect(out.len <= 2);
 }
+
+test "kv fit: the default context under a budget is what it holds; --ctx still wins" {
+    var c: Cliff = undefined;
+    try c.init();
+    defer c.deinit();
+    const fit = kv_room.budgetFit(&c.model);
+    try testing.expectEqual(@as(?usize, Cliff.fit), fit);
+    try testing.expectEqual(@as(usize, Cliff.fit), kv_room.contextCap(1 << 20, false, fit)); // the 1M default
+    try testing.expectEqual(@as(usize, Cliff.fit), kv_room.contextCap(131072, false, fit)); // a saved cap past it
+    try testing.expectEqual(@as(usize, 40), kv_room.contextCap(40, false, fit)); // a saved cap under it stays
+    try testing.expectEqual(@as(usize, 1 << 20), kv_room.contextCap(1 << 20, true, fit)); // --ctx wins
+    // a share past nvfp4_after in BF16 goes on in NVFP4 there: it reaches the NVFP4 count
+    kv_room.nvfp4_after = 40;
+    try testing.expect(kv_room.budgetFit(&c.model).? > Cliff.fit);
+    kv_room.nvfp4_after = 131072;
+    // no budget: no fit, the context as asked
+    rb.current = null;
+    try testing.expectEqual(@as(?usize, null), kv_room.budgetFit(&c.model));
+    try testing.expectEqual(@as(usize, 1 << 20), kv_room.contextCap(1 << 20, false, null));
+}
+
+test "kv fit: at the default context (the fit), a prompt leaving no reply room is refused" {
+    var c: Cliff = undefined;
+    try c.init();
+    defer c.deinit();
+    var s = try model_zig.Session.init(testing.allocator, &c.model, null);
+    defer s.deinit();
+    s.max_context = kv_room.contextCap(1 << 20, false, kv_room.budgetFit(&c.model)); // what serve ships
+    try testing.expectEqual(@as(usize, Cliff.fit), s.max_context);
+    const p = Cliff.prompt(25);
+    const out = try s.generate(testing.allocator, &p, Cliff.default_max, null, .{ .temperature = 0 });
+    defer testing.allocator.free(out);
+    try testing.expectEqual(Cliff.fit - p.len, out.len); // the context clamps it, finish "length"
+    try testing.expect(s.truncated);
+    s.forget();
+    // the context clamps prompt + horizon to the fit, so the check alone would pass with 2 tokens
+    const q = Cliff.prompt(53);
+    try testing.expectError(error.ContextTooLargeForMemory, s.generate(testing.allocator, &q, Cliff.default_max, null, .{ .temperature = 0 }));
+    try testing.expectEqual(@as(?usize, Cliff.fit - Cliff.horizon / 8), s.last_fit);
+}

@@ -274,7 +274,7 @@ pub var background = false;
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
-    try ramBudget(mapped.len, out, true);
+    try ramBudget(m, mapped.len, out, true);
     // A package's windowed experts (mount.zig): the plan is now known, so hand
     // back whatever page past the budget a stray touch faulted in. Nothing is
     // read or copied here; uncapped (no --ram), the window stays demand-faulted.
@@ -449,8 +449,9 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
     return dst[0..file.len];
 }
 
-/// `--ram` / `--lite`: split the budget for an experts file of `len` bytes and say how.
-fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
+/// `--ram` / `--lite`: split the budget for an experts file of `len` bytes and say how
+/// (with the context it holds for `m`'s KV, when the model is known).
+fn ramBudget(m: ?*const engine.Model, len: usize, out: *std.Io.Writer, say: bool) !void {
     const n = engine.ram_budget.effective() orelse return;
     var z = engine.placement.qwen4;
     z.experts_file = len;
@@ -459,13 +460,13 @@ fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
         return error.RamBudgetTooSmall;
     };
     engine.ram_budget.current = b;
-    if (say) try engine.ram_budget.format(b, out);
+    if (say) try engine.ram_budget.format(b, if (m) |mm| engine.kv_room.budgetFit(mm) else null, out);
 }
 
 /// `--ram`'s PLE share in MB. serve attaches the experts first: their file's plan stays;
 /// gen and chat come here first and plan for the usual file (attach plans again).
 fn plePlanned(out: *std.Io.Writer) !usize {
-    if (engine.ram_budget.current == null) try ramBudget(engine.placement.qwen4.experts_file, out, false);
+    if (engine.ram_budget.current == null) try ramBudget(null, engine.placement.qwen4.experts_file, out, false);
     return engine.ram_budget.current.?.ple >> 20;
 }
 
@@ -478,7 +479,7 @@ test "--ram: the PLE share keeps the plan made for the attached experts file" {
     rb.request = 24 << 30;
     rb.current = null;
     const file: u64 = 17 << 30; // not the usual file's size
-    try ramBudget(file, &w, false); // serve: the experts attached first
+    try ramBudget(null, file, &w, false); // serve: the experts attached first
     const mb = try plePlanned(&w);
     try std.testing.expectEqual(file, rb.current.?.experts_file);
     try std.testing.expectEqual(rb.current.?.ple >> 20, mb);
