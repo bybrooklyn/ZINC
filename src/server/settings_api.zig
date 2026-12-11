@@ -137,7 +137,8 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
             if (v != .object) return try bad(a, "body must be an object");
             const o = v.object;
-            if (o.get("context")) |x| c.ctx = if (x == .integer and x.integer >= 1024) @intCast(x.integer) else return try bad(a, "context: tokens, at least 1024");
+            // 0: the default (what a RAM budget holds, else 1M), as `zn setup` saves it on a small box
+            if (o.get("context")) |x| c.ctx = if (x == .integer and (x.integer == 0 or x.integer >= 1024)) @intCast(x.integer) else return try bad(a, "context: tokens, at least 1024 (0: the default)");
             if (o.get("ram")) |x| c.ram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "ram: MiB, 0 for what is free");
             if (o.get("vram")) |x| c.vram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "vram: MiB, 0 for what is free");
             if (o.get("experts")) |x| if (x != .string or !c.setExperts(x.string)) return try bad(a, "experts: a path, \"none\" or \"\"");
@@ -337,6 +338,11 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expect(std.mem.indexOf(u8, adm.body, "\"context\":65536") != null and std.mem.indexOf(u8, adm.body, "\"host\":\"0.0.0.0\"") != null);
     const c = wizard.loadDeviceConfig(io, home);
     try std.testing.expect(c.ctx == 65536 and c.mtp == .off and c.ram_mib == 20000);
+    // setup's "what the RAM budget holds" (0) saves back as it came
+    try std.testing.expectEqualStrings("200 OK", (try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":0}")).status);
+    try std.testing.expectEqual(@as(usize, 0), wizard.loadDeviceConfig(io, home).ctx);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":512}")).status);
+    _ = try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":65536}");
     try std.testing.expectEqualStrings("none", c.experts());
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"host\":\"box\"}")).status);
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"host\":\"203.0.113.9\"}")).status);

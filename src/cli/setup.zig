@@ -249,18 +249,30 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
 
     // context: the model handles 1M tokens natively; the limit is a cap, KV grows as used
     try out.print("\n{s}Context limit{s} {s}(native 1M; a cap, nothing reserved: KV takes 20 KiB of RAM a token, ~6 KiB as NVFP4 past 128K when RAM runs short){s}\n", .{ cyan, reset, dim, reset });
-    const opts = [_]usize{ 32768, 131072, 262144, 1048576 };
-    const spare = @max(0, ram_gib - 13 - 6); // experts and the rest of the system
-    const best: usize = opts.len - 1; // the cap: a long conversation fails cleanly, never swaps
-    for (opts, 0..) |n, i| {
-        const gib = @as(f64, @floatFromInt(n * kv_bytes_per_token)) / (1 << 30);
-        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB at full length{s}\n", .{ i + 1, n, gib, if (gib > spare) "  (more than this machine can spare in BF16)" else "" });
+    const ctx = ctxChoice(ram_gib);
+    const fixed = [_]usize{ 32768, 131072, 262144, 1048576 };
+    var opts: [5]usize = undefined;
+    var n_opts: usize = 0;
+    if (ctx.fit) |f| { // a small box: the RAM budget's fit first, saved as 0 (it follows --ram)
+        try out.print("    [1] {d:>7} tokens  what the {d:.0} GB RAM budget holds (follows --ram; recommended)\n", .{ f, ctx.budget_gib });
+        opts[0] = 0;
+        n_opts = 1;
     }
-    try out.print("Choose [1-4] (Enter = {d}): ", .{best + 1});
+    for (fixed) |n| {
+        const gib = @as(f64, @floatFromInt(n * kv_bytes_per_token)) / (1 << 30);
+        const over = if (ctx.fit) |f| n > f else gib > ctx.spare;
+        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB at full length{s}\n", .{ n_opts + 1, n, gib, if (!over) "" else if (ctx.fit != null) "  (more than the RAM budget holds: refused or cut past it)" else "  (more than this machine can spare in BF16)" });
+        opts[n_opts] = n;
+        n_opts += 1;
+    }
+    // the default: the budget's fit on a small box (a 1M cap there refused agents' prompts
+    // at ~22K tokens), else the cap (a long conversation fails cleanly, never swaps)
+    const best: usize = if (ctx.fit != null) 0 else n_opts - 1;
+    try out.print("Choose [1-{d}] (Enter = {d}): ", .{ n_opts, best + 1 });
     try out.flush();
     var cb: [8]u8 = undefined;
     const c = ask.line(&cb);
-    const pick = if (c.len == 1 and c[0] >= '1' and c[0] <= '4') c[0] - '1' else best;
+    const pick = if (c.len == 1 and c[0] >= '1' and c[0] < '1' + n_opts) c[0] - '1' else best;
 
     // coding agents
     try out.print("\n{s}Coding agents{s} {s}(each runs against `zn serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
@@ -270,6 +282,26 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     }
     try out.flush();
     return opts[pick];
+}
+
+/// What setup offers for the context: on a box that takes automatic lite, the RAM budget's
+/// fit (serve's default there: kv_room.budgetFit); else the RAM spare beside the experts.
+const CtxChoice = struct { fit: ?usize = null, budget_gib: f64 = 0, spare: f64 = 0 };
+
+fn ctxChoice(ram_gib: f64) CtxChoice {
+    const rb = @import("../engine/ram_budget.zig");
+    const z = @import("../engine/placement.zig").qwen4;
+    const spare = @max(0, ram_gib - 13 - 6); // experts in RAM and the rest of the system
+    const n = rb.autoLite(@intFromFloat(@max(0, ram_gib) * (1 << 30))) orelse return .{ .spare = spare };
+    const b = rb.split(z, n, 1 << 20, .{}) catch return .{ .spare = spare };
+    return .{ .fit = rb.fitAt(b, z.conv_tok + z.keys_tok), .budget_gib = @as(f64, @floatFromInt(n)) / (1 << 30) };
+}
+
+test "setup's context: a 16 GB box offers the RAM budget's fit; a big one the spare" {
+    const small = ctxChoice(15.5);
+    try std.testing.expect(small.fit != null and small.fit.? > 32768 and small.fit.? < 131072);
+    const big = ctxChoice(64);
+    try std.testing.expect(big.fit == null and big.spare == 45);
 }
 
 test "runArgv passes arguments as-is and reports the exit status" {

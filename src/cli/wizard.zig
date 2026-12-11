@@ -369,7 +369,8 @@ fn showPlan(io: std.Io, alloc: std.mem.Allocator, cfg: SavedConfig, gpus: []cons
     const mtp_path = try std.fmt.allocPrint(alloc, "{s}/models/mtp.safetensors", .{data_dir});
     const mtp = if (std.Io.Dir.cwd().statFile(io, mtp_path, .{})) |_| true else |_| false;
     try out.writeAll("\n\x1b[36mPlan\x1b[0m \x1b[2m(VRAM and RAM free now; `zn plan` shows it again)\x1b[0m\n  ");
-    try plan.dry(io, alloc, .{ .ctx = cfg.ctx, .sessions = 3, .mtp = mtp }, vram, null, false, out);
+    // ctx 0: what the RAM budget holds (serve's default on a small box), at most 1M
+    try plan.dry(io, alloc, .{ .ctx = if (cfg.ctx > 0) cfg.ctx else 1 << 20, .sessions = 3, .mtp = mtp }, vram, null, false, out);
 }
 
 test {
