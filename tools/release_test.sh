@@ -67,16 +67,23 @@ if grep -q 'if \[ -z "\$EXPECTED_SHA" \]; then.*die' install.sh; then ok "instal
 if grep -q 'if (-not \$sum)' install.ps1; then ok "install.ps1 throws on a missing Zig checksum"; else bad "install.ps1 does not fail closed on missing Zig checksum"; fi
 
 # --- 3: .bak / zinc symlink must not clobber a user file without asking.
-# install.sh: an existing zn.bak / zinc is left alone unless it is our own backup/link.
-if grep -q 'zn\.bak exists and is not ours: leaving zn and zn\.bak untouched' install.sh; then ok "install.sh guards a foreign zn.bak"; else bad "install.sh lacks the zn.bak guard"; fi
 if grep -q 'zinc exists and is not our symlink to zn: leaving it alone' install.sh; then ok "install.sh guards a foreign zinc symlink target"; else bad "install.sh lacks the zinc guard"; fi
-# behaviour: the guard predicate in isolation (foreign zn.bak counts, our own does not)
-(
-  set -eu
-  d="$tmp/guard"; mkdir -p "$d/bin"; echo mine > "$d/bin/zn"; echo user > "$d/bin/zn.bak"
-  # foreign: zn.bak content differs from what we would back up... predicate = exists && ! cmp -s zn zn.bak && zn.bak not from a previous zn install (heuristic mirrored in install.sh: symlink/foreign check)
-  [ -e "$d/bin/zn.bak" ] && ! cmp -s "$d/bin/zn" "$d/bin/zn.bak"
-) && ok "guard fixture: a differing pre-existing zn.bak is detected" || bad "guard fixture failed"
+# install.sh's own backup_zn: an upgrade replaces the older backup (zn.bak from the
+# release before differs from zn: that must not stop the install); a zn.bak link or
+# directory stops it with both untouched (cp would write through the link)
+bak_case() { # <dir> -> runs backup_zn with ZINC_BIN_DIR=<dir>/bin in a subshell
+  ( die() { echo "zn: $*" >&2; exit 1; }; ZINC_BIN_DIR="$1/bin"
+    eval "$(sed -n '/^backup_zn() {/,/^}/p' install.sh)"; backup_zn ) >/dev/null 2>&1
+}
+d="$tmp/up"; mkdir -p "$d/bin"; echo v1.0.1 > "$d/bin/zn"; echo v1.0.0 > "$d/bin/zn.bak"
+if bak_case "$d" && [ "$(cat "$d/bin/zn.bak")" = v1.0.1 ]; then ok "backup_zn: an upgrade replaces the previous backup"; else bad "backup_zn: an upgrade over an older zn.bak fails"; fi
+d="$tmp/fresh"; mkdir -p "$d/bin"
+if bak_case "$d" && [ ! -e "$d/bin/zn.bak" ]; then ok "backup_zn: nothing to back up on a fresh install"; else bad "backup_zn: fresh install"; fi
+d="$tmp/link"; mkdir -p "$d/bin"; echo v1 > "$d/bin/zn"; echo precious > "$d/target"; ln -s "$d/target" "$d/bin/zn.bak"
+if ! bak_case "$d" && [ "$(cat "$d/target")" = precious ] && [ -L "$d/bin/zn.bak" ]; then ok "backup_zn: a zn.bak link stops the install, its target untouched"; else bad "backup_zn wrote through a zn.bak link"; fi
+d="$tmp/dir"; mkdir -p "$d/bin/zn.bak"; echo v1 > "$d/bin/zn"
+if ! bak_case "$d" && [ -d "$d/bin/zn.bak" ]; then ok "backup_zn: a zn.bak directory stops the install"; else bad "backup_zn: zn.bak directory"; fi
+if grep -q 'ReparsePoint' install.ps1 && grep -q 'ZnRun.BackedUp' install.ps1 && ! grep -q 'Get-FileHash $Zn' install.ps1; then ok "install.ps1: one backup a run, only links/folders refused"; else bad "install.ps1 Backup-Zn still refuses an older backup"; fi
 
 # --- 3: token-bearing remote URL must be reset after fetch in every workflow checkout
 for wf in .github/workflows/release.yml .github/workflows/ci.yml; do

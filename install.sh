@@ -122,15 +122,15 @@ resolve_release_tag() {
   [ -n "$RELEASE_TAG" ]
 }
 
-# Back up an existing zn to zn.bak before replacing it, without clobbering a
-# zn.bak that is not already a copy of the current zn (a user file of that name
-# from an earlier install or by hand): that case stops and says so instead.
+# Back up an existing zn to zn.bak before replacing it. A zn.bak that is a regular
+# file is an earlier run's backup (of any older zn: every upgrade leaves one) and is
+# replaced. A link or a directory of that name was never made here (cp would write
+# through a link to its target): that stops the install, both left untouched.
 backup_zn() {
   local dest="$ZINC_BIN_DIR/zn" bak="$ZINC_BIN_DIR/zn.bak"
   [ -e "$dest" ] || [ -L "$dest" ] || return 0
-  if [ -e "$bak" ] || [ -L "$bak" ]; then
-    if cmp -s "$dest" "$bak" 2>/dev/null; then return 0; fi # already our backup of this zn
-    die "zn.bak exists and is not ours: leaving zn and zn.bak untouched; move $bak aside and re-run"
+  if [ -L "$bak" ] || { [ -e "$bak" ] && [ ! -f "$bak" ]; }; then
+    die "zn.bak is not a file this installer made (a link or a directory): leaving zn and zn.bak untouched; move $bak aside and re-run"
   fi
   cp -f "$dest" "$bak" || die "cannot back up existing $dest to zn.bak"
 }

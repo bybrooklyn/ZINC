@@ -42,14 +42,21 @@ function Get-ReleaseTag {
     return $null
 }
 
-# Back up an existing zn.exe to zn.exe.bak, without clobbering a .bak that is not
-# already a copy of the current zn.exe (a user file or an older backup): stop.
+# Back up an existing zn.exe to zn.exe.bak, once a run (the avx512 install after v3
+# keeps the first backup). A .bak that is a regular file is an earlier run's backup (of
+# any older zn.exe: every upgrade leaves one) and is replaced; a link or a folder of that
+# name was never made here: stop, both left untouched.
+$ZnRun = @{ BackedUp = $false }
 function Backup-Zn {
+    if ($ZnRun.BackedUp) { return }
+    $ZnRun.BackedUp = $true
     if (-not (Test-Path $Zn)) { return }
     $bak = "$Zn.bak"
     if (Test-Path $bak) {
-        if ((Get-FileHash $Zn -Algorithm SHA256).Hash -eq (Get-FileHash $bak -Algorithm SHA256).Hash) { return }
-        throw "zn: zn.exe.bak exists and is not ours: leaving zn.exe and zn.exe.bak untouched; move it aside and re-run"
+        $item = Get-Item -Force $bak
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "zn: zn.exe.bak is not a file this installer made (a link or a folder): leaving zn.exe and zn.exe.bak untouched; move it aside and re-run"
+        }
     }
     Copy-Item $Zn $bak -Force
 }
