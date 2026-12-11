@@ -14,7 +14,7 @@ const os = @import("../sys/os.zig");
 pub const Tiers = struct {
     layers: []const bpx.Layer,
     counts: []std.atomic.Value(u32), // [layer * experts + e], routed uses since the last decay
-    hot: []bool, // resident (anonymous)
+    hot: []bool, // resident (anonymous); written under mu, read unlocked: atomic bytes
     expert_bytes: []u64, // page-interior bytes a move covers, per expert
     resident: std.atomic.Value(u64) = .init(0),
     budget: std.atomic.Value(u64),
@@ -94,7 +94,7 @@ pub const Tiers = struct {
         const ne = t.layers[0].gu.len;
         for (sel) |e| if (e < ne) {
             _ = t.counts[li * ne + e].fetchAdd(1, .monotonic);
-            if (t.willneed and !t.hot[li * ne + e]) willNeed(t.layers[li], e);
+            if (t.willneed and !@atomicLoad(bool, &t.hot[li * ne + e], .monotonic)) willNeed(t.layers[li], e);
         };
     }
 
@@ -123,7 +123,7 @@ pub const Tiers = struct {
         const lo, const hi = interior(t.span);
         const ok = if (hot) warm.swapIn(t.span) else hi <= lo or unmove(lo, hi - lo);
         if (!ok) return;
-        @memset(t.hot, hot);
+        for (t.hot) |*h| @atomicStore(bool, h, hot, .monotonic);
         t.resident.store(if (hot) t.total else 0, .release);
         if (hot) t.moves += 1 else t.drops += 1;
     }
@@ -218,7 +218,7 @@ pub const Tiers = struct {
             if (hi > lo) ok = ok and (if (hot) warm.moveChunk(lo, hi - lo) else unmove(lo, hi - lo));
         }
         if (!ok) return false;
-        t.hot[i] = hot;
+        @atomicStore(bool, &t.hot[i], hot, .monotonic);
         if (i < t.moved_at.len) t.moved_at[i] = t.counts[i].load(.monotonic);
         if (hot) {
             _ = t.resident.fetchAdd(t.expert_bytes[i], .acq_rel);
