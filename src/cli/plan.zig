@@ -168,7 +168,8 @@ fn usage(out: *std.Io.Writer) !u8 {
 }
 
 fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
-    try out.print("zn plan: unknown flag '{s}'\n", .{flag});
+    // the flag name is user text: never let it into a telemetry ring
+    try @import("telemetry.zig").unmirroredPrint(out, "zn plan: unknown flag '{s}'\n", .{flag});
     try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
     try out.flush();
     return 2;

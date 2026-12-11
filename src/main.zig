@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !u8 {
             const args = init.minimal.args.toSlice(init.arena.allocator()) catch break :blk "zn";
             break :blk if (args.len > 1) args[1] else "zn";
         };
-        zinc.telemetry.captureError(init.io, init.arena.allocator(), home, cmd, e);
+        zinc.telemetry.captureError(init.io, init.arena.allocator(), home, zinc.telemetry.safeCommand(cmd), e);
         return e;
     };
 }
@@ -43,10 +43,15 @@ fn run(init: std.process.Init) !u8 {
     var tee_buf: [512]u8 = undefined;
     var tee = zinc.telemetry.Tee.init(&err_w.interface, &tee_buf);
     const stderr = &tee.w;
+    // output that can carry user text (a rejected flag/command, a model path, a
+    // server's error text) goes through this instead: same fd, never ring-fed
+    var unmirrored_buf: [512]u8 = undefined;
+    var unmirrored = zinc.telemetry.Unmirrored.init(&err_w.interface, &unmirrored_buf);
+    const raw_stderr = &unmirrored.w;
 
     const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     // telemetry: remember home + command for the panic handler; start the sender when on
-    zinc.telemetry.initFor(io, arena, home, if (args.len > 1) args[1] else "zn");
+    zinc.telemetry.initFor(io, arena, home, zinc.telemetry.safeCommand(if (args.len > 1) args[1] else "zn"));
     // `zn telemetry ...` (on/off/status/preview; never sends except via the outbox drain)
     if (args.len > 1 and std.mem.eql(u8, args[1], "telemetry")) return zinc.telemetry.run(io, init.gpa, home, args[2..], stdout);
     if (args.len < 2) {
@@ -96,8 +101,8 @@ fn run(init: std.process.Init) !u8 {
     }
     // serve/chat: re-run in a memory-floored user scope when that keeps the experts best
     if (rb.effective() == null) zinc.scope.maybe(io, arena, init.environ_map, args, zinc.engine.placement.qwen4.experts_file);
-    if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, rest, stdout, stderr);
-    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, if (rb.effective() != null) try withLocal(arena, rest) else rest, stdout, stderr);
+    if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, rest, stdout, raw_stderr);
+    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, if (rb.effective() != null) try withLocal(arena, rest) else rest, stdout, raw_stderr);
 
     if (std.mem.eql(u8, cmd, "setup") or std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
         if (try zinc.wizard.badSetupArg(cmd, args[2..], stdout)) |c| return c;
@@ -136,9 +141,9 @@ fn run(init: std.process.Init) !u8 {
         var bench = true;
         for (args[2..]) |a| {
             if (std.mem.eql(u8, a, "--json")) json = true else if (std.mem.eql(u8, a, "--no-bench")) bench = false else {
-                try stderr.print("zn preflight: unknown flag '{s}'\n", .{a});
-                try stderr.print("usage: zn preflight [--json] [--no-bench]\n", .{});
-                try stderr.flush();
+                try raw_stderr.print("zn preflight: unknown flag '{s}'\n", .{a});
+                try raw_stderr.print("usage: zn preflight [--json] [--no-bench]\n", .{});
+                try raw_stderr.flush();
                 return @backingInt(zinc.config.ExitCode.usage);
             }
         }
@@ -172,8 +177,8 @@ fn run(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, args[i], "--run")) {
                 run_now = true;
             } else if (std.mem.startsWith(u8, args[i], "-")) {
-                try stderr.print("zn pull: unknown flag '{s}'\nusage: zn pull [--repo ID] [--out DIR] [--run]\n", .{args[i]});
-                try stderr.flush();
+                try raw_stderr.print("zn pull: unknown flag '{s}'\nusage: zn pull [--repo ID] [--out DIR] [--run]\n", .{args[i]});
+                try raw_stderr.flush();
                 return @backingInt(zinc.config.ExitCode.usage);
             }
         }
@@ -225,8 +230,8 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "compile")) return zinc.compile_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "tokenize")) return zinc.tokenize_cmd.run(io, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "ple-extract")) return zinc.ple_extract_cmd.run(io, init.gpa, arena, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "mtp-accept")) return zinc.mtp_accept_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
-    if (std.mem.eql(u8, cmd, "draft-dump")) return zinc.draft_dump_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
+    if (std.mem.eql(u8, cmd, "mtp-accept")) return zinc.mtp_accept_cmd.run(io, init.gpa, arena, args[2..], stdout, raw_stderr);
+    if (std.mem.eql(u8, cmd, "draft-dump")) return zinc.draft_dump_cmd.run(io, init.gpa, arena, args[2..], stdout, raw_stderr);
     if (std.mem.eql(u8, cmd, "mtp-tune")) return zinc.mtp_tune_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "tune")) return zinc.ktune_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "qch-train")) return zinc.qch_train_cmd.run(io, init.gpa, arena, args[2..], stdout);
@@ -238,13 +243,13 @@ fn run(init: std.process.Init) !u8 {
             return @backingInt(zinc.config.ExitCode.usage);
         }
         if (std.mem.startsWith(u8, args[2], "-")) {
-            try stderr.print("zn inspect: unknown flag '{s}'\nusage: zn inspect <pack.qpk>\n", .{args[2]});
-            try stderr.flush();
+            try raw_stderr.print("zn inspect: unknown flag '{s}'\nusage: zn inspect <pack.qpk>\n", .{args[2]});
+            try raw_stderr.flush();
             return @backingInt(zinc.config.ExitCode.usage);
         }
         zinc.qpk.inspect(io, arena, stdout, args[2]) catch |err| {
-            try stderr.print("zn: invalid pack '{s}' ({s})\n", .{ args[2], @errorName(err) });
-            try stderr.flush();
+            try raw_stderr.print("zn: invalid pack '{s}' ({s})\n", .{ args[2], @errorName(err) });
+            try raw_stderr.flush();
             return @backingInt(zinc.config.ExitCode.pack_invalid);
         };
         return 0;
@@ -318,8 +323,8 @@ fn run(init: std.process.Init) !u8 {
         return 0;
     }
 
-    try stderr.print("zn: unknown command '{s}'\n", .{cmd});
-    try stderr.flush();
+    try raw_stderr.print("zn: unknown command '{s}'\n", .{cmd});
+    try raw_stderr.flush();
     return @backingInt(zinc.config.ExitCode.usage);
 }
 

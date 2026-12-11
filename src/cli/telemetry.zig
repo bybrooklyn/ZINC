@@ -9,7 +9,26 @@ const config = @import("../config.zig");
 const wizard = @import("wizard.zig");
 const os = @import("../sys/os.zig");
 
-pub const default_url = "https://telemetry.zinc.example/v1/report";
+pub const default_url = "https://zinc-stats.bybrooklyn.dev/v1/report";
+/// argv[1] values a report may carry verbatim: zn's real subcommands (mirrors the
+/// dispatch in main.zig — keep in step; anything else is reported as "other").
+pub const known_commands = [_][]const u8{
+    "--help",   "--version", "-V",          "-h",           "alloc",   "bench",       "calib",      "calib-gen",     "chat",
+    "claude",   "codex",     "compile",     "devices",      "doctor",  "draft-dump",  "eval",       "expert-ladder", "gate",
+    "gen",      "help",      "hermes",      "inspect",      "kld",     "metal-check", "mtp-accept", "mtp-tune",      "opencode",
+    "pack",     "pause",     "perf",        "pi",           "plan",    "ple-extract", "preflight",  "pull",          "qch-train",
+    "quant",    "resume",    "sensitivity", "serve",        "service", "setup",       "status",     "stop",          "telemetry",
+    "tokenize", "tune",      "version",     "vision-check", "wizard",  "zir",
+    // synthetic (previewBody's sample; never a real argv[1])
+            "preview",
+};
+
+/// The only command name a report may carry: a known subcommand, else "other"
+/// (argv[1] is user text when it is not a subcommand: a prompt, a path, a flag value).
+pub fn safeCommand(command: []const u8) []const u8 {
+    for (known_commands) |k| if (std.mem.eql(u8, command, k)) return k;
+    return "other";
+}
 pub const schema_version = 1;
 pub const max_report = 64 << 10;
 pub const max_outbox = 20;
@@ -51,10 +70,31 @@ fn configPresent(io: std.Io, home: []const u8) bool {
     return true;
 }
 
+/// A report URL is usable only over https:, or plain http: to loopback (the mock
+/// tests); anything else (http to a host, other schemes, userinfo, no host) is refused.
+pub fn urlAllowed(u: []const u8) bool {
+    const uri = std.Uri.parse(u) catch return false;
+    if (uri.user != null or uri.password != null) return false;
+    const hostc = uri.host orelse return false;
+    var hb: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = hostc.toRaw(&hb) catch return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return host.len > 0;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    return std.mem.eql(u8, host, "127.0.0.1") or std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "[::1]") or std.mem.eql(u8, host, "::1");
+}
+
 /// ZINC_TELEMETRY_URL: the endpoint override (the test mock, or the owner's server).
 pub fn endpoint() []const u8 {
     const u = env("ZINC_TELEMETRY_URL") orelse return default_url;
-    return if (u.len > 0) u else default_url;
+    if (u.len == 0) return default_url;
+    return if (urlAllowed(u)) u else default_url;
+}
+
+/// True when an override was set but refused (status says so).
+pub fn endpointRefused() bool {
+    const u = env("ZINC_TELEMETRY_URL") orelse return false;
+    return u.len > 0 and !urlAllowed(u);
 }
 
 pub fn homeOf() []const u8 {
@@ -213,11 +253,72 @@ pub const Tee = struct {
     }
 };
 
+/// A Writer that forwards to `next` WITHOUT feeding the ring: for output that can
+/// carry user content (a rejected flag/command name, a model path, a server's error
+/// text). Callers keep their own buffer, like Tee's.
+pub const Unmirrored = struct {
+    w: std.Io.Writer,
+    next: *std.Io.Writer,
+
+    fn drain(uw: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Unmirrored = @fieldParentPtr("w", uw);
+        // Forward in order, like Tee — but hold the ring off while doing it.
+        // `self.next` is the fd-level writer in main (err_w), never the Tee, so
+        // nothing here feeds the ring. Go through `next`'s public write API, not
+        // its vtable directly: a fixed/allocating target buffers via writeAll and
+        // panics on a raw vtable drain (see Tee's drainNext, which is only safe
+        // because main's err_w drains like a file).
+        if (uw.end > 0) {
+            try self.next.writeAll(uw.buffered());
+            _ = uw.consumeAll();
+        }
+        var total: usize = 0;
+        for (data) |d| {
+            try self.next.writeAll(d);
+            total += d.len;
+        }
+        if (splat > 1 and data.len > 0) for (0..splat - 1) |_| {
+            try self.next.writeAll(data[data.len - 1]);
+            total += data[data.len - 1].len;
+        };
+        return total;
+    }
+
+    fn flush(uw: *std.Io.Writer) std.Io.Writer.Error!void {
+        const self: *Unmirrored = @fieldParentPtr("w", uw);
+        if (uw.end > 0) {
+            try self.next.writeAll(uw.buffered());
+            _ = uw.consumeAll();
+        }
+        try self.next.flush();
+    }
+
+    pub fn init(target: *std.Io.Writer, buffer: []u8) Unmirrored {
+        return .{ .w = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = buffer }, .next = target };
+    }
+};
+
+/// `out` with the ring bypassed (wraps a target already chained into the Tee).
+pub fn unmirrored(out: *std.Io.Writer, buffer: []u8) Unmirrored {
+    return Unmirrored.init(out, buffer);
+}
+
 // ---- scrubbing ----
 
 const secret = "<redacted>";
 const home_mark = "~";
 const user_mark = "<user>";
+const host_mark = "<host>";
+
+/// The machine's host name (what `listening on <name>` lines and similar can carry),
+/// or "" when unknown. Never sent as-is: scrub() replaces it with <host>.
+pub fn hostName(buf: []u8) []const u8 {
+    if (comptime builtin.os.tag == .windows) return ""; // win_c has no gethostname
+    if (buf.len == 0) return "";
+    const rc = libc.gethostname(buf.ptr, buf.len);
+    if (rc != 0) return "";
+    return std.mem.sliceTo(buf, 0);
+}
 
 fn isWord(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
@@ -231,7 +332,19 @@ fn isB64(c: u8) bool {
     return isWord(c) or c == '+' or c == '/' or c == '=';
 }
 
-/// One output segment: appended to `out` unless it is a secret being dropped.
+/// Writes `line` to `out` through a fresh Unmirrored writer (for a one-line
+/// diagnostic that echoes user text: a model path, a server's error text).
+pub fn unmirroredPrint(out: *std.Io.Writer, comptime fmt: []const u8, args: anytype) !void {
+    var ub: [256]u8 = undefined;
+    var un = Unmirrored.init(out, &ub);
+    try un.w.print(fmt, args);
+    try un.w.flush();
+}
+pub fn unmirroredWriter(out: *std.Io.Writer, buffer: []u8) Unmirrored {
+    return Unmirrored.init(out, buffer);
+}
+
+/// A fresh unmirrored writer over `out` (own buffer, stored in `self`).
 fn emit(out: *std.ArrayList(u8), a: std.mem.Allocator, bytes: []const u8) !void {
     try out.appendSlice(a, bytes);
 }
@@ -248,10 +361,14 @@ fn longRun(s: []const u8, i: usize, pred: fn (u8) bool) usize {
 }
 
 /// Scrub one text the way every report is scrubbed (pure; tests drive it directly).
-/// `home` and `data` (absolute) become `~`; the user name becomes `<user>`; any other
-/// absolute path keeps only its file name; e-mails, IPs, credentialed URLs and
-/// token-looking runs (hf_..., sk-..., long hex/base64) are replaced.
+/// `home` and `data` (absolute) become `~`; the user name becomes `<user>`; the host
+/// name becomes `<host>`; any other absolute path keeps only its file name; e-mails, IPs,
+/// credentialed URLs and token-looking runs (hf_..., sk-..., long hex/base64) are replaced.
 pub fn scrub(alloc: std.mem.Allocator, text: []const u8, home: []const u8, user: []const u8, data: []const u8) ![]u8 {
+    return scrubHost(alloc, text, home, user, data, "");
+}
+
+pub fn scrubHost(alloc: std.mem.Allocator, text: []const u8, home: []const u8, user: []const u8, data: []const u8, host: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var i: usize = 0;
@@ -374,13 +491,25 @@ pub fn scrub(alloc: std.mem.Allocator, text: []const u8, home: []const u8, user:
                 continue;
             }
         }
-        // the user name as a word (not inside longer log words)
+        // the user name as a word (not inside longer log words) — and the host name
+        // the same way (`listening on <host>:8080`, `host:port` lines): both are the
+        // machine's own names, never diagnostic facts a report needs.
         if (user.len >= 2 and std.mem.startsWith(u8, text[i..], user) and
             (i == 0 or !isWord(text[i - 1])) and
             (i + user.len >= text.len or !isWord(text[i + user.len])))
         {
             i += user.len;
             try emit(&out, alloc, user_mark);
+            continue;
+        }
+        if (host.len >= 2 and std.mem.startsWith(u8, text[i..], host) and
+            (i == 0 or !isWord(text[i - 1])) and
+            (i + host.len >= text.len or text[i + host.len] == ':' or !isWord(text[i + host.len]) or text[i + host.len] == '.'))
+        {
+            // `mybox:8080` and `mybox.local`: the name (and a `.local` tail) go whole
+            i += host.len;
+            if (i < text.len and text[i] == '.' and std.mem.startsWith(u8, text[i..], ".local")) i += ".local".len;
+            try emit(&out, alloc, host_mark);
             continue;
         }
         // long hex runs (a bare address or fingerprint), only when not part of a word
@@ -423,8 +552,10 @@ fn userName() []const u8 {
 
 pub const Report = struct {
     kind: []const u8, // "error" | "panic"
-    command: []const u8,
+    command: []const u8, // filtered by safeCommand in buildReport
     error_name: []const u8,
+    /// No free text: buildReport sends the error name here too (a panic message can
+    /// carry a path or a prompt; the error name cannot). Kept for the wire shape.
     message: []const u8,
     stack: []const []const u8,
     log_lines: []const u8, // already scrubbed
@@ -444,6 +575,8 @@ fn jsonStr(w: *std.Io.Writer, v: []const u8) !void {
 }
 
 /// The exact bytes POSTed (and printed by `zn telemetry preview`).
+/// Free text never leaves here: `command` is filtered to known_commands (else
+/// "other") and `message` is replaced by the error name.
 pub fn buildReport(a: std.mem.Allocator, r: Report) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
@@ -453,11 +586,11 @@ pub fn buildReport(a: std.mem.Allocator, r: Report) ![]u8 {
     try w.writeAll(",\"kind\":");
     try jsonStr(w, r.kind);
     try w.writeAll(",\"command\":");
-    try jsonStr(w, r.command);
+    try jsonStr(w, safeCommand(r.command));
     try w.writeAll(",\"error\":");
     try jsonStr(w, r.error_name);
     try w.writeAll(",\"message\":");
-    try jsonStr(w, r.message);
+    try jsonStr(w, r.error_name);
     try w.writeAll(",\"zn_version\":");
     try jsonStr(w, r.zn_version);
     try w.writeAll(",\"zn_commit\":");
@@ -673,18 +806,18 @@ pub fn capture(io: std.Io, a: std.mem.Allocator, home: []const u8, kind: []const
     defer a.free(raw_log);
     const id = installId(io, a, home) catch return null;
     defer a.free(id);
-    const scrubbed = scrub(a, raw_log, home, userName(), data) catch return null;
+    // scrub the log (home, user, host name); `message` never ships — buildReport
+    // sends the error name in its place, so nothing free-text is scrubbed/sent here
+    var hostb: [256]u8 = undefined;
+    const scrubbed = scrubHost(a, raw_log, home, userName(), data, hostName(&hostb)) catch return null;
     defer a.free(scrubbed);
-    // scrub the message too (a panic message can carry a path)
-    const clean_msg = scrub(a, message, home, userName(), data) catch return null;
-    defer a.free(clean_msg);
     const hw = hwProbe(io);
     const at_ns = os.realNs();
     const body = buildReport(a, .{
         .kind = kind,
         .command = command,
         .error_name = error_name,
-        .message = clean_msg,
+        .message = message, // dropped by buildReport (error name ships instead)
         .stack = stack,
         .log_lines = scrubbed,
         .install_id = id,
@@ -704,7 +837,7 @@ pub fn capture(io: std.Io, a: std.mem.Allocator, home: []const u8, kind: []const
             .kind = kind,
             .command = command,
             .error_name = error_name,
-            .message = clean_msg,
+            .message = message, // dropped by buildReport (error name ships instead)
             .stack = stack,
             .log_lines = scrubbed[0..scrubbed.len -| (body.len - max_report + 64)],
             .install_id = id,
@@ -877,38 +1010,80 @@ const Watchdog = struct {
     }
 };
 
-/// One POST with a 5 s deadline (std has no connect/read timeout: the mcp_http watchdog pattern).
+/// One POST with a 5 s deadline, over ONE socket we open ourselves: the watchdog
+/// can then shut down that fd while connect, the TLS handshake, or the read is
+/// blocked (std.http.Client's own connect+handshake happens inside `request`,
+/// before any socket is visible to us — a watchdog started there cannot help).
+/// Plain http writes the request by hand; https wraps the same socket in
+/// std.crypto.tls.Client (system CA bundle, host verified) and writes through it.
 pub fn postReport(io: std.Io, a: std.mem.Allocator, url: []const u8, body: []const u8) !u16 {
     const deadline = nowMs() + send_timeout_ms;
-    try reachDeadline(io, url, deadline);
-    var client: std.http.Client = .{ .allocator = a, .io = io };
-    defer client.deinit();
-    var req = try client.request(.POST, try std.Uri.parse(url), .{
-        .keep_alive = false,
-        .redirect_behavior = .unhandled,
-        .headers = .{ .accept_encoding = .omit, .content_type = .{ .override = "application/json" } },
-    });
-    defer req.deinit();
-    const dog_fd = @import("../sys/pc.zig").fdOf(req.connection.?.stream_reader.stream.socket.handle);
+    const uri = try std.Uri.parse(url);
+    var hb: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = try std.Io.net.HostName.fromUri(uri, &hb);
+    const is_tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    if (!is_tls and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.UnsupportedProtocol;
+    const port = uri.port orelse @as(u16, if (is_tls) 443 else 80);
+    try reachDeadline(io, host, port, deadline);
+    var raw = try host.connect(io, port, .{ .mode = .stream });
+    // watchdog first, on THE socket (see above); joined before the socket closes
+    const dog_fd = @import("../sys/pc.zig").fdOf(raw.socket.handle);
     var dog: Watchdog = .{ .fd = dog_fd, .deadline = deadline };
     const th = try std.Thread.spawn(.{}, Watchdog.run, .{&dog});
     defer {
         dog.done.store(true, .release);
         th.join();
+        raw.close(io);
     }
-    const owned = try a.dupe(u8, body);
-    defer a.free(owned);
-    try req.sendBodyComplete(owned);
-    var resp = try req.receiveHead(&.{});
-    const status: u16 = @backingInt(resp.head.status);
-    // drain a little so the dog has something bounded to wait for
-    var buf: [4096]u8 = undefined;
-    const r = resp.reader(&buf);
-    while (true) {
-        const n = r.readSliceShort(&buf) catch break;
-        if (n == 0) break;
+    var wbuf: [8192]u8 = undefined;
+    // the TLS client asserts the underlying input reader's buffer is at least
+    // min_buffer_len; the plain path needs far less
+    var rbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var sw = raw.writer(io, &wbuf);
+    var sr = raw.reader(io, &rbuf);
+    // the request head (Host carries the port only when the URL named one)
+    var headbuf: [1024]u8 = undefined;
+    const path = blk: {
+        var pb: [512]u8 = undefined;
+        const p = uri.path.toRaw(&pb) catch break :blk "/";
+        break :blk if (p.len == 0) "/" else p;
+    };
+    const head = try std.fmt.bufPrint(&headbuf, "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ path, host.bytes, body.len });
+    if (is_tls) {
+        var bundle: std.crypto.Certificate.Bundle = .empty;
+        var lock: std.Io.RwLock = .init;
+        var ent: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+        io.random(&ent);
+        var tlsrb: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+        var tlswb: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+        var tls: std.crypto.tls.Client = try std.crypto.tls.Client.init(&sr.interface, &sw.interface, .{
+            .host = .{ .explicit = host.bytes },
+            .ca = .{ .bundle = .{ .gpa = a, .io = io, .lock = &lock, .bundle = &bundle } },
+            .read_buffer = &tlsrb,
+            .write_buffer = &tlswb,
+            .entropy = &ent,
+            .realtime_now = std.Io.Timestamp.now(io, .real),
+            .allow_truncation_attacks = true,
+        });
+        try tls.writer.writeAll(head);
+        try tls.writer.writeAll(body);
+        try tls.writer.flush();
+        return statusLine(&tls.reader);
     }
-    return status;
+    try sw.interface.writeAll(head);
+    try sw.interface.writeAll(body);
+    try sw.interface.flush();
+    return statusLine(&sr.interface);
+}
+
+/// The status code from an HTTP response's first line ("HTTP/1.1 200 OK").
+fn statusLine(r: *std.Io.Reader) !u16 {
+    var line: [256]u8 = undefined;
+    const got = try r.readSliceShort(&line);
+    var it = std.mem.tokenizeScalar(u8, line[0..got], ' ');
+    _ = it.next();
+    const code_s = it.next() orelse return error.BadResponse;
+    return std.fmt.parseInt(u16, code_s, 10) catch return error.BadResponse;
 }
 
 fn nowMs() i64 {
@@ -916,13 +1091,8 @@ fn nowMs() i64 {
     return @intCast(t / std.time.ns_per_ms);
 }
 
-fn reachDeadline(io: std.Io, url: []const u8, deadline: i64) !void {
+fn reachDeadline(io: std.Io, host: std.Io.net.HostName, port: u16, deadline: i64) !void {
     const Probe = union(enum) { conn: anyerror!void, tick: anyerror!void };
-    const uri = try std.Uri.parse(url);
-    var hb: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try std.Io.net.HostName.fromUri(uri, &hb);
-    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
-    const port = uri.port orelse @as(u16, if (tls) 443 else 80);
     const left = deadline - nowMs();
     if (left <= 0) return error.Timeout;
     var buf: [2]Probe = undefined;
@@ -1049,6 +1219,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, home: []const u8, args: []const []c
         const where = if (!st.present) "no config yet (run `zn setup`)" else if (st.hard_off) "hard off (ZINC_TELEMETRY=0)" else "config";
         try out.print("zn telemetry: {s} ({s})\n", .{ if (st.active()) "on" else "off", where });
         try out.print("  endpoint: {s}\n", .{endpoint()});
+        if (endpointRefused()) try out.print("  note: ZINC_TELEMETRY_URL refused (only https, or http to loopback); using the default\n", .{});
         if (lastSendNs(io, home)) |ns| {
             try out.print("  last send: {d} (unix ns)\n", .{ns});
         } else {
@@ -1119,11 +1290,8 @@ pub fn setupAsk(ask: wizard_setupAsk, out: *std.Io.Writer, home: []const u8, io:
     // already answered (either way): keep it, do not ask again
     if (cfg.telemetry_asked) return cfg.telemetry == .on;
     if (ask.auto) {
-        // --yes takes every default (No here); recorded so the question is asked once
-        var next = cfg;
-        next.telemetry = .off;
-        next.telemetry_asked = true;
-        wizard.saveDeviceConfig(io, home, next) catch {};
+        // --yes takes every default (No here) but records NOTHING: asked stays
+        // false, so the next interactive setup still asks once (and keeps it off)
         return false;
     }
     const ans = try askYesNo(ask, out, "Send anonymous error reports and logs to help fix bugs? (you can see exactly what is sent with `zn telemetry preview`)", false);
@@ -1461,4 +1629,194 @@ test "telemetry: outbox is sent once to a local mock and emptied; off sends noth
     const sent = drainOutbox(io, a, home, url); // off (and a test build): nothing
     try testing.expectEqual(@as(usize, 0), sent);
     try testing.expectEqual(@as(usize, 1), mock.hits); // still exactly one, from the manual post
+}
+
+// ---- privacy fixes (review of 5021ec39): command, URL, ring leaks, --yes ----
+
+test "telemetry: command is a known subcommand or other, never raw argv" {
+    try testing.expectEqualStrings("gen", safeCommand("gen"));
+    try testing.expectEqualStrings("serve", safeCommand("serve"));
+    try testing.expectEqualStrings("--help", safeCommand("--help"));
+    try testing.expectEqualStrings("other", safeCommand("/home/me/secret-model"));
+    try testing.expectEqualStrings("other", safeCommand("some prompt text"));
+    try testing.expectEqualStrings("other", safeCommand("--prompt"));
+    try testing.expectEqualStrings("other", safeCommand(""));
+    try testing.expectEqualStrings("other", safeCommand("zn"));
+    var long: [100]u8 = undefined;
+    @memset(&long, 'x');
+    try testing.expectEqualStrings("other", safeCommand(&long));
+    // and in the built JSON: an odd command never appears, a real one does
+    const a = testing.allocator;
+    const body = try buildReport(a, .{
+        .kind = "error",
+        .command = "/home/me/secret-model",
+        .error_name = "OutOfMemory",
+        .message = "prompt text that must not ship",
+        .stack = &.{},
+        .log_lines = "",
+        .install_id = "id",
+        .os = "linux",
+        .arch = "x86_64",
+        .cpu = "c",
+        .gpu = "none",
+        .ram_bytes = 1,
+        .zn_version = "1",
+        .zn_commit = "x",
+        .at_ns = 1,
+    });
+    defer a.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"command\":\"other\"") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "secret-model") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "must not ship") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"message\":\"OutOfMemory\"") != null);
+    const body2 = try buildReport(a, .{
+        .kind = "error",
+        .command = "gen",
+        .error_name = "OutOfMemory",
+        .message = "x",
+        .stack = &.{},
+        .log_lines = "",
+        .install_id = "id",
+        .os = "linux",
+        .arch = "x86_64",
+        .cpu = "c",
+        .gpu = "none",
+        .ram_bytes = 1,
+        .zn_version = "1",
+        .zn_commit = "x",
+        .at_ns = 1,
+    });
+    defer a.free(body2);
+    try testing.expect(std.mem.indexOf(u8, body2, "\"command\":\"gen\"") != null);
+}
+
+test "telemetry: only https (or loopback http) endpoints are used" {
+    try testing.expectEqualStrings("https://zinc-stats.bybrooklyn.dev/v1/report", default_url);
+    try testing.expect(urlAllowed("https://zinc-stats.bybrooklyn.dev/v1/report"));
+    try testing.expect(urlAllowed("https://example.com/x"));
+    try testing.expect(urlAllowed("http://127.0.0.1:9/v1/report"));
+    try testing.expect(urlAllowed("http://localhost:9/"));
+    try testing.expect(urlAllowed("http://[::1]:9/"));
+    try testing.expect(!urlAllowed("http://example.com/v1/report"));
+    try testing.expect(!urlAllowed("http://192.168.1.5/"));
+    try testing.expect(!urlAllowed("ftp://example.com/"));
+    try testing.expect(!urlAllowed("https://user:pw@example.com/"));
+    try testing.expect(!urlAllowed("https://"));
+    try testing.expect(!urlAllowed(""));
+    try testing.expect(!urlAllowed("not a url"));
+}
+
+test "telemetry: hostname in log text is scrubbed" {
+    const a = testing.allocator;
+    const out = try scrubHost(a, "zn serve: listening on mybox:8080 (host:port)\nmybox.local ok\n", "/home/brook", "brook", "/home/brook/.zinc", "mybox");
+    defer a.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "mybox") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "<host>:8080") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "<host>") != null);
+}
+
+test "telemetry: unmirrored output never reaches the ring" {
+    ringReset();
+    defer ringReset();
+    var sinkb: [512]u8 = undefined;
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    _ = &sinkb;
+    defer sink.deinit();
+    var teeb: [256]u8 = undefined;
+    var tee = Tee.init(&sink.writer, &teeb);
+    var unb: [256]u8 = undefined;
+    // unmirrored writes straight to the fd-level sink, skipping the Tee entirely
+    var un = Unmirrored.init(&sink.writer, &unb);
+    try un.w.print("zn: unknown command '{s}'\n", .{"my secret prompt sentence"});
+    try un.w.flush();
+    // a normal mirrored line does land
+    try tee.w.writeAll("zn: ordinary engine line\n");
+    try tee.w.flush();
+    const text = try ringText(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "secret prompt") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "ordinary engine line") != null);
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "secret prompt") != null); // still printed
+}
+
+test "telemetry: --yes in setup records nothing, asked stays false" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var hb: [512]u8 = undefined;
+    const home = hb[0..try tmp.dir.realPath(io, &hb)];
+    // a config exists but telemetry was never asked
+    var dirb: [640]u8 = undefined;
+    const data = dataDir(io, home, &dirb).?;
+    try std.Io.Dir.cwd().createDirPath(io, data);
+    var cb: [640]u8 = undefined;
+    const cfgp = try std.fmt.bufPrint(&cb, "{s}/config.json", .{data});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfgp, .data = "{\"version\": 2, \"telemetry\": \"off\", \"telemetry_asked\": false}" });
+    var outb: [256]u8 = undefined;
+    var ow: std.Io.Writer = .fixed(&outb);
+    const asked = try setupAsk(.{ .fd = -1, .auto = true }, &ow, home, io, a, false);
+    try testing.expect(!asked);
+    const cfg = wizard.loadDeviceConfig(io, home);
+    try testing.expect(!cfg.telemetry_asked);
+    try testing.expectEqual(wizard.Telemetry.off, cfg.telemetry);
+}
+
+test "telemetry: https to a refused loopback port fails fast, within the deadline" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // a loopback port with nothing listening: connect is refused at once
+    const io = testing.io;
+    const a = testing.allocator;
+    const t0 = nowMs();
+    const r = postReport(io, a, "https://127.0.0.1:1/v1/report", "{}");
+    try testing.expectError(error.ConnectionRefused, r);
+    try testing.expect(nowMs() - t0 < send_timeout_ms);
+}
+
+test "telemetry: a blackholed loopback https address times out inside the deadline, outbox kept" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // 127.0.0.1 with a listening socket that never speaks: the TLS handshake blocks
+    // in `request` until the watchdog's shutdown(fd) lands; the file must survive.
+    const io = testing.io;
+    const a = testing.allocator;
+    var silent: Mock = .{};
+    // bind a socket that accepts and then holds the connection open, saying nothing
+    silent.sock = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    if (silent.sock >= 0) {
+        defer _ = libc.close(silent.sock);
+        var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+        if (libc.bind(silent.sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) >= 0 and libc.listen(silent.sock, 4) >= 0) {
+            var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+            _ = libc.getsockname(silent.sock, @ptrCast(&addr), &len);
+            silent.port = std.mem.bigToNative(u16, addr.port);
+            const held = try std.Thread.spawn(.{}, struct {
+                fn go(m: *Mock) void {
+                    const fd = libc.accept(m.sock, null, null);
+                    if (fd < 0) return;
+                    var ts: libc.timespec = .{ .sec = 8, .nsec = 0 };
+                    _ = libc.nanosleep(&ts, null);
+                    _ = libc.close(fd);
+                }
+            }.go, .{&silent});
+            defer held.join();
+            var urlb: [128]u8 = undefined;
+            const url = try std.fmt.bufPrint(&urlb, "https://127.0.0.1:{d}/v1/report", .{silent.port});
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var hb: [512]u8 = undefined;
+            const home = try telemetryHome(io, a, &tmp, &hb, "{\"version\": 2, \"telemetry\": \"on\", \"telemetry_asked\": true}");
+            var ob: [640]u8 = undefined;
+            const data = dataDir(io, home, &ob).?;
+            const rp = try std.fmt.allocPrint(a, "{s}/telemetry/outbox/r1.json", .{data});
+            defer a.free(rp);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rp, .data = "{}" });
+            const t0 = nowMs();
+            _ = postReport(io, a, url, "{}") catch {};
+            const dt = nowMs() - t0;
+            try testing.expect(dt >= send_timeout_ms - 500 and dt < send_timeout_ms + 4000);
+            // the outbox file is still there (nothing was sent or deleted)
+            try testing.expectEqual(@as(usize, 1), outboxCount(io, a, home));
+        }
+    }
+    _ = silent.port;
 }

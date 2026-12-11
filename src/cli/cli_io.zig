@@ -4,15 +4,22 @@ const std = @import("std");
 const config = @import("../config.zig");
 
 /// `zn <cmd>: unknown flag '<flag>'\n<usage>` (usage as-is, one line or more), exit code.
+/// The flag name is the user's own text: it goes out unmirrored (never into a
+/// telemetry ring), whatever writer the caller passes.
 pub fn badFlag(out: *std.Io.Writer, cmd: []const u8, flag: []const u8, usage: []const u8) !u8 {
-    if (flag.len > 0) try out.print("zn {s}: unknown flag '{s}'\n", .{ cmd, flag });
-    try out.writeAll(usage);
-    try out.flush();
+    // the flag name is user text: never let it into a telemetry ring
+    var ub: [256]u8 = undefined;
+    var un = @import("telemetry.zig").Unmirrored.init(out, &ub);
+    const w = &un.w;
+    if (flag.len > 0) try w.print("zn {s}: unknown flag '{s}'\n", .{ cmd, flag });
+    try w.writeAll(usage);
+    try w.flush();
     return @backingInt(config.ExitCode.usage);
 }
 
 /// The error for a `?Opts` parse that failed: name the first dash arg (the usual
-/// `-n` [value] typo); with none, just the usage. Callers pass one or more lines.
+/// `-n` [value] typo); with none, just the usage (unmirrored: callers pass it as
+/// stderr, and the usage itself carries no user text).
 pub fn badFlagFromArgs(out: *std.Io.Writer, cmd: []const u8, args: []const []const u8, usage: []const u8) !u8 {
     for (args) |a| if (std.mem.startsWith(u8, a, "-") and a.len > 1) return badFlag(out, cmd, a, usage);
     try out.writeAll(usage);
