@@ -190,3 +190,56 @@ test "the experts' outputs are bit-identical with the helpers reading the file u
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ys[0]), std.mem.sliceAsBytes(ys[1]));
     try testing.expect(std.mem.indexOfNone(f32, ys[0], &.{0}) != null); // they computed something
 }
+
+test "GPU trunk prefill with file-mapped experts: the helpers run, the logits are bit for bit the same" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const rt = @import("rot_test.zig");
+    const xpf = @import("xpf.zig");
+    const Gpu = @import("gpu.zig").Gpu;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ck = mz.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try rt.widen(a));
+    var model = try mz.Model.init(gpa, &ck, try rt.wideConfig(a));
+    defer model.deinit();
+    const l = bpx.Layout.forModel(&model);
+    const bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), l.fileBytes());
+    var sink: bpx.MemSink = .{ .bytes = bytes };
+    _ = try bpx.fillRot(gpa, null, &model, null, @import("rot.zig").default_seed, false, &sink, null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "x.q4x", .data = bytes });
+    try bpx.attach(&model, try ck.mapFile(testing.io, try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/x.q4x", .{tmp.sub_path})));
+    _ = try @import("offload.zig").upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const saved = xtier.current;
+    xtier.current = null;
+    defer xtier.current = saved;
+    xpf.Opts.override = .{ .min_tokens = 1000 }; // every routed expert on the CPU
+    defer xpf.Opts.override = null;
+    defer pw.override = null;
+    const toks = [_]u32{ 7, 231, 101, 88, 175, 303, 257, 283, 173, 28, 34, 9, 140, 66 };
+    const pool = try @import("pool.zig").Pool.create(gpa, testing.io, 2); // the helpers start with a pool
+    defer pool.destroy();
+    var outs: [2][]f32 = undefined;
+    for (&outs, [_]bool{ false, true }) |*out, on| {
+        pw.override = on;
+        var g = try mz.State.init(gpa, &model);
+        defer g.deinit();
+        g.pool = pool;
+        g.gpu = gpu;
+        g.trunk = dev;
+        g.prefill_chunk = 6;
+        const p0 = pw.posted.load(.monotonic);
+        out.* = try a.dupe(f32, (try model.prefill(&g, &toks, true, null)).?);
+        try testing.expectEqual(on, pw.posted.load(.monotonic) > p0);
+    }
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(outs[0]), std.mem.sliceAsBytes(outs[1]));
+}

@@ -17,7 +17,13 @@ const xtier = @import("xtier.zig");
 pub const n_threads = 8;
 const max_e = 1024;
 
+/// Tests: on or off whatever ZINC_PF_WARM says.
+pub var override: ?bool = null;
+/// Experts posted to helpers since start (all Warms).
+pub var posted: std.atomic.Value(u64) = .init(0);
+
 pub fn onFromEnv() bool {
+    if (override) |o| return o;
     const v = std.c.getenv("ZINC_PF_WARM") orelse return true;
     return !std.mem.eql(u8, std.mem.span(v), "0");
 }
@@ -65,7 +71,9 @@ pub const Warm = struct {
             w.items[w.tail] = @intCast(e);
             w.tail += 1;
         };
+        const n = w.tail;
         w.mu.unlock();
+        _ = posted.fetchAdd(n, .monotonic);
         _ = w.seq.fetchAdd(1, .release);
         w.io.futexWake(u32, &w.seq.raw, std.math.maxInt(u32));
     }
