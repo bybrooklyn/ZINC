@@ -64,15 +64,16 @@ pub const Tiers = struct {
     }
 
     /// Experts this round may still copy without the process's mappings passing
-    /// vm.max_map_count - map_margin: past the sysctl every mmap and mremap fails, the
-    /// GPU driver's and malloc's too. Debian's 65530 caps a --ram 12 tier near 6,100
-    /// experts (memory audit 12-11). Counting /proc/self/maps (12 ms at 60K mappings) is
-    /// skipped when the limit is far above all the tier could add.
-    fn mapRoom(t: *const Tiers) usize {
+    /// vm.max_map_count - map_margin (below 0: how far into the margin it is): past the
+    /// sysctl every mmap and mremap fails, the GPU driver's and malloc's too. Debian's
+    /// 65530 caps a --ram 12 tier near 6,100 experts (memory audit 12-11). Counting
+    /// /proc/self/maps (12 ms at 60K mappings) is skipped when the limit is far above all
+    /// the tier could add.
+    fn mapRoom(t: *const Tiers) isize {
         const lim = if (t.map_max > 0) t.map_max else sysMaxMaps();
-        if (t.map_max == 0 and lim >= maps_per_expert * t.hot.len + (64 << 10)) return std.math.maxInt(usize);
-        const now = mapCount() orelse return 0;
-        return (lim -| map_margin -| now) / maps_per_expert;
+        if (t.map_max == 0 and lim >= maps_per_expert * t.hot.len + (64 << 10)) return std.math.maxInt(isize);
+        const now = mapCount() orelse return min_room;
+        return @divFloor(@as(isize, @intCast(lim)) - map_margin - @as(isize, @intCast(now)), maps_per_expert);
     }
 
     fn capped(t: *Tiers) void {
@@ -178,6 +179,7 @@ pub const Tiers = struct {
     fn roundUntil(t: *Tiers, max_move: u64, until: u64) void {
         if (!os.linux) return;
         // from a whole copy, cold holes would split the mapping as badly: start from none
+        const budget = t.budget.load(.acquire);
         if (t.span.len > 0 and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
         t.fold();
         const order = std.heap.page_allocator.alloc(u32, t.hot.len) catch return;
@@ -198,21 +200,31 @@ pub const Tiers = struct {
         const vic = order[0..nh];
         var v: usize = 0;
         var held = nh;
-        const budget = t.budget.load(.acquire);
         // a lowered budget (the governor, idle) or cap: the coldest go until it fits
         while (v < vic.len and (t.resident.load(.acquire) > budget or held > t.max_hot)) : (v += 1) {
             if (t.apply(vic[v], false)) held -= 1;
         }
         var moved: u64 = 0;
-        var room: ?usize = null; // experts the mapping limit allows, counted once a round
+        var room: ?isize = null; // experts the mapping limit allows, counted once a round
+        var swaps: usize = cap_swaps;
         for (order[nh..nc]) |i| {
             if (moved >= max_move or held >= t.max_hot or os.monoNs() >= until) break;
             const need = t.expert_bytes[i];
             const full = t.resident.load(.acquire) + need > budget;
             if (full and (v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst))) return;
             const r = room orelse t.mapRoom(); // only when about to copy: it reads maps
-            if (r == 0) return t.capped();
             room = r - 1;
+            if (r <= 0) {
+                // at the limit the tier grows no more, but still swaps: a dropped expert's
+                // file view maps back and merges with its neighbours, so a swap leaves the
+                // count about where it was (a few a round, recounted the next; none once
+                // deep in the margin)
+                t.capped();
+                if (r <= min_room or swaps == 0 or v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst)) return;
+                swaps -= 1;
+                if (t.apply(vic[v], false)) held -= 1;
+                v += 1;
+            }
             while (t.resident.load(.acquire) + need > budget) : (v += 1) {
                 // candidates only get colder and victims hotter: none after this one wins
                 if (v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst)) return;
@@ -292,6 +304,9 @@ pub fn beats(c: f32, v: f32, h: f32) bool {
 /// (threads, malloc, the GPU driver, sessions).
 pub const maps_per_expert = 8;
 pub const map_margin = 8192;
+/// At the limit: swaps a round, and how deep into the margin they may go (in experts).
+const cap_swaps = 32;
+const min_room = -map_margin / 2 / maps_per_expert;
 
 /// vm.max_map_count (the kernel default 65530 if unreadable).
 fn sysMaxMaps() usize {

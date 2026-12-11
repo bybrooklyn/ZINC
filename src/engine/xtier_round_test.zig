@@ -231,8 +231,15 @@ test "xtier round: copies stop short of vm.max_map_count, said once" {
     t.round(all);
     try testing.expectEqual(@as(usize, 2), f.nhot());
     try testing.expect(t.map_capped);
-    // at the limit no copy is made, and the round still ends cleanly
+    // at the limit the tier grows no more but still swaps in a far hotter expert
     t.map_max = xtier.mapCount().? + xtier.map_margin;
+    f.route(20, 100);
     t.round(all);
-    try testing.expectEqual(@as(u64, 2), t.moves);
+    try testing.expectEqual(@as(usize, 2), f.nhot());
+    try testing.expect(t.hot[20] and t.drops == 1);
+    // deep in the margin it does not even swap
+    t.map_max = xtier.mapCount().? + xtier.map_margin / 2;
+    f.route(30, 1000);
+    t.round(all);
+    try testing.expectEqual(@as(u64, 3), t.moves);
 }
