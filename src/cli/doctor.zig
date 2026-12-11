@@ -88,7 +88,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     }
 
     try r.section("Storage");
-    try storage(io, a, &r, data, p.model);
+    try storage(io, a, &r, data, p.model, pf.ram_total);
 
     try r.section("Files");
     try files(io, gpa, a, &r, model_dir, experts, p, deep);
@@ -149,8 +149,9 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
     if (total < 14) {
         try r.line(.block, "RAM", "{d:.1} GiB total: the experts alone take 13 GiB; 16 GiB runs in --lite (hottest experts resident, the rest stream from disk)", .{total});
     } else if (total < 20) {
-        try r.line(.warn, "RAM", "{d:.1} GiB total, {d:.1} GiB available: --lite is the right mode (a resident budget with the hottest experts in RAM); zn takes it automatically", .{ total, avail });
-        try r.fix("16 GiB total: close heavy apps and use `zn serve --lite` (or --ram 12); `zn plan` shows the split", .{});
+        const budget = @import("../engine/ram_budget.zig").autoLite(pf.ram_total) orelse @import("../engine/ram_budget.zig").auto_lite_budget;
+        try r.line(.warn, "RAM", "{d:.1} GiB total, {d:.1} GiB available: zn keeps a {d:.0} GiB RAM budget by itself (the hottest experts in RAM, the rest read from disk); nothing to pass", .{ total, avail, gib(budget) });
+        try r.fix("close heavy apps for more free RAM; `zn plan` shows the split. Skip --lite here: its 8 GiB budget leaves an agent little room for context", .{});
     } else try r.line(if (avail < 16) .warn else .ok, "RAM", "{d:.1} GiB total, {d:.1} GiB available{s}", .{ total, avail, if (avail < 16) " (close heavy apps: 16+ GiB free runs best)" else "" });
     if (pf.swap_used > 1 << 30) try r.line(.warn, "swap", "{d:.1} GiB in use: model pages may be swapped out", .{gib(pf.swap_used)});
 }
@@ -202,7 +203,7 @@ fn vulkan(r: *Report, cuda: bool) !bool {
     return true;
 }
 
-fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8) !void {
+fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8, ram_total: u64) !void {
     const models = std.fs.path.dirname(raw) orelse raw; // +m here covers raw/, experts and MTP
     const at = fsinfo.existing(raw);
     const st = fsinfo.stat(at) orelse {
@@ -213,7 +214,9 @@ fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: 
     const none = size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null;
     const official = @import("zir_pull.zig").official_repo;
     const pkg_here = mount.isPackage(io, raw);
-    const need: u64 = if (pkg_here or !none) 0 else if (official.len > 0) 42 * GiB else if (mac) 30 * GiB else 125 * GiB;
+    // what `zn pull` would fetch here: below the default variant's RAM it picks lite (~31 GiB)
+    const pkg_need: u64 = if (gib(ram_total) < @import("../zir/pull.zig").minRamGib(13 << 30, 22 << 30)) 31 * GiB else 42 * GiB;
+    const need: u64 = if (pkg_here or !none) 0 else if (official.len > 0) pkg_need else if (mac) 30 * GiB else 125 * GiB;
     try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) (if (pkg_here) "" else if (official.len > 0) " (a ZIR package needs ~29-42 GiB; `zn pull` picks lite on a small disk)" else if (mac) " (a ZIR package needs ~25-30 GiB)" else " (the checkpoint and experts need ~120 GiB; or `zn pull` for a ~29-42 GiB ZIR package)") else "" });
     if (st.magic != fsinfo.btrfs_magic) return;
     const mi = readAll(io, a, "/proc/self/mountinfo", 1 << 20) orelse return;
