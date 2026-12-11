@@ -100,7 +100,11 @@ about 3.5 h of prefill (3.2M tokens). `--ruler 4096,16384` cuts RULER down. `--t
 `--think-tools`: thinking on with no budget (so the server's own cap applies) and 16K tokens a
 reply. It is how the API turn's thinking time cap (docs/29) is A/B'd: the same command twice,
 once with `ZINC_THINK_SECONDS=0` (no cap) in the server's environment and `--save-baseline`,
-once without and `--baseline` on that file.
+once with the cap and `--baseline` on that file. The cap is seconds x the last decode rate, so
+on a fast box the default 90 s is ~3K tokens at 35 tok/s and rarely binds: to measure the slow
+box's ~900 tokens, give the second run `ZINC_THINK_SECONDS` = 900 / `last_tok_s` (`/health`).
+Quick is 30 BFCL items (about +-15 points); full is 600. Both arms think, so neither compares
+with a no-thinking BFCL baseline.
 
 ## Reading results
 
