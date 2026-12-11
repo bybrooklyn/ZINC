@@ -174,7 +174,12 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     // streamed prefill is harness-only (item 7): /v1 opt-in turns stay faithful
     const harness_turn = turn_mode.features(.{ .mode = req.mode }).zinc_prompt or req.mode == .harness;
     if (harness_turn) e.prefill = .{ .ctx = &gen, .begin = Gen.pfBegin, .try_begin = Gen.pfTryBegin, .feed = Gen.pfFeed, .finish = Gen.pfFinish, .release_for_tool = Gen.pfReleaseForTool, .rollback = Gen.pfRollback };
-    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv, .user = try think_level.typedUser(a, root), .project_instructions = req.project_instructions }, sink);
+    // zn chat against a server says when its prompt carries AGENTS.md/CLAUDE.md
+    // (the server cannot tell them from a user's own system text); it can only
+    // add taint, so the client's word is safe to take
+    const zpi = root.get("zinc_project_instructions");
+    const project = req.project_instructions or (zpi != null and zpi.? == .bool and zpi.?.bool);
+    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv, .user = try think_level.typedUser(a, root), .project_instructions = project }, sink);
     return o;
 }
 

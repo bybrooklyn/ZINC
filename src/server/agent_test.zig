@@ -363,6 +363,38 @@ test "item 6: a grow ticket releases its slot while its tool runs" {
     try testing.expect(second != null and second.?.gens.len >= 2);
 }
 
+const Calc = struct {
+    fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+        return .{ .text = try c.arena.dupe(u8, "4"), .summary = "Added" };
+    }
+};
+
+test "zinc_project_instructions: a client's repo-instructions flag starts the turn tainted" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 2 };
+    defer rt.reg.deinit();
+    // a trusted tool only: nothing but the flag can taint the turn
+    try rt.reg.add(.{ .name = "calc", .description = "Add", .schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"x\"]}", .verb = "Adding", .subject = "x", .call = Calc.call });
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    for ([_]bool{ false, true }) |flag| {
+        var log: Log = .{};
+        defer log.log.deinit(alloc);
+        const b = try std.fmt.allocPrint(alloc, "{{\"chat_template_kwargs\":{{\"enable_thinking\":false}},\"seed\":3,\"max_tokens\":8,\"zinc_project_instructions\":{s},\"tool_choice\":\"none\",\"messages\":[{{\"role\":\"system\",\"content\":\"Use tabs.\"}},{{\"role\":\"user\",\"content\":\"hi\"}}]}}", .{if (flag) "true" else "false"});
+        defer alloc.free(b);
+        var o = try agent.chatTurn(alloc, .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .tools = &rt }, .{ .body = b, .conversation = "t-pi", .mode = .harness }, log.sink());
+        defer o.deinit();
+        try testing.expectEqual(flag, o.tainted);
+    }
+}
+
 test "item 2: a failed stream begin releases the slot (doneWith on every path)" {
     const alloc = testing.allocator;
     var tok = try fixture.tokenizer(alloc);

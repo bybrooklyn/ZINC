@@ -438,6 +438,8 @@ const Ctx = struct {
         };
         const got = try instructions_zig.load(x.arena, x.io, x.home, cwd);
         c.instructions = .{ .labels = got.labels, .text = got.text };
+        // a server cannot tell repo files from the user's own system text: say so
+        if (c.eng == .remote) c.eng.remote.project_instructions = got.labels.len > 0;
         try c.setSystemText(c.system_user);
     }
 
@@ -568,7 +570,10 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // the turn's settings: the user's flags, the local instructions folded in,
     // tools gated by --no-tools (the server's saved settings still apply)
     var settings: std.json.ObjectMap = .empty;
-    if (instructions.len > 0) try settings.put(a, "instructions", .{ .string = instructions });
+    if (instructions.len > 0) {
+        try settings.put(a, "instructions", .{ .string = instructions });
+        try settings.put(a, "project_instructions", .{ .bool = true }); // repo files: the turn starts tainted
+    }
     if (x.o.no_tools) try settings.put(a, "tools", .{ .bool = false });
     if (x.o.system) |s| try settings.put(a, "instructions", .{ .string = try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ s, instructions }) });
     if (x.o.think) |th| {

@@ -300,6 +300,9 @@ pub const TurnSettings = struct {
     tool_choice: ?[]const u8 = null,
     /// The web UI's rich answers: rich.zig's section after the stable text, before the runtime block.
     rich: bool = false,
+    /// `instructions` came from AGENTS.md/CLAUDE.md (zn chat -p against a server):
+    /// repo files, so the turn starts tainted (the injection gate, loop.zig).
+    project_instructions: bool = false,
 };
 
 /// conv_ids.spliceTok for draft.zig (a draft's prompt is the send's, ids spliced).
@@ -473,6 +476,9 @@ pub fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?
     if (o.object.get("rich")) |v| if (v == .bool) {
         s.rich = v.bool;
     };
+    if (o.object.get("project_instructions")) |v| if (v == .bool) {
+        s.project_instructions = v.bool;
+    };
     if (cs.str(o.object, "tool_choice")) |v| s.tool_choice = v;
     if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "auto", "off", "low", "medium", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
         s.thinking = t;
@@ -606,7 +612,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         return;
     }
     const vw = try compact.view(a, conv.msgs.items, conv.compactions.items);
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, vw, s, id), .msgs = vw, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items), .sink = &sink, .stop = &b.stop, .answer_now = &b.answer_now, .progress = Progress.f, .progress_ctx = &progress };
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, vw, s, id), .msgs = vw, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items) or s.project_instructions, .sink = &sink, .stop = &b.stop, .answer_now = &b.answer_now, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written
