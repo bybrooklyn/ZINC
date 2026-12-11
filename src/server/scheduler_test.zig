@@ -622,13 +622,18 @@ test "grow park: device kept sel long state is dropped on park (Low)" {
     const ad = try attn_dev.AttnDev.forModel(gpa, rig.gpu.?, &rig.model.cfg, rig.model.layers);
     dev.ad = ad;
     ad.st = st;
-    ad.long_held = 12345; // direct seed: releaseLong's setLong is private; the global total is balanced at deinit
+    // direct seed (setLong is private): the global total too, as setLong would,
+    // or releaseLong's subtraction wraps long_total for every later test
+    const total0 = attn_dev.AttnDev.long_total.load(.monotonic);
+    _ = attn_dev.AttnDev.long_total.fetchAdd(12345, .monotonic);
+    ad.long_held = 12345;
     // park: the cleanups finish() does on a normal release must happen here too
     s.releaseGrow(t);
     _ = s.tick();
     try testing.expect(dev.pfa == null);
     try testing.expect(dev.pfs == null);
     try testing.expectEqual(@as(usize, 0), ad.long_held);
+    try testing.expectEqual(total0, attn_dev.AttnDev.long_total.load(.monotonic)); // balanced
     try testing.expect(!slots.busy[0]);
     // a new request on the slot is correct
     try s.start();
