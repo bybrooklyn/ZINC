@@ -592,7 +592,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // stream the turn, rendering in the chosen format; the deadline stops the
     // request by hanging up (the server ends the turn, keeps the partial reply)
     var hl: headless_zig.Headless = .{ .fmt = x.o.out_format, .out = x.stdout, .gpa = x.gpa };
-    var acc: RemoteAcc = .{ .hl = &hl, .deadline = deadline, .io = io };
+    var acc: RemoteAcc = .{ .hl = &hl, .deadline = deadline, .io = io, .port = t.port, .key = t.key };
     acc.a = acc.arena_state.allocator();
     const body = blk: {
         var outer: std.json.ObjectMap = .empty;
@@ -644,6 +644,22 @@ const RemoteAcc = struct {
     truncated: bool = false,
     failed: bool = false,
     err_msg: []const u8 = "",
+    /// The server, for answering a tool_approval (deny: nobody here can ask).
+    port: u16 = 0,
+    key: ?[]const u8 = null,
+    deny: *const fn (r: *RemoteAcc, id: []const u8, conv: []const u8) void = postDeny,
+
+    /// POST /zinc/tools/approve with "deny": the server refuses the call now (the
+    /// model sees why) instead of waiting out its approval timeout (10 min). A 404
+    /// is a wait not registered yet (the event goes out first): try again shortly.
+    fn postDeny(r: *RemoteAcc, id: []const u8, conv: []const u8) void {
+        const body = std.json.Stringify.valueAlloc(r.a, .{ .conversation = conv, .id = id, .decision = "deny" }, .{}) catch return;
+        for (0..40) |_| {
+            const resp = hc.fetch(r.a, "POST", r.port, "/zinc/tools/approve", r.key, body, 10) catch return;
+            if (resp.status != 404) return;
+            @import("../tools/approvals.zig").sleepMs(50);
+        }
+    }
 
     fn deinit(r: *RemoteAcc) void {
         r.text.deinit(r.a);
@@ -694,12 +710,15 @@ const RemoteAcc = struct {
                 if (v != .object) continue;
                 if (is_zinc) {
                     // tool_start/tool_end ride as zinc events: forward them in
-                    // stream-json (the headless sink writes the line); a
-                    // tool_approval here means the server's manual mode asked
-                    // and nobody can answer: surface it as a failed outcome
-                    if (std.mem.indexOf(u8, d, "\\\"tool_approval\\\"") != null) {
-                        r.failed = true;
-                        r.err_msg = "a tool call needs approval; headless mode cannot ask";
+                    // stream-json (the headless sink writes the line). A
+                    // tool_approval (the server's manual mode, or the injection
+                    // gate in any mode) nobody here can answer: deny it at once,
+                    // as a local headless run refuses such a call, and go on
+                    const typ = v.object.get("type") orelse .null;
+                    if (typ == .string and std.mem.eql(u8, typ.string, "tool_approval")) {
+                        const id = v.object.get("id") orelse .null;
+                        const conv = v.object.get("conversation") orelse .null;
+                        if (id == .string) r.deny(r, id.string, if (conv == .string) conv.string else "");
                         continue;
                     }
                     if (r.hl.fmt == .stream_json) try r.hl.sink().send(.{ .zinc = d });
@@ -759,6 +778,33 @@ const RemoteAcc = struct {
         r.decode_ns = @intFromFloat(@max(0, dms * 1e6));
     }
 };
+
+test "remote -p: a tool_approval is denied at once, not left to the server's timeout" {
+    const Rec = struct {
+        var calls: usize = 0;
+        var id_ok = false;
+        var conv_ok = false;
+        fn deny(_: *RemoteAcc, id: []const u8, conv: []const u8) void {
+            calls += 1;
+            id_ok = std.mem.eql(u8, id, "t1");
+            conv_ok = std.mem.eql(u8, conv, "c9");
+        }
+    };
+    Rec.calls = 0;
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var hl: headless_zig.Headless = .{ .fmt = .text, .out = &w, .gpa = std.testing.allocator };
+    var acc: RemoteAcc = .{ .hl = &hl, .deadline = .{}, .io = std.testing.io, .deny = Rec.deny };
+    acc.a = acc.arena_state.allocator();
+    defer acc.deinit();
+    // the conversations SSE carries zinc events as plain JSON
+    try std.testing.expect(!try acc.event("event: zinc\ndata: {\"type\":\"tool_approval\",\"id\":\"t1\",\"name\":\"mcp__x__y\",\"args\":{},\"conversation\":\"c9\"}"));
+    try std.testing.expectEqual(@as(usize, 1), Rec.calls);
+    try std.testing.expect(Rec.id_ok and Rec.conv_ok);
+    try std.testing.expect(!acc.failed); // the model sees the refusal; the run goes on
+    _ = try acc.event("event: zinc\ndata: {\"type\":\"tool_start\",\"id\":\"t2\"}");
+    try std.testing.expectEqual(@as(usize, 1), Rec.calls); // only approvals are answered
+}
 
 test "item 8: -p never auto-starts; --prompt may" {
     var o: Opts = .{};
