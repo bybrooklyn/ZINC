@@ -14,6 +14,7 @@ const load = @import("../cli/load.zig");
 const gen = @import("../cli/gen.zig");
 const ple = @import("../engine/ple.zig");
 const rowq = @import("../quant/rowq.zig");
+const tc = engine.trunk_cache;
 
 const tok_json =
     \\{"added_tokens":[{"id":7,"content":"<|im_end|>","special":true}],
@@ -280,6 +281,54 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
     const want_dev = (try gpuLogitsC(a, &rm, true, true, false)).?;
     const got_dev = (try gpuLogits(a, &model, false, true)).?;
     try testing.expectEqualSlices(f32, want_dev, got_dev);
+}
+
+test "zir load: a package's int8 trunk writes no trunk cache file, logits unchanged" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    const o = opts(&f, "pkg", true);
+    _ = try zb.build(io, gpa, &o, null);
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    var ck = try mount.open(io, gpa, o.out_dir);
+    defer ck.deinit();
+    try testing.expect(ck.package);
+    var model = try pkgModel(&ck);
+    defer model.deinit();
+    const want = try logits(a, &model);
+    // the trunk upload paths, through a cache keyed on the package's shards
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/gpu", .{tmp.sub_path});
+    tc.source_is_package = ck.package;
+    defer tc.source_is_package = false;
+    const bases = try a.alloc([]const u8, ck.mappings.items.len);
+    for (ck.mappings.items, bases) |m, *b| b.* = m;
+    const c = try tc.Cache.open(gpa, io, dir, 42, bases);
+    defer c.deinit();
+    var q8_seen: usize = 0;
+    for (model.layers[0..1]) |*l| {
+        for ([_]Mat{ l.moe.sh_gate, l.moe.sh_up, if (l.gdn) |g| g.qkv else l.moe.sh_gate }) |m| {
+            var hold: ?[]u8 = null;
+            defer if (hold) |h| gpa.free(h);
+            if (m.enc == .q8r64) {
+                q8_seen += 1;
+                const b = try tc.q8Rows(gpa, c, &.{m}, 6, @import("../engine/mat.zig").q8RowBytes(m.cols), &hold);
+                try testing.expectEqualSlices(u8, m.data, b);
+            } else {
+                const b = try tc.rawBytes(gpa, c, &.{m}, &hold);
+                try testing.expectEqualSlices(u8, m.data, b);
+            }
+        }
+    }
+    try testing.expect(q8_seen > 0);
+    try testing.expectEqual(@as(u64, 0), c.stats.written);
+    c.finish();
+    const file = try std.fmt.allocPrint(a, "{s}/{x:0>16}.bin", .{ dir, @as(u64, 42) });
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, file, .{}));
+    try testing.expectEqualSlices(f32, want, try logits(a, &model));
 }
 
 test "zir load: PLE tables in q8g128/q4g32 load as rowq tables, close to BF16" {

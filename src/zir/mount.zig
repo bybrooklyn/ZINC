@@ -92,6 +92,7 @@ pub fn openOnly(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, only: ?[]co
     const set = try stamp.check(io, gpa, dir, pkg.raw, m);
 
     var ck = Checkpoint.init(gpa);
+    ck.package = true;
     errdefer ck.deinit();
     const a = ck.arena.allocator();
     const maps = try a.alloc(?[]const u8, m.shards.len);
