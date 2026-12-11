@@ -52,6 +52,7 @@ const gpu = [_][]const u8{
     "ZINC_PTX=61 loads",
     "on the GPU",
     "an injected GPU fault",
+    "VRAM pressure at admission",
     "concurrent streams under VRAM pressure",
     "GPU trunk",
     "device",

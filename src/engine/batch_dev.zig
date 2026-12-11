@@ -180,10 +180,11 @@ pub const BatchDev = struct {
         return if (b.find(st)) |s| s.where else .host;
     }
 
-    /// Whether st has a VRAM slot (it may sit in Dev's buffers now): it can join rounds.
+    /// Whether st has a VRAM slot holding its state (it may sit in Dev's buffers now):
+    /// it can join device rounds. A slot whose uploads failed sits at .host: no.
     pub fn slotted(b: *BatchDev, st: *const State) bool {
         const s = b.find(st) orelse return false;
-        return s.gdn.len > 0;
+        return s.gdn.len > 0 and s.where != .host;
     }
 
     /// The GPU failed: free every slot's device state without touching the dead

@@ -49,6 +49,7 @@ pub const Round = struct {
     alt_n: usize = 0,
     o: usize = 0, // rows in a batched round
     batched: bool = false,
+    dev: bool = false, // this round ran on the device trunk (finish keeps on it)
     lg: []f32 = &.{}, // a grammar masks its rows in place
     rw: []const f32 = &.{},
 
@@ -103,7 +104,27 @@ pub fn tick(s: *Scheduler) void {
         t.rd.?.alt_n = 0;
         t.rd.?.proposed = 0;
     };
-    if (s.bd) |*b| onDevice(s, b, ts) else onHost(s, ts);
+    // Streams with a slot record decode on the device (batched when slotted, alone
+    // otherwise: makeResident pushes their host state); a stream with no record
+    // (it could not attach at admission) runs this tick on the host path. The
+    // device path must never see an unattached state (NotAttached).
+    if (s.bd) |*b| {
+        var dev_ts: [64]*Ticket = undefined;
+        var host_ts: [64]*Ticket = undefined;
+        var nd: usize = 0;
+        var nh: usize = 0;
+        for (ts) |t| {
+            if (b.find(&s.sessionOf(t.slot).st) != null) {
+                dev_ts[nd] = t;
+                nd += 1;
+            } else {
+                host_ts[nh] = t;
+                nh += 1;
+            }
+        }
+        if (nd > 0) onDevice(s, b, dev_ts[0..nd]);
+        if (nh > 0) onHost(s, host_ts[0..nh]);
+    } else onHost(s, ts);
     s.steps += 1;
 }
 
@@ -149,6 +170,12 @@ fn undraft(s: *Scheduler, r: *Round) void {
     r.k = 0;
     r.alt_n = 0;
     r.proposed = 0;
+}
+
+/// Whether st's state is in a VRAM slot (the device path may run it this tick).
+fn devSlotted(s: *Scheduler, st: *engine.State) bool {
+    if (s.bd) |*b| return b.slotted(st);
+    return false;
 }
 
 /// t's drafts for this round into its buffers (the second branch too when it is alone).
@@ -204,8 +231,9 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     while (k < r.proposed and out[k] < V) k += 1; // up to an invalid ID
     @memcpy(r.own[0..k], out[0..k]);
     // a second branch: alone, on the device trunk (Session's two-branch rounds); a grammar
-    // advances while walking, so one path only
-    if (alone and s.bd != null and t.constraint == null and spec.treeAt(t.params.temperature)) if (o.alt) |a| {
+    // advances while walking, so one path only. Only a slotted stream's branch the
+    // device round can run (an unattached stream runs on the host this tick).
+    if (alone and s.bd != null and devSlotted(s, &ss.st) and t.constraint == null and spec.treeAt(t.params.temperature)) if (o.alt) |a| {
         const got = @min(a.propose(a.ctx, ss.history.items, r.alt[0..out.len]), out.len);
         while (r.alt_n < got and r.alt[r.alt_n] < V) r.alt_n += 1;
         const alt = r.alt[0..r.alt_n];
@@ -282,6 +310,7 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
         k = 0;
     }
     if (k >= 2) batched: {
+        for (group[0..k]) |t| t.rd.?.dev = true;
         const fed = streamFed(group[0..k]);
         var o: usize = 0;
         for (group[0..k]) |t| {
@@ -327,6 +356,7 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
     }
     for (rest[0..nr]) |t| {
         t.rd.?.batched = false;
+        t.rd.?.dev = true;
         t.rd.?.t0 = Gpu.now();
         saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
         solo(s, b, t) catch |e| {
@@ -508,7 +538,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
     var w: Walk = undefined;
     var rows = r.rw;
     var bo: usize = 0; // the kept branch's first node
-    if (r.alt_n > 0) { // both branches walked together
+    if (r.alt_n > 0) { // both branches walked together (a device round: alt is gated on it)
         const tw = try walkTree(s, t, r.nodes[0 .. r.len + r.alt_n + 1], r.len, r.lg);
         w = tw.w;
         if (tw.b) bo = r.len;
@@ -523,7 +553,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
     const stop_tok = if (cut) |j| path[j] else 0;
     const consumed = cut orelse w.pos + 1;
     if (r.alt_n > 0) {
-        try s.bd.?.soloKeep(m, st, @intFromBool(bo > 0), path[0..consumed], consumed);
+        if (s.bd) |*b| try b.soloKeep(m, st, @intFromBool(bo > 0), path[0..consumed], consumed);
         @memcpy(r.toks[0..consumed], path[0..consumed]);
         s.trees += 1;
         if (rows.len > 0 and rows.ptr != st.streams.ptr) rows = rows[bo * W ..];
@@ -532,8 +562,13 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         if (r.opts.?.alt.?.observe) |ob| ob(r.opts.?.alt.?.ctx, alt_ok, r.alt_n);
         if (r.adapted) ss.spec_depth.observeAlt(alt_ok, r.alt_n);
     } else if (r.len > 1) {
-        if (s.bd) |*b| {
-            if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
+        if (r.dev) { // the round ran on the device: keep on it (bd may have retired: then host-keep)
+            if (s.bd) |*b| {
+                if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
+            } else if (consumed < r.len) {
+                try r.snap.?.restore(st);
+                try m.decodeBatch(st, path[0..consumed], null);
+            }
         } else if (consumed < r.len) {
             try r.snap.?.restore(st);
             try m.decodeBatch(st, path[0..consumed], null);

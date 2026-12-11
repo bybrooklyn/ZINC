@@ -170,6 +170,10 @@ pub fn zincTestGlobal(i: usize) ?Global {
             h64(&h, hal.fail_ops);
             break :blk .{ .name = "hal.ctx_dead", .hash = h.final() };
         },
+        24 => blk: {
+            hOptU(&h, hal.fake_free);
+            break :blk .{ .name = "hal.fake_free", .hash = h.final() };
+        },
         9 => blk: {
             hBool(&h, load.qch_off);
             break :blk .{ .name = "load.qch_off", .hash = h.final() };

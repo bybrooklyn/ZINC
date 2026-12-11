@@ -68,7 +68,8 @@ pub const Backend = struct {
     pub fn memInfo() ?struct { free: u64, total: u64 } {
         var f: u64 = 0;
         var t: u64 = 0;
-        return if (zinc_mtl_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
+        if (!zinc_mtl_mem_info(&f, &t)) return null;
+        return if (hal.fake_free) |x| .{ .free = x, .total = t } else .{ .free = f, .total = t };
     }
     /// The largest single buffer, and whether memory is unified.
     pub fn limits() struct { max_buffer: u64, unified: bool } {

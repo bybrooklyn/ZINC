@@ -145,6 +145,8 @@ pub const Header = struct { name: [*:0]const u8, text: [*:0]const u8 };
 pub var oom_hook: ?*const fn (bytes: usize) bool = null;
 /// Tests: allocations of more bytes than this are refused (VRAM short, on any GPU).
 pub var refuse_above: ?usize = null;
+/// Tests: memInfo reports this many free bytes (VRAM pressure at planning time).
+pub var fake_free: ?u64 = null;
 
 /// Apple GPUs run the Metal HAL (metal.zig); elsewhere CUDA or Vulkan, picked at init.
 pub const metal = @import("builtin").os.tag.isDarwin();
@@ -211,8 +213,13 @@ const Dispatch = struct {
     pub fn info() ?DevInfo {
         return if (vulkan()) Vk.info() else Cuda.info();
     }
-    pub fn memInfo() ?struct { free: u64, total: u64 } {
+    pub const MemInfo = struct { free: u64, total: u64 };
+    pub fn memInfo() ?MemInfo {
         if (ctxDead()) return null;
+        const m = memInfoReal() orelse return null;
+        return if (fake_free) |f| .{ .free = f, .total = m.total } else m;
+    }
+    fn memInfoReal() ?MemInfo {
         if (vulkan()) {
             const m = Vk.memInfo() orelse return null;
             return .{ .free = m.free, .total = m.total };

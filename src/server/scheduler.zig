@@ -573,13 +573,18 @@ pub const Scheduler = struct {
         if (!s.emitWatched(t, tok)) return;
         t.next = tok;
         if (s.bd) |*b| {
-            // plan before allocating: a slot with no headroom stays on the host
+            // Plan before allocating: when the slot and round buffers do not fit
+            // alongside the headroom, shrink the cache/mirrors first. attach() is
+            // always called (it creates the slot record and decides slot-vs-host:
+            // no room, it stays host-resident and decode runs it on the host path).
             const need = b.planBytes(s.model, 1);
-            if (b.d.gpu.freeVram() < need) {
-                b.on_host += 1;
-            } else {
-                b.attach(&ss.st) catch |e| return s.fail(t, e);
+            const free = b.d.gpu.freeVram();
+            if (free < need) {
+                if (@import("../gpu/hal.zig").oom_hook) |h| _ = h(@intCast(need - free));
             }
+            b.attach(&ss.st) catch {
+                b.on_host += 1; // no slot could be made: the host path serves it
+            };
         }
     }
 

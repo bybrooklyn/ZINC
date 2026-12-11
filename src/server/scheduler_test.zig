@@ -748,6 +748,71 @@ test "scheduler: an injected GPU fault mid-decode recovers on the host, later re
     try expectAlone(s, &rig, .{ .prompt = &.{ 9, 8, 7, 6 }, .max = 20 });
 }
 
+test "scheduler: VRAM pressure at admission runs 4 streams on the host path, no NotAttached" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+
+    // no pressure: 4 streams take VRAM slots and decode through the device path
+    {
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        defer s.stop();
+        var cs: [4]Client = undefined;
+        for (cs[0..4], 0..) |*c, i| c.* = .{ .prompt = long[0 .. 6 + i * 3], .max = 32 };
+        defer for (&cs) |*c| c.got.deinit(gpa);
+        try runAll(s, &rig.model, &cs);
+        for (&cs) |*c| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            const want = try alone(gpa, &rig, c);
+            defer gpa.free(want);
+            try testing.expectEqualSlices(u32, want, c.got.items);
+        }
+        try testing.expect(s.bd.?.steps > 0); // the batched device path ran
+        try testing.expectEqual(@as(u64, 0), s.bd.?.on_host);
+        try testing.expect(s.max_batch >= 2);
+    }
+
+    // pressure at admission: planBytes says no room, so no slot is attached; the
+    // decode tick must run those streams on the host path, not the device path
+    // (the branch bug: NotAttached from batch_dev.makeResident / batch_round.run)
+    const saved = hal.refuse_above;
+    defer hal.refuse_above = saved;
+    hal.refuse_above = 1; // every device allocation refused
+    const saved_free = hal.fake_free;
+    defer hal.fake_free = saved_free;
+    hal.fake_free = 0; // planning sees no VRAM: planBytes decides nothing fits
+    {
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        defer s.stop();
+        var cs: [4]Client = undefined;
+        for (cs[0..4], 0..) |*c, i| c.* = .{ .prompt = long[0 .. 6 + i * 3], .max = 32 };
+        defer for (&cs) |*c| c.got.deinit(gpa);
+        try runAll(s, &rig.model, &cs);
+        hal.fake_free = saved_free;
+        hal.refuse_above = saved;
+        for (&cs) |*c| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            const want = try alone(gpa, &rig, c);
+            defer gpa.free(want);
+            try testing.expectEqualSlices(u32, want, c.got.items);
+        }
+        try testing.expect(s.bd.?.on_host > 0); // planned away from VRAM slots
+    }
+}
+
 test "scheduler: 4/8/16 concurrent streams under VRAM pressure all complete (greedy)" {
     const gpa = testing.allocator;
     const hal = @import("../gpu/hal.zig");
