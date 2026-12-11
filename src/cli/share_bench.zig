@@ -166,10 +166,13 @@ fn gpuLabel(io: std.Io, a: std.mem.Allocator, gpu_up: bool, pf: *const @import("
         if (hal.Backend.info()) |d| {
             const name = a.dupe(u8, d.nameSlice()) catch d.nameSlice();
             const vram = @as(f64, @floatFromInt(d.vram_total)) / gib;
-            if (hal.vulkan()) {
-                var buf: [512]u8 = undefined;
-                const desc = @import("../gpu/vulkan.zig").Backend.describe(&buf);
-                return std.fmt.allocPrint(a, "{s}, {d:.1} GiB VRAM, Vulkan ({s})", .{ name, vram, desc }) catch name;
+            // comptime: a Debug Mac build keeps the call, and vulkan_hal.c is empty there
+            if (comptime !hal.metal) {
+                if (hal.vulkan()) {
+                    var buf: [512]u8 = undefined;
+                    const desc = @import("../gpu/vulkan.zig").Backend.describe(&buf);
+                    return std.fmt.allocPrint(a, "{s}, {d:.1} GiB VRAM, Vulkan ({s})", .{ name, vram, desc }) catch name;
+                }
             }
             if (comptime hal.metal) { // Metal's Backend has no HIP or CUDA fields
                 return std.fmt.allocPrint(a, "{s}, {d:.1} GiB unified memory, Metal", .{ name, vram }) catch name;
