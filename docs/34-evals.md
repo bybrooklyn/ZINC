@@ -96,7 +96,11 @@ zn eval --suite dry --local DIR        # the tiny model: 2 items a suite, short 
 Quick, as an estimate at ~50 tok/s decode and ~250 tok/s prefill: ~30K generated tokens,
 plus ~120K prompt tokens for RULER at 4K and 16K. Full: about 7 h, of which RULER is
 about 3.5 h of prefill (3.2M tokens). `--ruler 4096,16384` cuts RULER down. `--think` and
-`--no-think` set thinking for GSM8K; the rest always runs without it.
+`--no-think` set thinking for GSM8K; the rest runs without it, except BFCL under
+`--think-tools`: thinking on with no budget (so the server's own cap applies) and 16K tokens a
+reply. It is how the API turn's thinking time cap (docs/29) is A/B'd: the same command twice,
+once with `ZINC_THINK_SECONDS=0` (no cap) in the server's environment and `--save-baseline`,
+once without and `--baseline` on that file.
 
 ## Reading results
 
