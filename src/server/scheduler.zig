@@ -641,7 +641,10 @@ pub const Scheduler = struct {
     pub fn emitWatched(s: *Scheduler, t: *Ticket, tok: u32) bool {
         if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) return s.emit(t, tok);
         if (t.guard_repeat) {
-            if (t.guard == null) t.guard = repeat_guard.Guard.init(s.gpa, 0) catch null;
+            if (t.guard == null) {
+                t.guard = repeat_guard.Guard.init(s.gpa, 0) catch null;
+                if (t.guard) |*g| g.skip = t.guard_skip;
+            }
             if (t.guard) |*g| if (g.feed(s.gpa, tok) catch false) {
                 t.looping = true;
                 s.finish(t);

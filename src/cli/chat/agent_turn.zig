@@ -8,6 +8,7 @@ const chat_mod = @import("../../tok/chat.zig");
 const sd = @import("../../tok/stream_decoder.zig");
 const think_budget = @import("../../engine/think_budget.zig");
 const think_level = @import("../../tok/think_level.zig");
+const repeat_guard = @import("../../tok/repeat_guard.zig");
 const bpe = @import("../../tok/bpe.zig");
 const grammar_req = @import("../../tok/grammar_req.zig");
 const loop = @import("../../tools/loop.zig");
@@ -241,6 +242,7 @@ const Gen = struct {
         // harness turn: the repeat guard may end a looping reply
         const saved_guard = s.guard_repeat;
         s.guard_repeat = true;
+        s.guard_skip = repeat_guard.toolSpan(e.tok); // a tool call's body is never cut
         defer s.guard_repeat = saved_guard;
         // a long prefill stops between chunks too, not only between tokens (#4)
         const saved_hook = s.st.chunk_hook;

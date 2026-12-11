@@ -22,6 +22,7 @@ const agent = @import("agent.zig");
 const sys_prompt = @import("sys_prompt.zig");
 const prompt_srv = @import("prompt_srv.zig");
 const think_req = @import("think_req.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const files_mod = @import("../tools/files.zig");
 const compact = @import("compact.zig");
 const cr = @import("compact_run.zig");
@@ -195,6 +196,7 @@ pub fn generate(t: *Turn) !void {
     defer lm.st.chunk_hook = null;
     // conversations are harness turns (zn's own UI): the repeat guard may end a loop
     lm.guard_repeat = true;
+    lm.guard_skip = repeat_guard.toolSpan(tok); // a tool call's body is never cut
     defer lm.guard_repeat = false;
     const n = lm.generateStream(t.a, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &g, Gen.onToken) catch |e| blk: {
         // /stop in the prefill, or a server stop (sys/shutdown.zig) anywhere: what came stays

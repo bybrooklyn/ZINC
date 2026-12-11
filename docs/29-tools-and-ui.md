@@ -463,7 +463,7 @@ turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Fea
 | Pasted-URL prefetch | never | never | yes |
 | Read-ahead drafts, auto compaction | never | never | yes (compaction only when built) |
 | Thinking budget | client's explicit (`budget_tokens`/effort), else `high` (about 90 s at the measured rate with `ZINC_THINK_SECONDS=90`, opt-in for now); Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
-| Repeat guard (looping reply) | yes: ends it, `finish_reason: length` | yes | yes: ends it (`zn chat` adds a note) |
+| Repeat guard (looping reply; never a tool call's body or a constrained reply) | yes: ends it, `finish_reason: length` | yes | yes: ends it (`zn chat` adds a note) |
 | Doom guard (a failing tool call repeated) | never | never | yes |
 | Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
 

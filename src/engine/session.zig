@@ -132,8 +132,12 @@ pub const Session = struct {
     /// Token counts of the reply being generated (sampler penalties), set by streamPlain.
     counts: ?*sampler.Counts = null,
     /// Set by the caller (zn chat, the agent loop, /v1 turns): the repeat guard ends a
-    /// looping reply. Never altered: harness callers add a note, /v1 says length.
+    /// looping reply. Never altered: harness callers add a note, /v1 says length. A reply
+    /// under `constraint` is never guarded (the grammar's output stays whole).
     guard_repeat: bool = false,
+    /// With guard_repeat: the tool-call span the guard skips (repeat_guard.toolSpan); it
+    /// does nothing without guard_repeat, so callers leave it set.
+    guard_skip: ?repeat_guard.Skip = null,
     /// Repetition guard (tok/repeat_guard.zig): a looping reply ends cleanly with
     /// `looping` set. Owned by the session while generating.
     guard: ?*repeat_guard.Guard = null,
@@ -646,9 +650,10 @@ pub const Session = struct {
         self.last_fit = null;
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
-        if (self.guard_repeat and self.guard == null) {
+        if (self.guard_repeat and self.guard == null and self.constraint == null) {
             self.guard_owned = repeat_guard.Guard.init(self.gpa, 0) catch null;
             if (self.guard_owned) |*gg| {
+                gg.skip = self.guard_skip;
                 self.guard = gg;
                 const n = self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token) catch |e| {
                     self.guard = null;

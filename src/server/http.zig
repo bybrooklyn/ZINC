@@ -5,6 +5,7 @@ const chat = @import("../tok/chat.zig");
 const tool_call = @import("tool_call.zig");
 const responses = @import("responses.zig");
 const think_req = @import("think_req.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const placement = @import("placement.zig");
 const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
@@ -1615,6 +1616,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             lm.generation_usage = &measurements;
             defer lm.generation_usage = null;
             lm.guard_repeat = feats.repeat_guard;
+            lm.guard_skip = repeat_guard.toolSpan(tok);
             defer lm.guard_repeat = false;
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
@@ -2606,6 +2608,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
         lm.guard_repeat = feats.repeat_guard; // a looping reply ends with finish length
+        lm.guard_skip = repeat_guard.toolSpan(tok); // a tool call's body is never cut
         defer lm.guard_repeat = false;
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
@@ -4137,6 +4140,7 @@ test {
     _ = @import("agent_http_test.zig");
     _ = @import("grammar_http_test.zig");
     _ = @import("api_guard_test.zig");
+    _ = @import("guard_skip_test.zig");
     _ = @import("vision_http_test.zig");
     _ = @import("http_proxy_test.zig");
 }

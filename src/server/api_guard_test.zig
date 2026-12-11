@@ -10,17 +10,17 @@ const sched_test = @import("http_sched_test.zig");
 const Slots = @import("slots.zig").Slots;
 const Scheduler = @import("scheduler.zig").Scheduler;
 
-const max = 400;
+pub const max = 400;
 // greedy, and a negative frequency penalty: the tiny model repeats itself (it never does
 // greedily on its own: its replies end by themselves)
-const looping = "\"max_tokens\":400,\"temperature\":0,\"frequency_penalty\":-2,\"chat_template_kwargs\":{\"enable_thinking\":false}";
-const user = "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]";
+pub const looping = "\"max_tokens\":400,\"temperature\":0,\"frequency_penalty\":-2,\"chat_template_kwargs\":{\"enable_thinking\":false}";
+pub const user = "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]";
 
 fn request(alloc: std.mem.Allocator, path: []const u8, body: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, body.len, body });
 }
 
-fn post(alloc: std.mem.Allocator, cfg: http.ServerConfig, path: []const u8, body: []const u8) !std.json.Parsed(std.json.Value) {
+pub fn post(alloc: std.mem.Allocator, cfg: http.ServerConfig, path: []const u8, body: []const u8) !std.json.Parsed(std.json.Value) {
     const req = try request(alloc, path, body);
     defer alloc.free(req);
     const r = try http.handleRequest(alloc, cfg, req);
@@ -45,7 +45,7 @@ fn after(s: []const u8, key: []const u8) !usize {
     return std.fmt.parseInt(usize, s[at..end], 10);
 }
 
-fn get(v: std.json.Value, path: []const []const u8) std.json.Value {
+pub fn get(v: std.json.Value, path: []const []const u8) std.json.Value {
     var x = v;
     for (path) |k| x = if (x == .array) x.array.items[std.fmt.parseInt(usize, k, 10) catch 0] else x.object.get(k).?;
     return x;

@@ -20,6 +20,7 @@ const chat = @import("../tok/chat.zig");
 const agent_api = @import("agent_api.zig");
 const turn_mode = @import("turn_mode.zig");
 const think_req = @import("think_req.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const think_level = @import("../tok/think_level.zig");
 const sampler = @import("../tok/sampler.zig");
 const loop = tools.loop;
@@ -587,6 +588,7 @@ const Gen = struct {
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
         // the repeat guard may end a looping reply (harness and API turns, turn_mode)
         lm.guard_repeat = g.guard_repeat;
+        lm.guard_skip = repeat_guard.toolSpan(g.tok); // a tool call's body is never cut
         defer lm.guard_repeat = false;
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| {
             g.fit = lm.last_fit;

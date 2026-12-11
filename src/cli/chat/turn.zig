@@ -228,6 +228,7 @@ pub const Engine = struct {
         defer s.st.chunk_hook = null;
         // harness turn (zn chat): the repeat guard may end a looping reply
         s.guard_repeat = true;
+        s.guard_skip = repeat_guard.toolSpan(e.tok); // a tool call's body is never cut
         defer s.guard_repeat = false;
         const n = s.generateStream(arena, ids, max, im_end, params, &g, Gen.onToken) catch |err|
             if (err == error.ClientDisconnected and g.stopped) 0 else return err; // Ctrl+C in the prefill
