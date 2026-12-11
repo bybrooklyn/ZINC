@@ -38,10 +38,20 @@ const Out = struct {
     }
 };
 
+/// Tests and measurements: called after each finished save, on the thread that wrote it,
+/// with the file's bytes and the save's wall time.
+pub var on_save: ?*const fn (bytes: u64, ns: u64) void = null;
+
+fn nowNs(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+}
+
 /// Save `st`, which has consumed exactly `tokens`. Writes to a temporary name, then renames.
 pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State, tokens: []const u32, variant: u64) !void {
     // states with images or NVFP4 KV are not cached yet (the file has neither)
     if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len < key_tokens or st.spans.items.len > 0) return;
+    const t0 = nowNs(io);
+    var bytes: u64 = 0;
     // a GPU PLE step may hold this state's rings in VRAM (devstep.zig)
     if (st.dev orelse st.trunk) |d| try d.plePull(@constCast(st));
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
@@ -80,9 +90,11 @@ pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State,
                 try o.int(p.next);
             }
         }
+        bytes = o.at;
     }
     try cwd.rename(tmp, cwd, final, io);
     prune(io, a, dir) catch {};
+    if (on_save) |f| f(bytes, nowNs(io) - t0);
 }
 
 /// Keep the newest `keep` states; each is a few hundred MB.

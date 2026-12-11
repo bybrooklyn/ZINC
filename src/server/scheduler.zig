@@ -59,6 +59,7 @@ pub const Scheduler = struct {
     swept: u64 = 0, // when idle conversations were last looked at
     busy_at: u64 = 0, // when a tick last did work
     thread: ?std.Thread = null,
+    tid: std.atomic.Value(std.Thread.Id) = .init(0), // the loop's thread (tests)
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
     // figures for /health
     steps: u64 = 0,
@@ -258,6 +259,7 @@ pub const Scheduler = struct {
     }
 
     fn loop(s: *Scheduler) void {
+        s.tid.store(std.Thread.getCurrentId(), .release);
         var idle: u6 = 0;
         while (!s.quit.load(.acquire) or s.active.items.len > 0) {
             if (!s.hold.load(.acquire) and s.work.tryLock()) {
