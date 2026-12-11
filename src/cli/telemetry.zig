@@ -1371,7 +1371,12 @@ pub fn initFor(io: std.Io, a: std.mem.Allocator, home: []const u8, command: []co
     const m = @min(command.len, panic_cmd_buf.len - 1);
     @memcpy(panic_cmd_buf[0..m], command[0..m]);
     panic_cmd_len = m;
-    maybeSend(io, a, home);
+    if (sendOnStart(command)) maybeSend(io, a, home);
+}
+
+/// `zn telemetry ...` never drains the outbox: `off` must not send on its way out.
+pub fn sendOnStart(command: []const u8) bool {
+    return !std.mem.eql(u8, command, "telemetry");
 }
 
 /// The panic handler's report (called from main's onPanic, before the default print).
@@ -1844,6 +1849,11 @@ test "telemetry: no terminal means No, even with a piped y; nothing recorded" {
     try testing.expect(try setupAsk(.{ .fd = fds2[0], .tty = true }, &ow2, home, io, a, false));
     const on = wizard.loadDeviceConfig(io, home);
     try testing.expect(on.telemetry_asked and on.telemetry == .on);
+}
+
+test "telemetry: `zn telemetry ...` never starts the sender (off must not send first)" {
+    try testing.expect(!sendOnStart("telemetry"));
+    try testing.expect(sendOnStart("gen") and sendOnStart("other"));
 }
 
 test "telemetry: https to a refused loopback port fails fast, within the deadline" {
