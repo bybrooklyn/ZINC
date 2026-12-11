@@ -16,12 +16,14 @@ on:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
+  contents: read # the build job alone writes (the release); install-test only reads
 env:
   ZIG_VER: "0.17.1"
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout (SHA-256 repo; actions/checkout cannot fetch it)
         run: |
@@ -137,12 +139,14 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          installed() { printf '%s\n' "$1" | grep -E 'Installed: .* \(release' >/dev/null ||
+            { echo "installer did not report a release install (no 'Installed: ... (release' line)" >&2; exit 1; }; }
           out="$(curl -fsSL "$RAW/install.sh" | bash)"
           printf '%s\n' "$out"
+          installed "$out"
           ~/.local/bin/zn --version
           ~/.local/bin/zn doctor || true
           out="$(curl -fsSL "$RAW/install.sh" | bash)"
           printf '%s\n' "$out"
           cmp ~/.local/bin/zn ~/.local/bin/zn.bak
-          printf '%s\n' "$out" | grep -E 'Installed: .* \(release' >/dev/null ||
-            { echo "installer did not report a release install (no 'Installed: ... (release' line)" >&2; exit 1; }
+          installed "$out"
