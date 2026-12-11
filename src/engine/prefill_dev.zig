@@ -317,6 +317,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var warm: @import("ple_warm.zig").Warm = undefined;
     const warming = warm.begin(m, st, tokens, per);
     defer if (warming) warm.stop();
+    var xw: @import("pf_warm.zig").Warm = .{}; // CPU-path experts read ahead at route
+    defer xw.stop();
     var done: usize = 0;
     ttft.add(.setup, t_setup);
     ttft.note(0, 0, (tokens.len + per - 1) / per, if (xp != null and tokens.len >= xp.?.min_tokens) "GPU trunk, streamed experts" else "GPU trunk, CPU experts");
@@ -409,6 +411,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             } else {
                 try gpu.get(ch.xs[0 .. n * H], b.x);
                 try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+                if (!st.bf16_experts) if (mo.bp) |bp| if (st.pool) |pl| xw.layer(pl.io, li, bp, ch.mb.logits[0 .. n * E], n, c.top_k);
                 const tm = @import("gpu.zig").Gpu.now();
                 moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
                 st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
