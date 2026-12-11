@@ -439,7 +439,7 @@ const Ctx = struct {
         const got = try instructions_zig.load(x.arena, x.io, x.home, cwd);
         c.instructions = .{ .labels = got.labels, .text = got.text };
         // a server cannot tell repo files from the user's own system text: say so
-        if (c.eng == .remote) c.eng.remote.project_instructions = got.labels.len > 0;
+        if (c.eng == .remote) c.eng.remote.project_instructions = instructions_zig.fromProject(got.labels);
         try c.setSystemText(c.system_user);
     }
 
@@ -522,6 +522,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // the local instructions, loaded exactly as a local -p loads them;
     // --system prepends to them below
     var instructions: []const u8 = "";
+    var from_project = false; // the repo's files (not only the user's own): the turn starts tainted
     {
         const cwd = x.o.cwd orelse blk: {
             var buf: [4096]u8 = undefined;
@@ -530,6 +531,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
         };
         const got = try instructions_zig.load(a, io, x.home, cwd);
         instructions = got.text;
+        from_project = instructions_zig.fromProject(got.labels);
     }
     // the message: -p - already resolved to stdin text in run(); only a bare
     // "-" reaching here means stdin was never read
@@ -570,10 +572,8 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // the turn's settings: the user's flags, the local instructions folded in,
     // tools gated by --no-tools (the server's saved settings still apply)
     var settings: std.json.ObjectMap = .empty;
-    if (instructions.len > 0) {
-        try settings.put(a, "instructions", .{ .string = instructions });
-        try settings.put(a, "project_instructions", .{ .bool = true }); // repo files: the turn starts tainted
-    }
+    if (instructions.len > 0) try settings.put(a, "instructions", .{ .string = instructions });
+    if (from_project) try settings.put(a, "project_instructions", .{ .bool = true });
     if (x.o.no_tools) try settings.put(a, "tools", .{ .bool = false });
     if (x.o.system) |s| try settings.put(a, "instructions", .{ .string = try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ s, instructions }) });
     if (x.o.think) |th| {

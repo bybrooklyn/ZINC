@@ -204,7 +204,8 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
 - Injection gate (ENFORCE, `loop.gateReason`/`Outcome.tainted`): once a turn has
   read untrusted content (tool output flagged `untrusted` — web_search/fetch/file
   reads/MCP results —, `Request.tainted` from stored history or pasted pages, or
-  AGENTS.md/CLAUDE.md project instructions in the prompt: a local `zn chat -p`
+  the repo's AGENTS.md/CLAUDE.md in the prompt, not the user's own
+  ~/.config/zinc/AGENTS.md or ~/.claude/CLAUDE.md: a local `zn chat -p`
   knows; against a server, zn chat says so with `"zinc_project_instructions":true`
   in a /v1 body or `settings.project_instructions` on a conversation message, taint
   only, so the server takes the client's word), the loop asks before
