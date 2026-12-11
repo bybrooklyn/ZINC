@@ -135,8 +135,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer @import("../engine/xtier.zig").stop(); // --ram's tier driver ends before the model and the unmap
     // useExperts returns the experts' bytes, not their path: never print it.
     const xb = (load.useExperts(io, a, &ckpt, &model, o.experts, &log.writer) catch return failLoad(out, &log)) orelse "";
-    r.experts_path = if (xb.len == 0) "" else load.expertsPath(io, a, o.experts) orelse "experts";
-    if (xb.len == 0 and load.isPackage(&ckpt)) r.experts_path = "package";
+    // a package's own experts (no --experts) are "package", not the experts.q4x that may also exist
+    r.experts_path = if (xb.len == 0) "" else if (o.experts == null and ckpt.experts != null) "package" else load.expertsPath(io, a, o.experts) orelse "experts";
     r.experts = if (r.experts_path.len == 0) "none" else load.experts_mode;
     if (std.mem.eql(u8, r.experts, "mapped") and !o.force and engine.ram_budget.current == null) {
         try out.print("{s}zn bench model: refused: the experts stayed file-mapped (not enough free RAM); free some RAM or pass --force\n", .{log.written()});

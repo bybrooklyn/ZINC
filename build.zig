@@ -85,6 +85,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zinc", .module = lib }},
         }),
     });
+    // ELF: zlib-compress the debug sections (51 of 89 MB uncompressed); stack traces keep file:line
+    if (target.result.os.tag == .linux) exe.compress_debug_sections = .zlib;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
