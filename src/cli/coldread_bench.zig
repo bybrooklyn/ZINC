@@ -1,8 +1,9 @@
 //! `zn bench coldread`: a short prefill's routed experts on the CPU (moe.bpBatch, the
 //! prefill_dev path for chunks under 256 tokens) over a real-shape experts file evicted
 //! from the page cache before every run. Cells: plain faults; xtier's WILLNEED at route;
-//! pf_warm's helpers; both; and the device floor (8 threads pread the same bytes, no
-//! compute). Cached: the same with every page
+//! pf_warm's helpers; both; pf_warm plus a second warmer posting the next layer's set
+//! (exact: an oracle; or 60% of it plus as many wrong experts: a predictor); and the
+//! device floor (8 threads pread the same bytes, no compute). Cached: the same with every page
 //! in RAM (the syscalls' cost). Uniform random routing (the worst case for reads).
 //!   [--layers 6] [--tokens 14] [--runs 5] [--threads 4] [--gap-us 300] [--file P] [--compressed]
 const std = @import("std");
@@ -21,12 +22,15 @@ const K = 8;
 const H = 2048;
 const I = 512;
 
-const Cell = struct { name: []const u8, note: bool = false, warm: bool = false, floor: bool = false, cached: bool = false };
+const Ahead = enum { none, oracle, p60 };
+const Cell = struct { name: []const u8, note: bool = false, warm: bool = false, ahead: Ahead = .none, floor: bool = false, cached: bool = false };
 const cells = [_]Cell{
     .{ .name = "plain faults" },
     .{ .name = "WILLNEED at route (xtier.note)", .note = true },
     .{ .name = "pf_warm helpers", .warm = true },
     .{ .name = "pf_warm + WILLNEED at route", .note = true, .warm = true },
+    .{ .name = "pf_warm + next layer, exact", .warm = true, .ahead = .oracle },
+    .{ .name = "pf_warm + next layer, 60% + 40% wrong", .warm = true, .ahead = .p60 },
     .{ .name = "device floor (8 x pread, no compute)", .floor = true },
     .{ .name = "cached, plain", .cached = true },
     .{ .name = "cached, WILLNEED at route", .cached = true, .note = true },
@@ -165,7 +169,8 @@ const Rig = struct {
     x: []f32,
     y: []f32,
     logits: [][]f32, // [layer][n][E], the same for every cell
-    masks: [][1024 / 64]u64,
+    masks: []pw.Mask,
+    guess: []pw.Mask, // masks: 60% of each kept, as many wrong experts added
 
     fn init(a: std.mem.Allocator, io: std.Io, lay: bpx.Layout, fd: c_int, o: Opts, pool: *Pool) !Rig {
         var cfg: engine.Config = undefined;
@@ -178,7 +183,7 @@ const Rig = struct {
         var prng = std.Random.DefaultPrng.init(5);
         const rnd = prng.random();
         const n = o.tokens;
-        var r: Rig = .{ .a = a, .io = io, .lay = lay, .fd = fd, .o = o, .pool = pool, .cfg = cfg, .b = undefined, .x = try a.alloc(f32, n * H), .y = try a.alloc(f32, n * H), .logits = try a.alloc([]f32, lay.layers), .masks = try a.alloc([1024 / 64]u64, lay.layers) };
+        var r: Rig = .{ .a = a, .io = io, .lay = lay, .fd = fd, .o = o, .pool = pool, .cfg = cfg, .b = undefined, .x = try a.alloc(f32, n * H), .y = try a.alloc(f32, n * H), .logits = try a.alloc([]f32, lay.layers), .masks = try a.alloc(pw.Mask, lay.layers), .guess = try a.alloc(pw.Mask, lay.layers) };
         r.b = try moe.Batch.init(a, &r.cfg, n);
         for (r.x) |*v| v.* = rnd.floatNorm(f32);
         for (r.logits, r.masks) |*l, *m| {
@@ -186,6 +191,19 @@ const Rig = struct {
             for (l.*) |*v| v.* = rnd.floatNorm(f32);
             m.* = @splat(0);
             pw.routed(l.*, n, K, E, m);
+        }
+        for (r.masks, r.guess) |m, *g| {
+            g.* = @splat(0);
+            var dropped: usize = 0;
+            for (0..E) |e| if (bit(&m, e)) {
+                if (rnd.float(f32) < 0.6) g[e / 64] |= @as(u64, 1) << @intCast(e % 64) else dropped += 1;
+            };
+            while (dropped > 0) {
+                const e = rnd.uintLessThan(usize, E);
+                if (bit(&m, e) or bit(g, e)) continue;
+                g[e / 64] |= @as(u64, 1) << @intCast(e % 64);
+                dropped -= 1;
+            }
         }
         return r;
     }
@@ -215,7 +233,7 @@ const Rig = struct {
         defer arena.deinit();
         const ls = try arena.allocator().alloc(bpx.Layer, r.lay.layers);
         for (ls, 0..) |*l, li| l.* = try bpx.layerAt(arena.allocator(), m, r.lay, li, null);
-        if (c.cached) _ = try r.pass(ls, .{}, false); // warm every routed page first
+        if (c.cached) _ = try r.pass(ls, .{}, false, null); // warm every routed page first
         if (!c.cached and resident(m) > 0) std.debug.print("coldread: {d} pages cached before a cold run\n", .{resident(m)});
         if (c.floor) return r.floor(ls, @intFromPtr(m.ptr));
         var t: ?*xtier.Tiers = null;
@@ -228,12 +246,18 @@ const Rig = struct {
             xtier.current = null;
             tt.destroy(std.heap.page_allocator);
         };
-        return r.pass(ls, .{ .on = c.warm }, c.warm);
+        return r.pass(ls, .{ .on = c.warm }, c.warm, switch (c.ahead) {
+            .none => null,
+            .oracle => r.masks,
+            .p60 => r.guess,
+        });
     }
 
-    fn pass(r: *Rig, ls: []const bpx.Layer, w0: pw.Warm, warm: bool) !f64 {
+    fn pass(r: *Rig, ls: []const bpx.Layer, w0: pw.Warm, warm: bool, ahead: ?[]const pw.Mask) !f64 {
         var w = w0;
         defer w.stop();
+        var wa: pw.Warm = .{ .on = true }; // the next layer's set, beside w
+        defer wa.stop();
         var st: engine.State = undefined;
         st.pool = r.pool;
         const n = r.o.tokens;
@@ -242,6 +266,7 @@ const Rig = struct {
             const t0 = os.monoNs();
             const lg = r.logits[li];
             if (warm) w.layer(r.io, li, l, lg, n, K);
+            if (ahead) |am| if (li + 1 < ls.len) wa.post(r.io, li + 1, ls[li + 1], &am[li + 1]);
             for (0..n) |tk| moe.route(&r.cfg, lg[tk * E ..][0..E], r.b.sel[tk * K ..][0..K], r.b.wts[tk * K ..][0..K]);
             moe.sortSlots(&r.b, n * K, E);
             @memset(r.y, 0);
@@ -288,6 +313,10 @@ const Rig = struct {
         return @as(f64, @floatFromInt(os.monoNs() - t0)) / 1e6;
     }
 };
+
+fn bit(m: *const pw.Mask, e: usize) bool {
+    return m[e / 64] >> @intCast(e % 64) & 1 != 0;
+}
 
 /// Pages of m in the page cache.
 fn resident(m: []align(std.heap.page_size_min) const u8) usize {

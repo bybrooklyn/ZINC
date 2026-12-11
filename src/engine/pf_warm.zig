@@ -47,9 +47,15 @@ pub const Warm = struct {
     /// Starts the helpers on the first call; nothing if off or the experts are not file-mapped.
     pub fn layer(w: *Warm, io: std.Io, li: usize, l: bpx.Layer, logits: []const f32, n: usize, k: usize) void {
         if (!w.start(io, l)) return;
+        var mask: Mask = @splat(0);
+        routed(logits, n, k, l.gu.len, &mask);
+        w.post(io, li, l, &mask);
+    }
+
+    /// layer() for a chosen set of experts (bits of mask).
+    pub fn post(w: *Warm, io: std.Io, li: usize, l: bpx.Layer, mask: *const Mask) void {
+        if (!w.start(io, l)) return;
         const E = l.gu.len;
-        var mask: [max_e / 64]u64 = @splat(0);
-        routed(logits, n, k, E, &mask);
         while (!w.mu.tryLock()) std.atomic.spinLoopHint();
         w.l = l;
         w.li = li;
@@ -110,8 +116,10 @@ pub const Warm = struct {
     }
 };
 
+pub const Mask = [max_e / 64]u64;
+
 /// The experts the top k of n tokens' logits choose, as bits (moe.route's choice).
-pub fn routed(logits: []const f32, n: usize, k: usize, E: usize, mask: *[max_e / 64]u64) void {
+pub fn routed(logits: []const f32, n: usize, k: usize, E: usize, mask: *Mask) void {
     if (n * k >= 8 * E) { // every expert, all but surely: skip the selection
         for (0..E) |e| mask[e / 64] |= @as(u64, 1) << @intCast(e % 64);
         return;
