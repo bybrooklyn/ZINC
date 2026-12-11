@@ -26,7 +26,11 @@ pub const Tiers = struct {
     last_li: std.atomic.Value(usize) = .init(0),
     span: []const u8, // the experts file's mapping
     total: u64 = 0, // every expert's movable bytes
-    max_hot: usize, // experts a partial tier may hold apart (mapping count)
+    max_hot: usize, // experts a partial tier may hold (tests; vm.max_map_count: mapRoom)
+    /// vm.max_map_count to keep under (0: the sysctl's; tests set a low one), and whether
+    /// it has stopped a round (said once).
+    map_max: usize = 0,
+    map_capped: bool = false,
     /// WILLNEED on route: only on an uncompressed file (compressed, it reads synchronously).
     willneed: bool = false,
     /// A full tier swaps a resident expert out only for one it scores under this share of
@@ -41,7 +45,7 @@ pub const Tiers = struct {
         const ne = layers[0].gu.len;
         const n = layers.len * ne;
         const t = try gpa.create(Tiers);
-        t.* = .{ .layers = layers, .span = span, .max_hot = maxHot(), .counts = try gpa.alloc(std.atomic.Value(u32), n), .score = try gpa.alloc(f32, n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget), .half_uses = half_per_expert * @as(f64, @floatFromInt(n)) };
+        t.* = .{ .layers = layers, .span = span, .max_hot = n, .counts = try gpa.alloc(std.atomic.Value(u32), n), .score = try gpa.alloc(f32, n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget), .half_uses = half_per_expert * @as(f64, @floatFromInt(n)) };
         @memset(t.counts, .init(0));
         @memset(t.score, 0);
         @memset(t.hot, all_hot);
@@ -59,17 +63,25 @@ pub const Tiers = struct {
         return t;
     }
 
-    /// (vm.max_map_count - 16384 for the rest of the process) / 8 pieces an expert.
-    fn maxHot() usize {
-        var buf: [32]u8 = undefined;
-        const fd = std.c.open("/proc/sys/vm/max_map_count", .{});
-        var lim: usize = 65530;
-        if (fd >= 0) {
-            defer _ = std.c.close(fd);
-            const k = std.c.read(fd, &buf, buf.len);
-            if (k > 0) lim = std.fmt.parseInt(usize, std.mem.trim(u8, buf[0..@intCast(k)], " \n"), 10) catch lim;
-        }
-        return (lim -| 16384) / 8;
+    /// Experts this round may still copy without the process's mappings passing
+    /// vm.max_map_count - map_margin: past the sysctl every mmap and mremap fails, the
+    /// GPU driver's and malloc's too. Debian's 65530 caps a --ram 12 tier near 6,100
+    /// experts (memory audit 12-11). Counting /proc/self/maps (12 ms at 60K mappings) is
+    /// skipped when the limit is far above all the tier could add.
+    fn mapRoom(t: *const Tiers) usize {
+        const lim = if (t.map_max > 0) t.map_max else sysMaxMaps();
+        if (t.map_max == 0 and lim >= maps_per_expert * t.hot.len + (64 << 10)) return std.math.maxInt(usize);
+        const now = mapCount() orelse return 0;
+        return (lim -| map_margin -| now) / maps_per_expert;
+    }
+
+    fn capped(t: *Tiers) void {
+        if (t.map_capped) return;
+        t.map_capped = true;
+        var nh: usize = 0;
+        for (t.hot) |h| nh += @intFromBool(h);
+        const lim = if (t.map_max > 0) t.map_max else sysMaxMaps();
+        if (!@import("builtin").is_test) std.debug.print("zn: experts tier: {d} experts in RAM, no more: vm.max_map_count is {d} (sysctl -w vm.max_map_count=262144 lifts it)\n", .{ nh, lim });
     }
 
     pub fn destroy(t: *Tiers, gpa: std.mem.Allocator) void {
@@ -155,9 +167,9 @@ pub const Tiers = struct {
     /// Copy routed experts in, hottest first, while the budget has room; a full tier swaps
     /// its coldest out only for an expert that `beats` it. Nothing leaves under budget except
     /// to fit a lowered one, an expert never routed is never copied, and drops do not count
-    /// toward `max_move`. At most max_hot experts (each splits the mapping into up to 8
-    /// pieces: vm.max_map_count). The old round dropped under budget, halved its counts to 0
-    /// and filled ties in file order: it churned (12-11 memory audit, finding 1).
+    /// toward `max_move`; copies stop short of vm.max_map_count (mapRoom). The old round
+    /// dropped under budget, halved its counts to 0 and filled ties in file order: it
+    /// churned (12-11 memory audit, finding 1).
     pub fn round(t: *Tiers, max_move: u64) void {
         t.roundUntil(max_move, std.math.maxInt(u64));
     }
@@ -192,9 +204,15 @@ pub const Tiers = struct {
             if (t.apply(vic[v], false)) held -= 1;
         }
         var moved: u64 = 0;
+        var room: ?usize = null; // experts the mapping limit allows, counted once a round
         for (order[nh..nc]) |i| {
             if (moved >= max_move or held >= t.max_hot or os.monoNs() >= until) break;
             const need = t.expert_bytes[i];
+            const full = t.resident.load(.acquire) + need > budget;
+            if (full and (v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst))) return;
+            const r = room orelse t.mapRoom(); // only when about to copy: it reads maps
+            if (r == 0) return t.capped();
+            room = r - 1;
             while (t.resident.load(.acquire) + need > budget) : (v += 1) {
                 // candidates only get colder and victims hotter: none after this one wins
                 if (v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst)) return;
@@ -220,12 +238,18 @@ pub const Tiers = struct {
         const ne = t.layers[0].gu.len;
         var rs: [4][]const u8 = undefined;
         _ = prefetch.ranges(t.layers[i / ne], &.{@intCast(i % ne)}, &rs);
-        var ok = true;
-        for (rs) |r| {
+        for (rs, 0..) |r, k| {
             const lo, const hi = interior(r);
-            if (hi > lo) ok = ok and (if (hot) warm.moveChunk(lo, hi - lo) else unmove(lo, hi - lo));
+            if (hi <= lo or (if (hot) warm.moveChunk(lo, hi - lo) else unmove(lo, hi - lo))) continue;
+            // failed part way (ENOMEM at the mapping limit): what moved goes back to the
+            // file, so the expert is wholly where `hot` says (a drop may stay half done:
+            // both halves read the same bytes, and it is retried)
+            if (hot) for (rs[0..k]) |b| {
+                const l2, const h2 = interior(b);
+                if (h2 > l2) _ = unmove(l2, h2 - l2);
+            };
+            return false;
         }
-        if (!ok) return false;
         @atomicStore(bool, &t.hot[i], hot, .monotonic);
         if (hot) {
             _ = t.resident.fetchAdd(t.expert_bytes[i], .acq_rel);
@@ -240,7 +264,7 @@ pub const Tiers = struct {
     pub fn json(t: *const Tiers, w: *std.Io.Writer) !void {
         var nh: usize = 0;
         for (t.hot) |*h| nh += @intFromBool(@atomicLoad(bool, h, .monotonic)); // unlocked
-        try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"max_hot\":{d},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.max_hot, t.moves, t.drops });
+        try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"max_hot\":{d},\"map_capped\":{},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.max_hot, t.map_capped, t.moves, t.drops });
     }
 };
 
@@ -261,6 +285,38 @@ pub const half_per_expert: f64 = 4;
 /// at least one use ahead, and v under h * c.
 pub fn beats(c: f32, v: f32, h: f32) bool {
     return c >= v + 1 and !(h > 0 and v >= c * h);
+}
+
+/// Mappings one copied expert can add (each of its 4 ranges splits a file mapping in
+/// three), and those kept free beyond the process's own count for the rest of it
+/// (threads, malloc, the GPU driver, sessions).
+pub const maps_per_expert = 8;
+pub const map_margin = 8192;
+
+/// vm.max_map_count (the kernel default 65530 if unreadable).
+fn sysMaxMaps() usize {
+    var buf: [32]u8 = undefined;
+    const fd = std.c.open("/proc/sys/vm/max_map_count", .{});
+    if (fd < 0) return 65530;
+    defer _ = std.c.close(fd);
+    const k = std.c.read(fd, &buf, buf.len);
+    if (k <= 0) return 65530;
+    return std.fmt.parseInt(usize, std.mem.trim(u8, buf[0..@intCast(k)], " \n"), 10) catch 65530;
+}
+
+/// This process's mappings: the lines of /proc/self/maps (null if unreadable).
+pub fn mapCount() ?usize {
+    const fd = std.c.open("/proc/self/maps", .{});
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: [16 << 10]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const k = std.c.read(fd, &buf, buf.len);
+        if (k < 0) return null;
+        if (k == 0) return n;
+        for (buf[0..@intCast(k)]) |c| n += @intFromBool(c == '\n');
+    }
 }
 
 /// The whole pages inside r (edge pages hold a neighbour's bytes: they stay as they are).

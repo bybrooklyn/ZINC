@@ -217,3 +217,22 @@ test "xtier rebalance: far from full a round moves fill_bytes, and only for roun
     t.rebalance(1); // one byte a round, but the tier is far from full: three experts
     try testing.expectEqual(@as(usize, 3), f.nhot());
 }
+
+test "xtier round: copies stop short of vm.max_map_count, said once" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const t = f.t;
+    for (0..8) |i| f.route(i, 1);
+    t.budget.store(t.total / 2, .release);
+    // a limit that leaves room for two experts' mappings over what the process maps now
+    t.map_max = xtier.mapCount().? + xtier.map_margin + 2 * xtier.maps_per_expert + 7;
+    t.round(all);
+    try testing.expectEqual(@as(usize, 2), f.nhot());
+    try testing.expect(t.map_capped);
+    // at the limit no copy is made, and the round still ends cleanly
+    t.map_max = xtier.mapCount().? + xtier.map_margin;
+    t.round(all);
+    try testing.expectEqual(@as(u64, 2), t.moves);
+}
