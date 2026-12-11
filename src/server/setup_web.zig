@@ -10,6 +10,7 @@ const zir = @import("../zir/zir.zig");
 const mount = @import("../zir/mount.zig");
 const preflight = @import("../preflight.zig");
 const os = @import("../sys/os.zig");
+const fsinfo = @import("../cli/fsinfo.zig");
 const stats = @import("stats.zig");
 
 pub const Step = enum { package, download, experts, mtp };
@@ -119,9 +120,17 @@ fn published() [zir_pull.published_variants.len]zir.pull.Variant {
     return vs;
 }
 
-fn freeBytesAt(a: std.mem.Allocator, path: []const u8) u64 {
-    const z = a.dupeSentinel(u8, path, 0) catch return 0;
-    return os.freeBytes(z);
+/// Test-only overrides for the RAM/free-disk probe in `status` (null in production).
+var ram_gib_override: ?f64 = null;
+var free_override: ?u64 = null;
+
+/// Free bytes on the file system that will hold `path`. `zn pull` creates the destination
+/// before measuring it (zir/pull.zig `run`), but here the package dir does not exist yet and
+/// statvfs on a missing path reports 0, so probe the nearest existing ancestor instead
+/// (fsinfo, as `zn doctor` does).
+fn freeBytesAt(_: std.mem.Allocator, path: []const u8) u64 {
+    const at = fsinfo.existing(path);
+    return (fsinfo.stat(at) orelse return 0).free;
 }
 
 /// The variant `zn pull` would pick here: `zir.pull.choose` over the published variants
@@ -151,6 +160,18 @@ fn fail(msg: []const u8) void {
 }
 
 fn job(o: Options) void {
+    // a test build must not write calib.txt or spawn zn (runNoted is guarded, the writes are not)
+    defer {
+        take();
+        running = false;
+        finished = true;
+        current = null;
+        lock.unlock();
+    }
+    if (@import("builtin").is_test) {
+        note("zn: (test build) not running zn");
+        return fail("not running zn (test build)");
+    }
     const c = config.?;
     const io = c.io;
     var gpa = std.heap.DebugAllocator(.{}){};
@@ -161,13 +182,6 @@ fn job(o: Options) void {
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const zn = selfExe(&exe_buf);
     const p = c.paths;
-    defer {
-        take();
-        running = false;
-        finished = true;
-        current = null;
-        lock.unlock();
-    }
     // the package replaces the checkpoint, experts build and MTP head (as in setup.zig);
     // only the explicitly chosen path runs, and `zn pull` itself picks the variant (choose)
     if (o.package and zir_pull.official_repo.len > 0 and !mount.isPackage(io, p.package)) {
@@ -234,7 +248,7 @@ pub fn status(alloc: std.mem.Allocator, serving: bool) ![]u8 {
         pkg = mount.isPackage(c.io, c.paths.package);
         // offered first when there is no package and no complete checkpoint (setup.zig's order)
         if (!pkg and missing != 0 and zir_pull.official_repo.len > 0) {
-            if (chosenVariant(c.io, a, c.paths.package, preflight.probeTotalRamGib(c.io), freeBytesAt(a, c.paths.package))) |v|
+            if (chosenVariant(c.io, a, c.paths.package, ram_gib_override orelse preflight.probeTotalRamGib(c.io), free_override orelse freeBytesAt(a, c.paths.package))) |v|
                 pkg_offer = .{ .name = v.name, .bytes = v.bytes, .gib = @as(f64, @floatFromInt(v.bytes)) / (1 << 30), .repo = zir_pull.official_repo };
         }
     }
@@ -313,6 +327,11 @@ fn zstr(buf: []u8, n: anytype) ?[:0]const u8 {
 }
 
 fn restart(o: Options) void {
+    // execve of "self" in a test build would replace the test process
+    if (@import("builtin").is_test) {
+        note("zn: (test build) not running zn");
+        return;
+    }
     const c = config.?;
     var ts: libc.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }; // the reply goes out first
     _ = libc.nanosleep(&ts, null);
@@ -394,7 +413,7 @@ test "status without setup mode, start refused" {
     }
     const s2 = try status(a, false);
     defer a.free(s2);
-    try std.testing.expect(std.mem.indexOf(u8, s2, "\"error\":\"the checkpoint is not complete\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "\"error\":\"not running zn (test build)\"") != null); // job's test-build guard
     // nothing starts without the click: package false by default, the raw path explicit
     try std.testing.expect(!parseOptions("{}").package);
     try std.testing.expect(parseOptions("{\"package\":true}").package);
@@ -444,4 +463,59 @@ test "package offered first when none exists, not when one does" {
     try std.testing.expect(std.mem.indexOf(u8, s2, "\"package\":{\"ok\":true,\"offered\":null}") != null);
     try std.testing.expect(std.mem.indexOf(u8, s2, "\"set_up\":true") != null);
     try std.testing.expect(ready());
+}
+
+test "status on an empty data dir picks the variant for the real free space" {
+    // <data>/models/zir does not exist yet: statvfs there would report 0 and always show
+    // the smallest variant; the probe must use the nearest existing ancestor
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const dir = try std.fmt.allocPrint(aa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const pkg = try std.fmt.allocPrint(aa, "{s}/models/zir", .{dir});
+    try configure(aa, std.testing.io, dir, 1);
+    defer config = null;
+    const free = freeBytesAt(aa, pkg);
+    try std.testing.expect(free > 0);
+    try std.testing.expectEqual(free, freeBytesAt(aa, dir)); // same filesystem (ancestor)
+    // large RAM in, real free space: status must show what choose() gives for that pair
+    ram_gib_override = 1 << 20;
+    defer ram_gib_override = null;
+    const want = chosenVariant(std.testing.io, aa, pkg, 1 << 20, free).?;
+    const s = try status(a, false);
+    defer a.free(s);
+    try std.testing.expect(std.mem.indexOf(u8, s, try std.fmt.allocPrint(aa, "\"name\":\"{s}\"", .{want.name})) != null);
+    // the same probe with an injected tiny free space falls back to the smallest variant
+    free_override = 1;
+    defer free_override = null;
+    const s2 = try status(a, false);
+    defer a.free(s2);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "\"name\":\"lite\"") != null);
+}
+
+test "job and restart are no-ops in a test build" {
+    if (!@import("builtin").is_test) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const dir = try std.fmt.allocPrint(aa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try configure(aa, std.testing.io, dir, 1);
+    defer config = null;
+    job(.{ .package = true, .download = true }); // must not write calib.txt or exec
+    restart(.{}); // must not execve the test binary
+    take();
+    const st = .{ .fin = finished, .err = failure, .ln = line_buf[0..line_len] };
+    lock.unlock();
+    try std.testing.expect(st.fin);
+    try std.testing.expect(st.err != null and std.mem.indexOf(u8, st.err.?, "not running zn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st.ln, "not running zn") != null);
+    try std.testing.expect(!exists(std.testing.io, config.?.paths.calib));
+    var it = tmp.dir.iterate();
+    try std.testing.expect((try it.next(std.testing.io)) == null); // nothing on disk
 }
