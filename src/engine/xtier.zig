@@ -147,11 +147,15 @@ pub const Tiers = struct {
         const order = std.heap.page_allocator.alloc(u32, n) catch return;
         defer std.heap.page_allocator.free(order);
         for (order, 0..) |*o, i| o.* = @intCast(i);
-        std.mem.sort(u32, order, t, struct {
-            fn hotter(s: *Tiers, a: u32, b: u32) bool {
-                const ca = s.counts[a].load(.monotonic);
-                const cb = s.counts[b].load(.monotonic);
-                return ca > cb or (ca == cb and a < b);
+        // Sort a snapshot: decode threads bump the live counts while this runs, and a
+        // comparator whose answers change mid-sort let std.mem.sort index outside `order`
+        // (SIGSEGV in mem.reverse under rebalance, #70).
+        const snap = std.heap.page_allocator.alloc(u32, n) catch return;
+        defer std.heap.page_allocator.free(snap);
+        for (snap, 0..) |*c, i| c.* = t.counts[i].load(.monotonic);
+        std.mem.sort(u32, order, snap, struct {
+            fn hotter(c: []const u32, a: u32, b: u32) bool {
+                return c[a] > c[b] or (c[a] == c[b] and a < b);
             }
         }.hotter);
         const budget = t.budget.load(.acquire);
@@ -255,11 +259,24 @@ fn interior(r: []const u8) [2]usize {
 }
 
 /// Map the file back over [at, at+n) (copied pages freed); false if not file-backed.
+/// The range may cross from one mapped part into the next (ZIR shards are separate
+/// files): each piece is mapped from its own file. Mapping it all from the first file ran
+/// past that shard's end, and the first touch across the boundary raised SIGBUS (#70).
+/// Every byte must be file-backed before anything changes.
 pub fn unmove(at: usize, n: usize) bool {
     if (!os.linux) return false;
-    const f = filemap.lookup(at) orelse return false;
-    const rc = linux.mmap(@ptrFromInt(at), n, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.fd, @intCast(f.off));
-    return linux.errno(rc) == .SUCCESS;
+    const end = at + n;
+    var p = at;
+    while (p < end) p = @min(end, (filemap.piece(p) orelse return false).hi);
+    p = at;
+    while (p < end) {
+        const f = filemap.piece(p).?;
+        const len = @min(end, f.hi) - p;
+        const rc = linux.mmap(@ptrFromInt(p), len, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.fd, @intCast(f.off));
+        if (linux.errno(rc) != .SUCCESS) return false;
+        p += len;
+    }
+    return true;
 }
 
 /// The tiers of the attached experts (load.zig), read by bpx.experts and the governor.

@@ -227,3 +227,80 @@ test "round: hysteresis keeps a resident expert the byte budget cannot re-add (b
     try testing.expect(resident_bytes <= keep);
     t.setBudget(0);
 }
+
+test "unmove across two mapped parts maps each from its own file (ZIR shards, #70)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const filemap = @import("filemap.zig");
+    const linux = std.os.linux;
+    const pg = std.heap.pageSize();
+    // two "shards", 4 pages each, distinct bytes, mapped back to back like mount.experts
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: [2]std.Io.File = undefined;
+    for (0..2) |k| {
+        const name = if (k == 0) "s0" else "s1";
+        files[k] = try tmp.dir.createFile(testing.io, name, .{ .read = true });
+        const buf = try testing.allocator.alloc(u8, 4 * pg);
+        defer testing.allocator.free(buf);
+        for (buf, 0..) |*b, i| b.* = @truncate(i * 7 + k * 101 + 1);
+        try files[k].writePositionalAll(testing.io, buf, 0);
+    }
+    defer for (files) |f| f.close(testing.io);
+    const res = try std.posix.mmap(null, 8 * pg, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer {
+        filemap.remove(res);
+        std.posix.munmap(res);
+    }
+    for (0..2) |k| {
+        const part = res[k * 4 * pg ..][0 .. 4 * pg];
+        _ = try std.posix.mmap(@alignCast(part.ptr), part.len, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, files[k].handle, 0);
+        filemap.add(part, files[k].handle, 0);
+    }
+    // "move" two pages straddling the boundary into anonymous memory (as warm.moveChunk does),
+    // then give them back: the second page must come from s1, not from past s0's end
+    const lo = @intFromPtr(res.ptr) + 3 * pg;
+    _ = linux.mmap(@ptrFromInt(lo), 2 * pg, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .FIXED = true, .ANONYMOUS = true }, -1, 0);
+    try testing.expect(xtier.unmove(lo, 2 * pg));
+    for (0..2) |k| {
+        const at = res[(3 + k) * pg ..][0..pg];
+        const off = if (k == 0) 3 * pg else 0;
+        for (at, 0..) |b, i| try testing.expectEqual(@as(u8, @truncate((off + i) * 7 + k * 101 + 1)), b);
+    }
+}
+
+test "round sorts a snapshot: counts bumped during a round never break the sort (#70)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const n = 4096;
+    const counts = try testing.allocator.alloc(std.atomic.Value(u32), n);
+    defer testing.allocator.free(counts);
+    for (counts, 0..) |*c, i| c.* = .init(@intCast(i % 97));
+    var stop: std.atomic.Value(bool) = .init(false);
+    const bump = try std.Thread.spawn(.{}, struct {
+        fn f(cs: []std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
+            var r: u32 = 1;
+            while (!s.load(.acquire)) {
+                r = r *% 1103515245 +% 12345;
+                _ = cs[r % cs.len].fetchAdd(r % 13, .monotonic);
+            }
+        }
+    }.f, .{ counts, &stop });
+    defer {
+        stop.store(true, .release);
+        bump.join();
+    }
+    // the snapshot path round() uses: copy, then sort by the copy
+    const order = try testing.allocator.alloc(u32, n);
+    defer testing.allocator.free(order);
+    const snap = try testing.allocator.alloc(u32, n);
+    defer testing.allocator.free(snap);
+    for (0..200) |_| {
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        for (snap, 0..) |*c, i| c.* = counts[i].load(.monotonic);
+        std.mem.sort(u32, order, @as([]const u32, snap), struct {
+            fn hotter(c: []const u32, a: u32, b: u32) bool {
+                return c[a] > c[b] or (c[a] == c[b] and a < b);
+            }
+        }.hotter);
+        for (order[1..], order[0 .. n - 1]) |b, a| try testing.expect(snap[a] >= snap[b]);
+    }
+}

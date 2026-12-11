@@ -165,6 +165,16 @@ pub fn advise(b: []const u8) void {
 }
 
 /// The registered file and offset behind address `p` (the fd lives with the mapping).
+/// The registered mapping holding address p: its file, p's file offset, and where the
+/// mapping ends. A ZIR package maps each shard as its own part, so a range may cross from
+/// one into the next: walk it with this, never with one lookup for the whole range.
+pub fn piece(p: usize) ?struct { fd: c_int, off: usize, hi: usize } {
+    acquire();
+    defer release();
+    for (maps[0..n]) |x| if (p >= x.lo and p < x.hi) return .{ .fd = x.fd, .off = x.off + p - x.lo, .hi = x.hi };
+    return null;
+}
+
 pub fn lookup(p: usize) ?At {
     acquire();
     defer release();
