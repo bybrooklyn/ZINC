@@ -376,6 +376,151 @@ test "grow unpark: beginParked failure releases the picked slot (no leak)" {
     for (slots.busy) |b| try testing.expect(!b);
 }
 
+test "grow park: a cancelled parked ticket finishes without touching the released slot (H2)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    t.take();
+    const parked = .{ t.parked, t.slot_released, t.rd == null };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ true, true, true }, parked);
+    try testing.expect(!slots.busy[0]);
+    // another request takes the released slot and runs to completion
+    const slot = try slots.pickIndex(long[0..9], &.{});
+    try testing.expectEqual(@as(usize, 0), slot);
+    // cancel the parked ticket: tick finishes it. Before the fix finish()
+    // ran on the released slot (now the other request's): it appended the
+    // parked fed slice, retired the slot and released it under the owner.
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    t.take();
+    const done1 = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(done1[0]);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), done1[1]);
+    try testing.expect(slots.busy[0]); // still owned by the second request
+    gpa.destroy(t);
+    try testing.expectEqual(@as(usize, 0), slots.sessions[0].?.history.items.len);
+    slots.release(slot);
+    // the slot serves a fresh request correctly
+    const s2 = s;
+    try s2.start();
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s2, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
+test "grow unpark: a non-AllBusy pickIndex error ends the ticket, no spin (M1)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    t.take();
+    const parked = .{ t.parked, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([2]bool{ true, true }, parked);
+    // want back, with an empty prompt: pickIndex returns EmptyPrompt (not AllBusy)
+    t.take();
+    t.want_back = true;
+    // empty prompt: pickIndex returns EmptyPrompt (not AllBusy). The tick's
+    // retire frees owned/grow, so there is no restore to do afterwards.
+    t.prompt = &.{};
+    t.lock.unlock();
+    _ = s.tick();
+    // the tick above already ran unparkGrows: before the fix it looped back
+    // (i += 1) and the ticket stayed parked forever; after the fix it is done
+    t.take();
+    const after = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(after[0]);
+    try testing.expectEqual(@as(?anyerror, error.EmptyPrompt), after[1]);
+    try testing.expect(!slots.busy[0]);
+    gpa.destroy(t);
+    // a later request completes on the slot
+    try s.start();
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
+test "grow park: device kept sel long state is dropped on park (Low)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    const dev = rig.dev.?;
+    const st = &s.sessionOf(t.slot).st;
+    // Seed the dev's kept prefill state owned by this slot's State, plus a
+    // long grant on its mirror, as a cut-short GPU prefill would leave them.
+    const PfAttn = @import("../engine/pf_attn.zig").PfAttn;
+    const PfSel = @import("../engine/pf_sel.zig").PfSel;
+    const attn_dev = @import("../engine/attn_dev.zig");
+    const pfa = try gpa.create(PfAttn);
+    pfa.* = .{ .gpa = gpa, .gpu = rig.gpu.?, .lix = &.{}, .kv = &.{}, .have = &.{}, .held = &.{}, .slots = 0, .cap = 0, .n_cap = 0, .nh = 0, .nkv = 0, .hd = 0, .gsz = 0, .rot = 0, .eps = 0, .kb = 0, .owner = st };
+    dev.pfa = pfa;
+    const pfs = try gpa.create(PfSel);
+    pfs.* = .{ .gpa = gpa, .gpu = rig.gpu.?, .lix = &.{}, .keys = &.{}, .have = &.{}, .last = &.{}, .cap = 0, .n_cap = 0, .tb = 0, .ih = 0, .D = 0, .gsz = 0, .kb = 0, .owner = st };
+    dev.pfs = pfs;
+    const ad = try attn_dev.AttnDev.forModel(gpa, rig.gpu.?, &rig.model.cfg, rig.model.layers);
+    dev.ad = ad;
+    ad.st = st;
+    ad.long_held = 12345; // direct seed: releaseLong's setLong is private; the global total is balanced at deinit
+    // park: the cleanups finish() does on a normal release must happen here too
+    s.releaseGrow(t);
+    _ = s.tick();
+    try testing.expect(dev.pfa == null);
+    try testing.expect(dev.pfs == null);
+    try testing.expectEqual(@as(usize, 0), ad.long_held);
+    try testing.expect(!slots.busy[0]);
+    // a new request on the slot is correct
+    try s.start();
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |bb| try testing.expect(!bb);
+    // cancel the parked ticket so destroy frees it cleanly (it is done now)
+    t.take();
+    t.lock.unlock();
+    // t is still parked in active; a final tick with cancel retires it (H2 path)
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    gpa.destroy(t);
+}
+
 fn check(on_gpu: bool) !void {
     const gpa = testing.allocator;
     var rig: Rig = undefined;

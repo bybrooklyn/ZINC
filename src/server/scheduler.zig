@@ -744,6 +744,10 @@ pub const Scheduler = struct {
                 ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
                 ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
             }
+            const pd = @import("../engine/prefill_dev.zig");
+            pd.dropKept(&ss.st); // as finish's retire: the slot's next owner must not inherit these
+            pd.dropSel(&ss.st);
+            pd.releaseLong(&ss.st);
             if (t.rd) |r| r.deinit(s.gpa);
             t.rd = null;
             if (s.marks.fetchRemove(t) != null) {}
@@ -767,7 +771,12 @@ pub const Scheduler = struct {
                 i += 1;
                 continue;
             }
-            const slot = s.slots.pickIndex(t.prompt, t.images) catch {
+            const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
+                if (e != error.AllBusy) { // only AllBusy retries: any other error ends it
+                    s.retireReleased(t); // its slot is free: finish() would touch another request's session
+                    s.done(t, e);
+                    continue; // active shrank
+                }
                 if (t.cancel.load(.acquire)) {
                     s.retireReleased(t); // its slot is free: finish() would touch another request's session
                     s.done(t, error.ClientDisconnected);
@@ -838,6 +847,10 @@ pub const Scheduler = struct {
 
     /// End t's request (normally or cancelled): its state stays consistent for the next turn.
     pub fn finish(s: *Scheduler, t: *Ticket) void {
+        if (t.slot_released) { // parked: the slot is another request's now, never touch it
+            s.retireReleased(t);
+            return s.done(t, error.ClientDisconnected);
+        }
         const ss = s.sessionOf(t.slot);
         if (s.bd) |*b| b.detach(&ss.st) catch {
             ss.forget();
@@ -866,6 +879,10 @@ pub const Scheduler = struct {
     }
 
     pub fn fail(s: *Scheduler, t: *Ticket, e: anyerror) void {
+        if (t.slot_released) { // parked: as finish, never touch the released slot
+            s.retireReleased(t);
+            return s.done(t, e);
+        }
         const ss = s.sessionOf(t.slot);
         if (s.bd) |*b| b.detach(&ss.st) catch {};
         ss.forget();
