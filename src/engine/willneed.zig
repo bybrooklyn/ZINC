@@ -104,6 +104,8 @@ test "probe real files: random bytes are never compressed; the span's verdict fo
         defer f.close(io);
         _ = std.os.linux.fsync(f.handle); // real extents, not delayed allocation
         const fs = probe(f.handle, 0, buf.len);
+        // FIEMAP must answer where the gate depends on it (a null would leave it off on ext4)
+        if (fs.magic == btrfs_magic or fs.magic == 0xEF53 or fs.magic == 0x58465342) try std.testing.expect(fs.encoded != null);
         if (!zeros) if (fs.encoded) |e| try std.testing.expect(!e); // btrfs stores random bytes raw
         const m = try std.posix.mmap(null, buf.len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         defer std.posix.munmap(m);
