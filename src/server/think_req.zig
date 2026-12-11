@@ -2,21 +2,22 @@
 //! API turns honour the client's explicit ask; Zinc Auto (judged on the user's
 //! typed words) only when the turn opts in (turn_mode.features). Harness turns
 //! always may (their settings name no level, so Auto is their default). An API
-//! turn that names no budget or effort is also capped by time (TimeCap).
+//! turn that names no budget or effort can also be capped by time (TimeCap, opt-in).
 const std = @import("std");
 const bpe = @import("../tok/bpe.zig");
 const think_level = @import("../tok/think_level.zig");
 const think_budget = @import("../engine/think_budget.zig");
 const turn_mode = @import("turn_mode.zig");
 
-/// Seconds of thinking an API turn with no budget or effort gets, at the measured rate.
-pub const think_seconds = 90;
+/// Seconds of thinking an API turn with no budget or effort gets, at the measured rate;
+/// 0: no time cap. Off until the owner's tool-call eval A/B decides the default (90 on).
+pub const think_seconds = 0;
 
 /// The time cap: `seconds` (0: none) at `rate_x10` (the last reply's decode tok/s x 10;
 /// 0: nothing measured yet, no cap).
 pub const TimeCap = struct { seconds: u32 = 0, rate_x10: u32 = 0 };
 
-/// ZINC_THINK_SECONDS, else think_seconds; 0 turns the cap off.
+/// ZINC_THINK_SECONDS (90: about 900 tokens at 10 tok/s), else think_seconds; 0: off.
 pub fn seconds() u32 {
     const v = std.c.getenv("ZINC_THINK_SECONDS") orelse return think_seconds;
     return std.fmt.parseInt(u32, std.mem.span(v), 10) catch think_seconds;
@@ -92,22 +93,22 @@ test "Auto judges the typed words: a tool_result turn looks back, a reminder is 
     try std.testing.expectEqual(@as(usize, think_level.high / 2), (try budget(aa, &tok, v.value.object, true)).?.limit);
 }
 
-test "an API turn that names no budget thinks about 90 s at the measured rate; an explicit ask is not capped" {
+test "with ZINC_THINK_SECONDS=90 an API turn that names no budget thinks about 90 s at the measured rate; an explicit ask is not capped" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
     const tok = try @import("../cli/chat/chat_test.zig").tinyTokenizer(aa);
     const api: turn_mode.Turn = .{ .mode = .api };
-    const slow: TimeCap = .{ .seconds = think_seconds, .rate_x10 = 100 }; // 10 tok/s
-    const fast: TimeCap = .{ .seconds = think_seconds, .rate_x10 = 1000 }; // 100 tok/s
+    const slow: TimeCap = .{ .seconds = 90, .rate_x10 = 100 }; // ZINC_THINK_SECONDS=90 at 10 tok/s
+    const fast: TimeCap = .{ .seconds = 90, .rate_x10 = 1000 }; // at 100 tok/s
     const Case = struct { body: []const u8, turn: turn_mode.Turn = api, time: TimeCap = slow, want: usize };
     const code = "{\"messages\":[{\"role\":\"user\",\"content\":\"write a game in rust\"}]}";
     const cases = [_]Case{
         .{ .body = code, .want = 900 }, // no ask: high (8192), stopped at 90 s x 10 tok/s
         .{ .body = code, .time = fast, .want = think_level.high }, // a fast box keeps 8192
-        .{ .body = code, .time = .{ .seconds = think_seconds }, .want = think_level.high }, // no rate measured yet
-        .{ .body = code, .time = .{ .rate_x10 = 100 }, .want = think_level.high }, // ZINC_THINK_SECONDS=0: as before
+        .{ .body = code, .time = .{ .seconds = 90 }, .want = think_level.high }, // no rate measured yet
+        .{ .body = code, .time = .{ .seconds = think_seconds, .rate_x10 = 100 }, .want = think_level.high }, // the default: off
         .{ .body = code, .turn = .{ .mode = .api, .think_auto = true }, .want = 900 }, // Auto (4096) is capped too
         .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":true},\"messages\":[]}", .want = 900 }, // thinking on, no budget
         .{ .body = "{\"thinking\":{\"type\":\"adaptive\"},\"messages\":[]}", .want = 900 },
@@ -123,4 +124,17 @@ test "an API turn that names no budget thinks about 90 s at the measured rate; a
         try std.testing.expectEqual(c.want, b.limit);
     }
     try std.testing.expectEqual(@as(usize, 225), timeCapped(8192, .{ .seconds = 90, .rate_x10 = 25 })); // 2.5 tok/s
+}
+
+test "the time cap is off unless ZINC_THINK_SECONDS turns it on" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = env.unsetenv("ZINC_THINK_SECONDS");
+    try std.testing.expectEqual(@as(u32, 0), seconds()); // the default until the eval A/B
+    _ = env.setenv("ZINC_THINK_SECONDS", "90", 1);
+    defer _ = env.unsetenv("ZINC_THINK_SECONDS");
+    try std.testing.expectEqual(@as(u32, 90), seconds());
+    try std.testing.expectEqual(@as(usize, 900), timeCapped(8192, .{ .seconds = seconds(), .rate_x10 = 100 }));
 }

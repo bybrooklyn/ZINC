@@ -462,7 +462,7 @@ turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Fea
 | Tools guard system message | never | with the built-ins | inside the system prompt |
 | Pasted-URL prefetch | never | never | yes |
 | Read-ahead drafts, auto compaction | never | never | yes (compaction only when built) |
-| Thinking budget | client's explicit (`budget_tokens`/effort), else `high` and about 90 s at the measured rate; Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
+| Thinking budget | client's explicit (`budget_tokens`/effort), else `high` (about 90 s at the measured rate with `ZINC_THINK_SECONDS=90`, opt-in for now); Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
 | Repeat guard (looping reply) | yes: ends it, `finish_reason: length` | yes | yes: ends it (`zn chat` adds a note) |
 | Doom guard (a failing tool call repeated) | never | never | yes |
 | Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
@@ -475,11 +475,12 @@ bound by that entry's `max_uses`/domains. Opting in to Zinc Auto thinking (API t
 budget/effort exactly (no ask: `high`); with it, Zinc Auto judges the user's typed words.
 `zn claude` sends it (via `ANTHROPIC_CUSTOM_HEADERS` in the environment it sets). `zn chat` (remote) and the web UI are harness clients;
 nothing in settings turns these features on for an API client.
-With no explicit budget or effort (Auto included) the thinking also stops after about 90 s at
-the last measured decode rate (`think_req.TimeCap`: ~900 tokens at 10 tok/s, the level's cap
-from ~91 tok/s; none until a reply has been measured), closed as at a token cap so the model
-answers. `ZINC_THINK_SECONDS` sets the seconds, `0` turns it off (owner decision 2026-12-11:
-8,192 tokens is 11-17 min a tool round at 8-12 tok/s).
+With no explicit budget or effort (Auto included), `ZINC_THINK_SECONDS=90` also stops the
+thinking after about 90 s at the last measured decode rate (`think_req.TimeCap`: ~900 tokens
+at 10 tok/s, the level's cap from ~91 tok/s; none until a reply has been measured), closed as
+at a token cap so the model answers (owner decision 2026-12-11: 8,192 tokens is 11-17 min a
+tool round at 8-12 tok/s). Opt-in for now: the default is `0`, no time cap, until the
+tool-call eval A/B (docs/34) decides.
 
 Remote `zn chat` marks its `/v1/chat/completions` requests with `X-Zinc-Mode: harness`
 (read in `turn_mode.classify` where the mode is decided): the server treats that turn as a
