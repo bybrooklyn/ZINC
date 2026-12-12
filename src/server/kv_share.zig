@@ -2,8 +2,9 @@
 //! counted once (pages.live_bytes) and every other request's KV still to come before its
 //! next check reserved, so N requests cannot each pass against the same share. Short of
 //! room, what costs least to lose goes first (design 2.4): idle conversations already on
-//! disk, prefix entries holding pages no one else does, then idle conversations (saved on
-//! the way out). A request that fits alone but not beside the others waits (Scheduler.admit).
+//! disk, prefix entries holding pages no one else does, then idle conversations no longer
+//! than the request's prompt (a longer one costs more prefill than the request brings).
+//! A request that fits alone but not beside the others waits (Scheduler.admit).
 const std = @import("std");
 const builtin = @import("builtin");
 const engine = @import("../engine/model.zig");
@@ -55,7 +56,7 @@ pub fn settle(s: *Scheduler, slot: usize, own: ?*const Ticket, total: usize) boo
     while (true) {
         st.charge = charge(s, slot, own);
         if (kv_room.shareFits(s.model, st, total)) return true;
-        tally.add(reclaim(s, slot) orelse break);
+        tally.add(reclaim(s, slot, if (own) |t| t.prompt.len else total) orelse break);
         s.reclaimed += 1;
     }
     if (!othersActive(s, slot)) st.charge = 0;
@@ -91,17 +92,19 @@ pub const Freed = enum { saved, entry, idle };
 
 /// Free one holder for `keep`'s request, least valuable first (design 2.4): an idle
 /// conversation already on disk, a prefix entry holding pages no one else does, then an
-/// idle conversation (the shortest, cheapest to prefill again; a parked tool run's last).
-/// null: nothing left.
-pub fn reclaim(s: *Scheduler, keep: usize) ?Freed {
-    if (idleSlot(s, keep, true)) |i| if (s.slots.dropIdle(i)) return .saved;
+/// idle conversation of at most `upto` tokens (the request's prompt: a longer one costs
+/// more to prefill again than the request brings; the shortest first, a parked tool run's
+/// last, saved on the way out). null: nothing left.
+pub fn reclaim(s: *Scheduler, keep: usize, upto: usize) ?Freed {
+    if (idleSlot(s, keep, true, std.math.maxInt(usize))) |i| if (s.slots.dropIdle(i)) return .saved;
     if (s.cache.evictFreeing()) return .entry;
-    if (idleSlot(s, keep, false)) |i| if (s.slots.dropIdle(i)) return .idle;
+    if (idleSlot(s, keep, false, upto)) |i| if (s.slots.dropIdle(i)) return .idle;
     return null;
 }
 
-/// The idle slot holding KV to drop: on disk (by LRU), or not (shortest history first).
-fn idleSlot(s: *Scheduler, keep: usize, on_disk: bool) ?usize {
+/// The idle slot holding KV to drop: on disk (by LRU), or not (shortest history first,
+/// at most `upto` tokens).
+fn idleSlot(s: *Scheduler, keep: usize, on_disk: bool, upto: usize) ?usize {
     var best: ?usize = null;
     var best_key: u64 = 0;
     for (s.slots.sessions, 0..) |*x, i| {
@@ -109,7 +112,7 @@ fn idleSlot(s: *Scheduler, keep: usize, on_disk: bool) ?usize {
         const ss = if (x.*) |*v| v else continue;
         if (s.slots.processing(i) or ownPages(ss, null) == 0) continue;
         const saved = ss.conv != null and ss.conv_saved > 0 and ss.conv_saved == ss.snap_tokens.items.len;
-        if (saved != on_disk) continue;
+        if (saved != on_disk or ss.history.items.len > upto) continue;
         const key: u64 = if (on_disk) s.slots.stats[i].used else (@as(u64, @intFromBool(parkedHome(s, i))) << 48) | ss.history.items.len;
         if (best == null or key < best_key) {
             best = i;
