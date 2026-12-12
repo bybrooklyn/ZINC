@@ -630,16 +630,25 @@ pub const Scheduler = struct {
     /// The reply passed what was last checked: free RAM moves while it grows, so check
     /// again and cut it where its KV no longer fits (finish "length"), never past RAM or
     /// the --ram share. Idle conversations make room for its next stretch (saved, as for a
-    /// prompt); under a --ram plan all of them together stay in it (issue #73). At the
-    /// first token, then every replyFloor() tokens; budget never drops below produced.
+    /// prompt); under a --ram plan the replies running at once share its KV share, counted
+    /// as kv_room counts it (issue #73). At the first token, then every replyFloor()
+    /// tokens; budget never drops below produced.
     fn recheck(s: *Scheduler, t: *Ticket) void {
         const ss = s.sessionOf(t.slot);
-        var fits = engine.kv_room.reach(s.model, &ss.st, t.prompt.len +| t.budget, .keep) -| t.prompt.len;
-        const floor = @max(1, engine.kv_room.replyFloor());
+        const kr = engine.kv_room;
+        var fits = kr.reach(s.model, &ss.st, t.prompt.len +| t.budget, .keep) -| t.prompt.len;
+        const floor = @max(1, kr.replyFloor());
         const sl = @import("slots.zig");
         const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
-        const left = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, floor) * per);
-        if (engine.ram_budget.current != null) fits = @min(fits, t.produced +| left / per);
+        _ = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, floor) * per);
+        if (engine.ram_budget.current) |b| {
+            var others: u64 = 0;
+            for (s.active.items) |x| if (x != t and !x.spec and !x.slot_released) {
+                others +|= kr.heldBytes(s.model, &s.sessionOf(x.slot).st);
+            };
+            const room = (b.kv +| b.sessions) -| others -| kr.heldBytes(s.model, &ss.st);
+            fits = @min(fits, t.produced +| room / @max(1, kr.heldTok(s.model, ss.st.kv_codec)));
+        }
         t.budget = @max(t.produced, @min(t.budget, fits));
         t.checked = t.produced +| floor;
     }

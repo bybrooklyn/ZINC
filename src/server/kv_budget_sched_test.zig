@@ -155,5 +155,31 @@ test "kv budget: under a --ram plan two long replies share it, cut where it is f
         sum += try c.tokens();
     }
     try testing.expect(sum < 1500); // not 2 x 1100: the plan holds about 1200 tokens in all
-    try testing.expect(worst <= cap + 2 * 2 * e.page());
+    try testing.expect(worst <= cap + 2 * 2 * e.page() + slots_mod.perConversation(&e.model, 0)); // pages, and the states the share does not count
+}
+
+test "kv budget: under a plan the slots' budget only evicts: a reply runs to the plan's fit, even at budget 0" {
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    const body = "{\"max_tokens\":500,\"messages\":[{\"role\":\"user\",\"content\":\"abcdefgh\"}]}";
+    const p = try http.promptIds(testing.allocator, &e.tok, .openai, body, .{});
+    defer p.deinit(testing.allocator);
+    const cap = (p.ids.len + 200) * kv_room.heldTok(&e.model, .bf16);
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = cap, .sessions = 0 };
+    var sl = try Slots.init(testing.allocator, &e.model, .{ .output = e.out }, 1, cap);
+    defer sl.deinit();
+    const s = try Scheduler.create(testing.allocator, testing.io, &sl, .{ .chunk = 64 });
+    defer s.destroy();
+    try s.start();
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &sl, .scheduler = s, .tokenizer = &e.tok, .max_tokens = 500, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+    // serve's budget (the plan's share, which also counts recurrent state), then the
+    // governor's under pressure (0: evict every idle conversation)
+    for ([_]usize{ cap, 0 }) |b| {
+        sl.budget = b;
+        var c: Call = .{ .cfg = cfg, .req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ body };
+        c.run();
+        defer testing.allocator.free(c.out);
+        try testing.expectEqual(@as(usize, 200), try c.tokens());
+    }
 }

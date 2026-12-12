@@ -162,6 +162,16 @@ pub fn reach(model: *const Model, st: *const State, total: usize, as: Choice) us
     return n.held +| @as(usize, @intCast(@min(grow, std.math.maxInt(usize))));
 }
 
+/// KV and index-key bytes st holds, as check() counts them against a --ram share.
+pub fn heldBytes(model: *const Model, st: *const State) u64 {
+    return @as(u64, st.pos) * heldTok(model, st.kv_codec);
+}
+
+/// heldBytes a token in `codec` (int8 counted as NVFP4, as check() counts it).
+pub fn heldTok(model: *const Model, codec: KvCodec) u64 {
+    return tokenBytes(model, if (codec == .bf16) .bf16 else .nvfp4) + groupBytes(model) / @max(1, model.cfg.idx_group);
+}
+
 /// What check() weighs for st growing to `total` tokens.
 fn need(model: *const Model, st: *const State, total: usize) Need {
     const nv_ok = model.cfg.head_dim % nvfp4.blk == 0;
@@ -171,8 +181,7 @@ fn need(model: *const Model, st: *const State, total: usize) Need {
     var room: ?u64 = null;
     if (@import("ram_budget.zig").current) |b| {
         const cap = b.kv +| b.sessions;
-        const cur = if (st.kv_codec == .bf16) @as(u64, st.pos) * tokenBytes(model, .bf16) else @as(u64, st.pos) * tokenBytes(model, .nvfp4);
-        room = cap -| cur -| (@as(u64, st.pos) * (groupBytes(model) / @max(1, model.cfg.idx_group)));
+        room = cap -| heldBytes(model, st);
     }
     if (room) |r| free = if (free) |f| @min(f, r) else r;
     return .{
