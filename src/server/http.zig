@@ -451,8 +451,13 @@ fn formatOpenAiResponseWithThinking(alloc: std.mem.Allocator, raw_model_output: 
 }
 
 fn formatOpenAiContent(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool, raw_reasoning: bool) ![]u8 {
+    return formatOpenAiContentPol(alloc, raw_model_output, thinking, raw_reasoning, .{});
+}
+
+fn formatOpenAiContentPol(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool, raw_reasoning: bool, pol: grammar_req.ToolPolicy) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
+        pol: grammar_req.ToolPolicy,
         text: std.ArrayList(u8) = .empty,
         think: std.ArrayList(u8) = .empty,
         tools: std.ArrayList([]u8) = .empty,
@@ -460,7 +465,11 @@ fn formatOpenAiContent(alloc: std.mem.Allocator, raw_model_output: []const u8, t
             switch (ev.kind) {
                 .text => try self.text.appendSlice(self.alloc, ev.data),
                 .thinking => try self.think.appendSlice(self.alloc, ev.data),
-                .tool_call => try self.tools.append(self.alloc, try self.alloc.dupe(u8, ev.data)),
+                .tool_call => {
+                    if (self.pol.no_tools) return;
+                    if (self.pol.single_call and self.tools.items.len > 0) return;
+                    try self.tools.append(self.alloc, try self.alloc.dupe(u8, ev.data));
+                },
                 .stop => {},
             }
         }
@@ -474,7 +483,7 @@ fn formatOpenAiContent(alloc: std.mem.Allocator, raw_model_output: []const u8, t
 
     var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
-    var ctx = Ctx{ .alloc = alloc };
+    var ctx = Ctx{ .alloc = alloc, .pol = pol };
     defer ctx.deinit();
     try dec.feed(raw_model_output, &ctx, Ctx.cb);
     try dec.flush(&ctx, Ctx.cb);
@@ -530,8 +539,13 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
 }
 
 fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool) ![]u8 {
+    return formatAnthropicResponsePol(alloc, raw_model_output, thinking, .{});
+}
+
+fn formatAnthropicResponsePol(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool, pol: grammar_req.ToolPolicy) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
+        pol: grammar_req.ToolPolicy,
         text: std.ArrayList(u8) = .empty,
         think: std.ArrayList(u8) = .empty,
         tools: std.ArrayList([]u8) = .empty,
@@ -539,7 +553,11 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
             switch (ev.kind) {
                 .text => try self.text.appendSlice(self.alloc, ev.data),
                 .thinking => try self.think.appendSlice(self.alloc, ev.data),
-                .tool_call => try self.tools.append(self.alloc, try self.alloc.dupe(u8, ev.data)),
+                .tool_call => {
+                    if (self.pol.no_tools) return;
+                    if (self.pol.single_call and self.tools.items.len > 0) return;
+                    try self.tools.append(self.alloc, try self.alloc.dupe(u8, ev.data));
+                },
                 .stop => {},
             }
         }
@@ -553,7 +571,7 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
 
     var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
-    var ctx = Ctx{ .alloc = alloc };
+    var ctx = Ctx{ .alloc = alloc, .pol = pol };
     defer ctx.deinit();
     try dec.feed(raw_model_output, &ctx, Ctx.cb);
     try dec.flush(&ctx, Ctx.cb);
@@ -633,8 +651,13 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
 }
 
 fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool) ![]u8 {
+    return formatOpenAiSsePol(alloc, raw_model_output, thinking, .{});
+}
+
+fn formatOpenAiSsePol(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool, pol: grammar_req.ToolPolicy) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
+        pol: grammar_req.ToolPolicy,
         out: std.ArrayList(u8) = .empty,
         tool_idx: usize = 0,
         fn cb(self: *@This(), ev: stream_decoder.Event) !void {
@@ -652,6 +675,8 @@ fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []con
                     try self.out.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
                 },
                 .tool_call => {
+                    if (self.pol.no_tools) return;
+                    if (self.pol.single_call and self.tool_idx > 0) return;
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
                     var buf: [384]u8 = undefined;
@@ -671,7 +696,7 @@ fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []con
 
     var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
-    var ctx = Ctx{ .alloc = alloc };
+    var ctx = Ctx{ .alloc = alloc, .pol = pol };
     errdefer ctx.out.deinit(alloc);
     startChunks();
     const role = try roleChunk(alloc, "}\n\n");
@@ -694,8 +719,13 @@ pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8
 }
 
 fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool) ![]u8 {
+    return formatAnthropicSsePol(alloc, raw_model_output, thinking, .{});
+}
+
+fn formatAnthropicSsePol(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool, pol: grammar_req.ToolPolicy) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
+        pol: grammar_req.ToolPolicy,
         out: std.ArrayList(u8) = .empty,
         block_idx: usize = 0,
         saw_tool: bool = false,
@@ -730,6 +760,8 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
                     self.block_idx += 1;
                 },
                 .tool_call => {
+                    if (self.pol.no_tools) return;
+                    if (self.pol.single_call and self.saw_tool) return;
                     if (!self.saw_tool) reqlog.tool();
                     self.saw_tool = true;
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
@@ -756,7 +788,7 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
 
     var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
-    var ctx = Ctx{ .alloc = alloc };
+    var ctx = Ctx{ .alloc = alloc, .pol = pol };
     errdefer ctx.out.deinit(alloc);
     startChunks();
     try ctx.out.print(alloc, "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_zinc_{x}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\n", .{reply_id});
@@ -834,6 +866,8 @@ pub const ReqGenParams = struct {
     include_usage: bool = false,
     timings_per_token: bool = false,
     raw_reasoning: bool = false,
+    no_tools: bool = false, // tool_choice none: no call reaches the client
+    single_call: bool = false, // parallel_tool_calls:false / disable_parallel_tool_use:true
 };
 
 /// Chat completions options this server cannot honor: n above 1, max_tokens of 0 or less
@@ -871,6 +905,9 @@ pub fn genParams(root: ?std.json.ObjectMap, default_max: usize, default_sample: 
     var out = ReqGenParams{ .max_tokens = default_max, .sample = default_sample };
     out.sample.given = 0;
     const obj = root orelse return out;
+    const pol = grammar_req.toolPolicy(obj);
+    out.no_tools = pol.no_tools;
+    out.single_call = pol.single_call;
     if (obj.get("stream_options")) |options| {
         if (options == .object) {
             if (options.object.get("include_usage")) |usage| out.include_usage = usage == .bool and usage.bool;
@@ -1735,11 +1772,11 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
 
         if (api == .responses) {
             const ns = chat_resp.namespaces(tools_arena.allocator(), req_root orelse .empty) catch &.{};
-            return .{ .status = "200 OK", .content_type = "application/json", .body = try responses.format(alloc, raw_out, thinking, request_tools, ns, usage) };
+            return .{ .status = "200 OK", .content_type = "application/json", .body = try responses.formatPol(alloc, raw_out, thinking, request_tools, ns, usage, .{ .no_tools = gp.no_tools, .single_call = gp.single_call }) };
         }
         if (api == .openai) {
-            if (streamOf(doc)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
-            const base = try formatOpenAiContent(alloc, raw_out, thinking, gp.raw_reasoning);
+            if (streamOf(doc)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSsePol(alloc, raw_out, thinking, .{ .no_tools = gp.no_tools, .single_call = gp.single_call }) };
+            const base = try formatOpenAiContentPol(alloc, raw_out, thinking, gp.raw_reasoning, .{ .no_tools = gp.no_tools, .single_call = gp.single_call });
             defer alloc.free(base);
             const stats = ChatTimings.measure(measurements, usage.input, cached);
             const data = try std.json.Stringify.valueAlloc(alloc, .{
@@ -1757,8 +1794,8 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
                 .body = try std.mem.concat(alloc, u8, &.{ base[0 .. base.len - 1], ",", data[1..] }),
             };
         }
-        if (streamOf(doc)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
-        const ant = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking);
+        if (streamOf(doc)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSsePol(alloc, raw_out, thinking, .{ .no_tools = gp.no_tools, .single_call = gp.single_call }) };
+        const ant = try formatAnthropicResponsePol(alloc, raw_out, thinking, .{ .no_tools = gp.no_tools, .single_call = gp.single_call });
         defer alloc.free(ant);
         const zero = "{\"input_tokens\":0,\"output_tokens\":0}}";
         std.debug.assert(std.mem.endsWith(u8, ant, zero));
@@ -1833,6 +1870,17 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
         safe: std.ArrayList(u8) = .empty,
         end_think: ?u32 = null,
         reasoning: usize = 0,
+        ended: bool = false, // single_call: a second call arrived; end there
+        fn onEvent(self: *@This(), ev: stream_decoder.Event) !void {
+            if (ev.kind == .tool_call) {
+                if (self.em.pol.no_tools) return;
+                if (self.em.pol.single_call and self.em.calls > 0) {
+                    self.ended = true;
+                    return;
+                }
+            }
+            try self.em.onEvent(ev);
+        }
         fn onToken(self: *@This(), id: u32) !void {
             if (self.end_think) |e| {
                 if (id == e) self.end_think = null else self.reasoning += 1;
@@ -1842,13 +1890,13 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
             defer tmp.deinit(self.em.alloc);
             try self.tok.appendDecodedToken(self.em.alloc, &tmp, id);
             try self.filt.push(self.em.alloc, tmp.items, &self.safe);
-            try self.dec.feed(self.safe.items, &self.em, Em.onEvent);
-            if (self.filt.hit != null) return error.StopSequence;
+            try self.dec.feed(self.safe.items, self, onEvent);
+            if (self.filt.hit != null or self.ended) return error.StopSequence;
             try checkConnection(self.em.sink.?.fd);
         }
     };
     var live: Live = .{
-        .em = .{ .alloc = alloc, .sink = .{ .fd = fd }, .tools = request_tools, .namespaces = namespaces, .id = responses.newId(), .model = model_id },
+        .em = .{ .alloc = alloc, .sink = .{ .fd = fd }, .tools = request_tools, .namespaces = namespaces, .id = responses.newId(), .model = model_id, .pol = .{ .no_tools = gp.no_tools, .single_call = gp.single_call } },
         .tok = tok,
         .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking),
         .filt = .{ .stops = gp.stops },
@@ -1867,9 +1915,10 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
     defer lm.generation_usage = null;
     defer logUsage(meas, prompt.ids.len, lm);
     const produced = try lm.generateStream(alloc, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &live, Live.onToken);
-    live.em.truncated = cutShort(lm);
-    try live.dec.feed(live.filt.rest(), &live.em, Em.onEvent);
-    try live.dec.flush(&live.em, Em.onEvent);
+    live.em.truncated = cutShort(lm) and !live.ended;
+    // a trailing second call (in the held-back tail) still ends it; the flag is moot now
+    try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
+    try live.dec.flush(&live, Live.onEvent);
     const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced, .reasoning = live.reasoning });
     alloc.free(final);
 }
@@ -1937,6 +1986,8 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
         filt: stops.StopFilter = .{ .stops = &.{} },
         safe: std.ArrayList(u8) = .empty,
         tool_idx: usize = 0,
+        pol: grammar_req.ToolPolicy = .{},
+        ended: bool = false, // single_call: a second call arrived; end there
         chunk_end: []const u8,
         lm: *engine.Session,
         prompt_len: usize,
@@ -1990,6 +2041,11 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
                     try self.emitText("content", ev.data);
                 },
                 .tool_call => {
+                    if (self.pol.no_tools) return;
+                    if (self.pol.single_call and self.tool_idx > 0) {
+                        self.ended = true;
+                        return;
+                    }
                     try self.closeReasoning();
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
@@ -2015,7 +2071,7 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
             try self.filt.push(self.alloc, tmp.items, &self.safe);
             try self.dec.feed(self.safe.items, self, onEvent);
-            if (self.filt.hit != null) return error.StopSequence;
+            if (self.filt.hit != null or self.ended) return error.StopSequence;
             if (self.timings_per_token) try self.emitTiming();
             try checkConnection(self.fd);
         }
@@ -2036,6 +2092,7 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
         .prompt_len = prompt_ids.len,
         .timings_per_token = gp.timings_per_token,
         .raw_reasoning = gp.raw_reasoning,
+        .pol = .{ .no_tools = gp.no_tools, .single_call = gp.single_call },
     };
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
@@ -2095,6 +2152,8 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
         block_idx: usize = 0,
         open: enum { none, thinking, text } = .none,
         saw_tool: bool = false,
+        pol: grammar_req.ToolPolicy = .{},
+        ended: bool = false, // single_call: a second call arrived; end there
 
         /// End the open thinking or text block, if any.
         fn close(self: *@This()) !void {
@@ -2128,6 +2187,11 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
                     try writeAll(self.fd, buf.items);
                 },
                 .tool_call => {
+                    if (self.pol.no_tools) return;
+                    if (self.pol.single_call and self.saw_tool) {
+                        self.ended = true;
+                        return;
+                    }
                     try self.close();
                     if (!self.saw_tool) reqlog.tool();
                     self.saw_tool = true;
@@ -2162,12 +2226,12 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
             try self.filt.push(self.alloc, tmp.items, &self.safe);
             try self.dec.feed(self.safe.items, self, onEvent);
-            if (self.filt.hit != null) return error.StopSequence;
+            if (self.filt.hit != null or self.ended) return error.StopSequence;
             try checkConnection(self.fd);
         }
     };
 
-    var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking), .filt = .{ .stops = gp.stops } };
+    var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking), .filt = .{ .stops = gp.stops }, .pol = .{ .no_tools = gp.no_tools, .single_call = gp.single_call } };
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
     defer ctx.dec.deinit();
@@ -2176,7 +2240,7 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
     defer lm.generation_usage = null;
     defer logUsage(meas, prompt_ids.len, lm);
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
-    reply_truncated = cutShort(lm);
+    reply_truncated = cutShort(lm) and !ctx.ended;
     try ctx.dec.feed(ctx.filt.rest(), &ctx, LiveAnt.onEvent);
     try ctx.dec.flush(&ctx, LiveAnt.onEvent);
     try ctx.close();
@@ -2978,6 +3042,52 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_start") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
+}
+
+test "tool_choice none drops the call; single-call caps at one (buffered)" {
+    const alloc = std.testing.allocator;
+    const one = "<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>";
+    const two = "<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"pwd\",\"arguments\":{}}</tool_call><|im_end|>";
+    const none: grammar_req.ToolPolicy = .{ .no_tools = true };
+    const single: grammar_req.ToolPolicy = .{ .single_call = true };
+    defer reply_stop = null;
+    const OaContent = struct {
+        fn f(a: std.mem.Allocator, raw: []const u8, thinking: bool, pol: grammar_req.ToolPolicy) ![]u8 {
+            return formatOpenAiContentPol(a, raw, thinking, false, pol);
+        }
+    };
+    const cases = [_]struct { format: *const fn (std.mem.Allocator, []const u8, bool, grammar_req.ToolPolicy) anyerror![]u8, call: []const u8, two: usize, finish: []const u8, single_finish: []const u8 }{
+        .{ .format = OaContent.f, .call = "\"tool_calls\":[", .two = 1, .finish = "\"finish_reason\":\"stop\"", .single_finish = "\"finish_reason\":\"tool_calls\"" },
+        .{ .format = formatAnthropicResponsePol, .call = "\"tool_use\"", .two = 3, .finish = "\"stop_reason\":\"end_turn\"", .single_finish = "\"stop_reason\":\"tool_use\"" },
+        .{ .format = formatOpenAiSsePol, .call = "\"tool_calls\":[", .two = 2, .finish = "\"finish_reason\":\"stop\"", .single_finish = "\"finish_reason\":\"tool_calls\"" },
+        .{ .format = formatAnthropicSsePol, .call = "\"tool_use\"", .two = 3, .finish = "\"stop_reason\":\"end_turn\"", .single_finish = "\"stop_reason\":\"tool_use\"" },
+    };
+    for (cases) |case| {
+        const dropped = try case.format(alloc, one, false, none);
+        defer alloc.free(dropped);
+        try std.testing.expect(std.mem.indexOf(u8, dropped, case.call) == null);
+        try std.testing.expect(std.mem.indexOf(u8, dropped, case.finish) != null);
+        const both = try case.format(alloc, two, false, .{});
+        defer alloc.free(both);
+        try std.testing.expectEqual(@as(usize, case.two), std.mem.count(u8, both, case.call));
+        try std.testing.expect(std.mem.indexOf(u8, both, "pwd") != null);
+        const capped = try case.format(alloc, two, false, single);
+        defer alloc.free(capped);
+        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, case.call, "\"tool_use\"")) 2 else 1), std.mem.count(u8, capped, case.call));
+        try std.testing.expect(std.mem.indexOf(u8, capped, case.single_finish) != null);
+        try std.testing.expect(std.mem.indexOf(u8, capped, "pwd") == null);
+    }
+    const resp_none = try responses.formatPol(alloc, one, false, null, &.{}, .{}, none);
+    defer alloc.free(resp_none);
+    try std.testing.expect(std.mem.indexOf(u8, resp_none, "function_call") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_none, "\"status\":\"completed\"") != null);
+    const resp_two = try responses.formatPol(alloc, two, false, null, &.{}, .{}, .{});
+    defer alloc.free(resp_two);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, resp_two, "\"type\":\"function_call\""));
+    const resp_one = try responses.formatPol(alloc, two, false, null, &.{}, .{}, single);
+    defer alloc.free(resp_one);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resp_one, "\"type\":\"function_call\""));
+    try std.testing.expect(std.mem.indexOf(u8, resp_one, "pwd") == null);
 }
 
 test "Anthropic reply cut at a stop string: stop_sequence names it" {
@@ -4554,4 +4664,74 @@ fn acceptCloexec(fd: libc.fd_t) libc.fd_t {
     const c = libc.accept(fd, null, null);
     if (c >= 0) _ = libc.fcntl(c, libc.F.SETFD, @as(c_int, libc.FD_CLOEXEC));
     return c;
+}
+
+test "live emitters: tool_choice none drops the call, single_call ends at the second" {
+    const alloc = std.testing.allocator;
+    var tok = try @import("../tok/grammar_fixture.zig").tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const Run = struct {
+        fn responses(fd: libc.fd_t, a: std.mem.Allocator, lm: *engine.Session, t: *const bpe.Tokenizer, p: Prompt, gp: ReqGenParams) !void {
+            return streamLiveResponses(fd, a, lm, t, p, gp, &.{});
+        }
+    };
+    const head = "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],";
+    const tools = "\"tools\":[{\"name\":\"read_file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"enum\":[\"a\"]}},\"required\":[\"path\"]}}]}";
+    const forced = "\"stream\":true,\"tool_choice\":\"required\",\"max_tokens\":400," ++ tools;
+    const none_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ head ++ "\"tool_choice\":\"none\",\"stream\":true,\"max_tokens\":400," ++ tools;
+    const single_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ head ++ "\"parallel_tool_calls\":false,\"stream\":true,\"max_tokens\":400," ++ tools;
+    const ant_single = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ head ++ "\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true},\"stream\":true,\"max_tokens\":400," ++ tools;
+    const resp_tools = "\"tools\":[{\"type\":\"function\",\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"enum\":[\"a\"]}},\"required\":[\"path\"]}}]";
+    const resp_single = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n{\"input\":\"hi\",\"parallel_tool_calls\":false,\"stream\":true,\"max_output_tokens\":400," ++ resp_tools ++ "}";
+    const Cfg = ServerConfig;
+    const cfg: Cfg = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400 };
+    _ = Run.responses;
+    { // the forced reply really carries a call on this path (control)
+        const body = try socketResponse(alloc, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ head ++ forced);
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_calls\":") != null);
+    }
+    { // none: no call anywhere; grammar is off for none, so the reply is plain text
+        const body = try socketResponse(alloc, cfg, none_req);
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_calls\":") == null);
+        // plain text to the token cap or EOS: never a tool finish
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"finish_reason\":\"tool_calls\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"finish_reason\":\"stop\"") != null or std.mem.indexOf(u8, body, "\"finish_reason\":\"length\"") != null);
+    }
+    { // each live emitter with single_call: at most one call (the grammar-forced reply
+        // carries one; an unconstrained parallel call is capped/stopped at the second)
+        const openai_forced_single = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ head ++ "\"stream\":true,\"tool_choice\":\"required\",\"parallel_tool_calls\":false,\"max_tokens\":400," ++ tools;
+        const body = try socketResponse(alloc, cfg, openai_forced_single);
+        defer alloc.free(body);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"tool_calls\":["));
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"finish_reason\":\"tool_calls\"") != null);
+        const plain = try socketResponse(alloc, cfg, single_req); // only a guarantee: <= 1 call
+        defer alloc.free(plain);
+        try std.testing.expect(std.mem.count(u8, plain, "\"tool_calls\":[") <= 1);
+        const ant_forced = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ head ++ "\"stream\":true,\"tool_choice\":{\"type\":\"any\",\"disable_parallel_tool_use\":true},\"max_tokens\":400," ++ tools;
+        const ant = try socketResponse(alloc, cfg, ant_forced);
+        defer alloc.free(ant);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ant, "\"tool_use\"")); // the call + stop_reason
+        try std.testing.expect(std.mem.indexOf(u8, ant, "\"stop_reason\":\"tool_use\"") != null);
+        const ant_auto = try socketResponse(alloc, cfg, ant_single);
+        defer alloc.free(ant_auto);
+        try std.testing.expect(std.mem.count(u8, ant_auto, "\"tool_use\"") <= 2);
+        const resp_forced = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n{\"input\":\"hi\",\"tool_choice\":\"required\",\"parallel_tool_calls\":false,\"stream\":true,\"max_output_tokens\":400," ++ resp_tools ++ "}";
+        const resp = try socketResponse(alloc, cfg, resp_forced);
+        defer alloc.free(resp);
+        // one event per done line (the SSE frame repeats the type name)
+        try std.testing.expect(std.mem.count(u8, resp, "\"type\":\"response.function_call_arguments.done\"") <= 1);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "function_call") != null or std.mem.indexOf(u8, resp, "\"status\":\"completed\"") != null);
+        const resp_auto = try socketResponse(alloc, cfg, resp_single);
+        defer alloc.free(resp_auto);
+        try std.testing.expect(std.mem.count(u8, resp_auto, "\"type\":\"response.function_call_arguments.done\"") <= 1);
+    }
 }

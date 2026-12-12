@@ -4,6 +4,7 @@ const std = @import("std");
 const stream_decoder = @import("../tok/stream_decoder.zig");
 const tool_call = @import("tool_call.zig");
 const resp_req = @import("../tok/chat_resp.zig");
+const grammar_req = @import("../tok/grammar_req.zig");
 const Value = std.json.Value;
 
 pub const Usage = struct { input: usize = 0, cached: usize = 0, output: usize = 0, reasoning: usize = 0, truncated: bool = false };
@@ -25,6 +26,7 @@ pub fn Emitter(comptime Sink: type) type {
         text: std.ArrayList(u8) = .empty,
         calls: usize = 0,
         truncated: bool = false, // hit max_output_tokens: status "incomplete"
+        pol: grammar_req.ToolPolicy = .{}, // no_tools drops every call; single_call the later ones
         /// Search results the text may cite as [n] (url_citation annotations).
         sources: []const Source = &.{},
 
@@ -234,6 +236,7 @@ pub fn Emitter(comptime Sink: type) type {
         }
 
         pub fn onEvent(self: *Self, ev: stream_decoder.Event) !void {
+            // live path: a dropped second call also ends generation (see http.zig wrappers)
             switch (ev.kind) {
                 .thinking => {
                     try self.start(.reasoning);
@@ -244,7 +247,11 @@ pub fn Emitter(comptime Sink: type) type {
                     try self.start(.message);
                     try self.delta(ev.data);
                 },
-                .tool_call => try self.call(ev.data),
+                .tool_call => {
+                    if (self.pol.no_tools) return;
+                    if (self.pol.single_call and self.calls > 0) return;
+                    try self.call(ev.data);
+                },
                 .stop => {},
             }
         }
@@ -325,16 +332,33 @@ test "newId carries the time above its counter" {
 
 /// The whole reply as one Responses object (no streaming).
 pub fn format(alloc: std.mem.Allocator, raw: []const u8, thinking: bool, tools: ?Value, namespaces: []const []const u8, usage: Usage) ![]u8 {
+    return formatPol(alloc, raw, thinking, tools, namespaces, usage, .{});
+}
+
+pub fn formatPol(alloc: std.mem.Allocator, raw: []const u8, thinking: bool, tools: ?Value, namespaces: []const []const u8, usage: Usage, pol: grammar_req.ToolPolicy) ![]u8 {
     const Null = struct {
         pub fn write(_: @This(), _: []const u8) !void {}
     };
-    var em: Emitter(Null) = .{ .alloc = alloc, .sink = null, .tools = tools, .namespaces = namespaces, .id = newId(), .model = "qwen4-35b-a3b" };
+    var em: Emitter(Null) = .{ .alloc = alloc, .sink = null, .tools = tools, .namespaces = namespaces, .id = newId(), .model = "qwen4-35b-a3b", .pol = pol };
     defer em.deinit();
     var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
     try dec.feed(raw, &em, Emitter(Null).onEvent);
     try dec.flush(&em, Emitter(Null).onEvent);
     return em.finish(usage);
+}
+
+test "no_tools drops the call in the decoder path; single_call keeps the first" {
+    const a = std.testing.allocator;
+    const raw = "<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"pwd\",\"arguments\":{}}</tool_call><|im_end|>";
+    const none = try formatPol(a, raw, false, null, &.{}, .{}, .{ .no_tools = true });
+    defer a.free(none);
+    try std.testing.expect(std.mem.indexOf(u8, none, "function_call") == null);
+    try std.testing.expect(std.mem.indexOf(u8, none, "\"status\":\"completed\"") != null);
+    const capped = try formatPol(a, raw, false, null, &.{}, .{}, .{ .single_call = true });
+    defer a.free(capped);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capped, "\"type\":\"function_call\""));
+    try std.testing.expect(std.mem.indexOf(u8, capped, "pwd") == null);
 }
 
 test "a reply with thinking, text and a tool call becomes three output items" {
