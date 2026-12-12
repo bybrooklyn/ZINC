@@ -282,6 +282,14 @@ pub const Slots = struct {
         st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .used_ns = nowNs(), .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
     }
 
+    /// Evict slot i, not being served (saved first, as every eviction): the scheduler's
+    /// room for a request (kv_share.zig). false: busy or empty.
+    pub fn dropIdle(self: *Slots, i: usize) bool {
+        if (self.sessions[i] == null or self.processing(i)) return false;
+        self.evict(i);
+        return true;
+    }
+
     fn evict(self: *Slots, i: usize) void {
         self.sessions[i].?.saveConv();
         self.sessions[i].?.deinit();

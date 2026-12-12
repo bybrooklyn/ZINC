@@ -289,7 +289,13 @@ pub const Cache = struct {
             const br = b.rank().?;
             if (at == null or r < br or (r == br and e.used < b.used)) at = i;
         };
-        const e = c.entries.swapRemove(at orelse return false);
+        c.removeAt(at orelse return false);
+        return true;
+    }
+
+    /// Entry `at` out: to disk if worth it, its pages and copies freed.
+    fn removeAt(c: *Cache, at: usize) void {
+        const e = c.entries.swapRemove(at);
         c.spillOut(e);
         _ = c.by_key.remove(.{ .hash = e.hash, .len = e.len });
         c.account(e, -1);
@@ -297,6 +303,20 @@ pub const Cache = struct {
         const n = e.len;
         c.drop(e);
         c.lenGone(n);
+    }
+
+    /// evict, among the entries that alone hold some KV page (dropping one frees that page;
+    /// pages a live state shares stay): room for a request (server/kv_share.zig). false: none.
+    pub fn evictFreeing(c: *Cache) bool {
+        var at: ?usize = null;
+        for (c.entries.items, 0..) |e, i| {
+            const r = e.rank() orelse continue;
+            if (!soleHolder(&e.snap)) continue;
+            const b = if (at) |j| c.entries.items[j] else e;
+            const br = b.rank().?;
+            if (at == null or r < br or (r == br and e.used < b.used)) at = i;
+        }
+        c.removeAt(at orelse return false);
         return true;
     }
 
@@ -352,6 +372,14 @@ fn pageCount(s: *const Snapshot) usize {
         n += r.pages.items.len;
     };
     return n;
+}
+
+/// Whether s alone holds one of its KV pages.
+fn soleHolder(s: *const Snapshot) bool {
+    for (s.layers) |l| if (l.kv) |kv| for (kv) |r| for (r.pages.items) |p| {
+        if (@import("../kv/pages.zig").refs(p) == 1) return true;
+    };
+    return false;
 }
 
 /// bytesOf a snapshot of `st`, without making it.
