@@ -476,9 +476,11 @@ fn choose(ordinal: c_int) void {
     const want = if (std.c.getenv("ZINC_GPU")) |v| std.mem.span(v) else "";
     if (std.mem.eql(u8, want, "cpu") or std.mem.eql(u8, want, "metal")) return;
     const hip_on = if (std.c.getenv("ZINC_HIP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    // auto (-1) asks as ordinal 0 does: CUDA when any card answers, the pick after (was
+    // init(-1), always false: an NVIDIA box ran on Vulkan, its display unknown)
     if (std.mem.eql(u8, want, "vulkan")) {
         api = .vulkan;
-    } else if (hip_on or std.mem.eql(u8, want, "cuda") or watch.run(.cuda, zinc_cuda_init, .{ordinal})) {
+    } else if (hip_on or std.mem.eql(u8, want, "cuda") or watch.run(.cuda, zinc_cuda_init, .{@max(ordinal, 0)})) {
         api = .cuda; // (ZINC_HIP=1: the Cuda struct's calls go to hip_hal.c)
     } else api = .vulkan;
 }
@@ -1068,6 +1070,23 @@ test "another thread can use the GPU (serve answers on connection threads)" {
     const th = try std.Thread.spawn(.{}, T.run, .{&ok});
     th.join();
     try std.testing.expect(ok);
+}
+
+test "auto --gpu tries CUDA as --gpu 0 does: an NVIDIA card runs on CUDA, so its display is known" {
+    const kit = @import("../testkit.zig");
+    if (metal or hip or std.c.getenv("ZINC_GPU") != null or !kit.gpuAllowed()) return error.SkipZigTest;
+    // (the probe makes ordinal 0 current: one card, so no other test's device moves)
+    if (zinc_cuda_device_count() != 1) return kit.skip("one CUDA card", .{});
+    const was_chosen = chosen;
+    const was_api = api;
+    defer {
+        chosen = was_chosen;
+        api = was_api;
+    }
+    chosen = false;
+    choose(auto_ordinal);
+    try std.testing.expectEqual(Api.cuda, api);
+    try std.testing.expect(displayOn() != null);
 }
 
 fn fakeCand(ord: c_int, cc: c_int, total_gib: u64) Cand {
