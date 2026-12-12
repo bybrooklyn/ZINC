@@ -210,6 +210,32 @@ test "kv share: the mid-reply recheck counts no entry of its own; another conver
     try testing.expect(s.kv_high - base <= fit * env.per);
 }
 
+test "kv share: beside a peer, a reply's own prefix entries never cut it at a recheck" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const fit = 132; // both whole (48 + 32 and 8 + 40) and a little
+    const env = Env.set(&rig.model, fit);
+    defer env.restore();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .prefix_every = 8 });
+    defer s.destroy();
+    s.cache.min_len = 8;
+    try s.start();
+    var py: [48]u32 = undefined;
+    var pz: [8]u32 = undefined;
+    // y leaves an entry every 8 tokens on its own pages; z decodes beside it the whole time,
+    // so each of y's rechecks counts the others (an own entry counted would cut y)
+    var cs = [_]Client{ greedy(ids(&py, 12), 32), greedy(ids(&pz, 13), 40) };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try st.runAll(s, &rig.model, &cs);
+    try testing.expect(s.cache.entries.items.len >= 5);
+    try expectAlone(&rig, &cs);
+    try testing.expectEqual(@as(u64, 0), s.mem_waits);
+}
+
 test "kv share: a waiting request ends when its client leaves, or past the wait bound (MemoryBusy)" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
