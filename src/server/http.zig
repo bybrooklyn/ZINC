@@ -3773,6 +3773,56 @@ test "Ctrl+C mid-stream: each API's stream gets its normal end" {
     }
 }
 
+test "one live OpenAI stream carries one id, timings and usage chunks too" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+    var outs: [2][]u8 = undefined;
+    for (&outs) |*o| {
+        var fds: [2]libc.fd_t = undefined;
+        try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+        defer _ = libc.close(fds[1]);
+        var ids = [_]u32{ 11, 22, 33, 44, 55 };
+        const gp: ReqGenParams = .{ .max_tokens = 6, .sample = .{}, .include_usage = true, .timings_per_token = true };
+        try streamLiveOpenAi(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+        _ = libc.close(fds[0]);
+        var got: std.ArrayList(u8) = .empty;
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = libc.read(fds[1], &buf, buf.len);
+            if (n <= 0) break;
+            try got.appendSlice(alloc, buf[0..@intCast(n)]);
+        }
+        o.* = try got.toOwnedSlice(alloc);
+    }
+    defer for (outs) |o| alloc.free(o);
+    var first: [2][]const u8 = undefined;
+    for (outs, 0..) |o, k| {
+        var n: usize = 0;
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, o, at, "\"id\":\"")) |i| {
+            const st = i + 6;
+            const end = std.mem.indexOfScalarPos(u8, o, st, '"').?;
+            if (n == 0) first[k] = o[st..end] else try std.testing.expectEqualStrings(first[k], o[st..end]);
+            n += 1;
+            at = end;
+        }
+        try std.testing.expect(n >= 4); // role, deltas, finish, usage
+        try std.testing.expect(std.mem.startsWith(u8, first[k], "chatcmpl-zinc-"));
+    }
+    try std.testing.expect(!std.mem.eql(u8, first[0], first[1]));
+}
+
 test "Anthropic live stream: usage in message_start, the matched stop_sequence at the end" {
     const alloc = std.testing.allocator;
     var ckpt = engine.Checkpoint.init(alloc);
