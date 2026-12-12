@@ -2,6 +2,7 @@ const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
+const mem = @import("../mem/mem.zig");
 const Mat = @import("mat.zig").Mat;
 const diag = @import("diag.zig");
 const tcache = @import("trunk_cache.zig");
@@ -102,6 +103,9 @@ pub const Gpu = struct {
     stream: hal.Stream,
     regions: std.ArrayList(Region) = .empty, // sorted by host address
     resident_bytes: u64 = 0,
+    /// The ledger account weight uploads count in (offload.Options.acct sets it; uploads,
+    /// like `regions`, run on one thread at a time).
+    weights: mem.Vram = .trunk,
     dx: hal.DevPtr = 0,
     dy: hal.DevPtr = 0,
     hx: hal.HostRing = .{},
@@ -198,6 +202,7 @@ pub const Gpu = struct {
             return error.NoGpu;
         }
         errdefer B.shutdown();
+        const free0 = if (B.memInfo()) |m| m.free else 0;
         var src = ptx;
         const mod = loadMod(&src) orelse {
             diag.set("the driver rejected the kernels (needs compute 6.1+ and a CUDA 10.1+ driver)", .{});
@@ -208,6 +213,7 @@ pub const Gpu = struct {
         self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
         self.mod80 = load80(self);
+        if (B.memInfo()) |m| mem.kernels.store(free0 -| m.free, .monotonic); // (the ledger's row)
         self.coop = hal.vulkan() and if (B.info()) |d| d.has_fp16_mma else false;
         errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
@@ -781,7 +787,7 @@ pub const Gpu = struct {
         var hold: ?[]u8 = null;
         defer if (hold) |h| self.gpa.free(h);
         const src = try tcache.rawBytes(self.gpa, self.cache, &.{m}, &hold);
-        const dev = try B.alloc(m.data.len);
+        const dev = try B.allocFor(self.weights, m.data.len);
         errdefer B.free(dev);
         // On the kernels' stream, and waited for: a default-stream copy from pageable memory
         // can return before the data lands, and a non-blocking stream does not wait for it.
@@ -905,7 +911,7 @@ pub const Gpu = struct {
         std.debug.assert(buf.len == rows * rb);
         // room first: the inserts below cannot fail, so no record outlives a freed buffer
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
-        const dev = try B.alloc(buf.len);
+        const dev = try B.allocFor(self.weights, buf.len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
@@ -938,7 +944,7 @@ pub const Gpu = struct {
         const buf = try tcache.q6Rows(self.gpa, self.cache, ms, rb, &hold);
         std.debug.assert(buf.len == rows * rb);
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
-        const dev = try B.alloc(buf.len);
+        const dev = try B.allocFor(self.weights, buf.len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
@@ -982,7 +988,7 @@ pub const Gpu = struct {
         const len = buf.len;
         var at: usize = 0;
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
-        const dev = try B.alloc(len);
+        const dev = try B.allocFor(self.weights, len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
@@ -1216,9 +1222,14 @@ pub const Gpu = struct {
         return f;
     }
 
-    /// n floats of VRAM, zeroed.
+    /// n floats of VRAM, zeroed (the ledger's `untagged`: allocFor names the account).
     pub fn allocF32(self: *Gpu, n: usize) !hal.DevPtr {
-        const d = try B.alloc(@max(1, n) * 4);
+        return self.allocFor(.untagged, n);
+    }
+
+    /// n floats of VRAM, zeroed, counted in account `a`.
+    pub fn allocFor(self: *Gpu, a: mem.Vram, n: usize) !hal.DevPtr {
+        const d = try B.allocFor(a, @max(1, n) * 4);
         errdefer B.free(d);
         const z = try self.gpa.alloc(f32, @max(1, n));
         defer self.gpa.free(z);
@@ -1517,7 +1528,7 @@ pub const Gpu = struct {
         if (w_bytes <= self.q6w_cap and y_bytes <= self.q6y_cap) return;
         try self.segEnd(); // allocating syncs: not inside a capture
         if (w_bytes > self.q6w_cap) {
-            var p = B.alloc(w_bytes) catch |e| {
+            var p = B.allocFor(.scratch, w_bytes) catch |e| {
                 hal.noteGrowFail("gpu.ensureQ6", w_bytes);
                 return e;
             };
@@ -1527,7 +1538,7 @@ pub const Gpu = struct {
             _ = &p;
         }
         if (y_bytes > self.q6y_cap) {
-            const p = B.alloc(y_bytes) catch |e| {
+            const p = B.allocFor(.scratch, y_bytes) catch |e| {
                 hal.noteGrowFail("gpu.ensureQ6", y_bytes);
                 return e;
             };
@@ -1635,12 +1646,12 @@ pub const Gpu = struct {
     pub fn ensureBq(self: *Gpu, bytes: usize) !void {
         if (bytes <= self.bcap) return;
         try self.segEnd(); // allocating syncs: not inside a capture
-        const bq = B.alloc(bytes) catch |e| {
+        const bq = B.allocFor(.scratch, bytes) catch |e| {
             hal.noteGrowFail("gpu.ensureBq", bytes);
             return e;
         };
         errdefer B.free(bq);
-        const bs = B.alloc(bytes / 16) catch |e| {
+        const bs = B.allocFor(.scratch, bytes / 16) catch |e| {
             hal.noteGrowFail("gpu.ensureBq", bytes / 16);
             return e;
         };
@@ -1755,9 +1766,9 @@ pub const Gpu = struct {
         }
         if (self.n_xslots == self.xslots.len) return null;
         const sl = &self.xslots[self.n_xslots];
-        const xq = try B.alloc(cols);
+        const xq = try B.allocFor(.scratch, cols);
         errdefer B.free(xq);
-        sl.* = .{ .src = x, .cols = cols, .xq = xq, .xs = try B.alloc(cols / 64 * 4) };
+        sl.* = .{ .src = x, .cols = cols, .xq = xq, .xs = try B.allocFor(.scratch, cols / 64 * 4) };
         self.n_xslots += 1;
         return sl;
     }
@@ -1972,12 +1983,12 @@ pub const Gpu = struct {
         // Alloc-before-free: the new pair first, so a refused grow keeps the old
         // scratch usable (never traded for a hole that may not fit). The caller
         // falls back for this call; the next smaller request still runs.
-        const dx = B.alloc(cap * 4) catch |e| {
+        const dx = B.allocFor(.scratch, cap * 4) catch |e| {
             hal.noteGrowFail("gpu.reserve", cap * 4);
             return e;
         };
         errdefer B.free(dx);
-        const dy = B.alloc(cap * 4) catch |e| {
+        const dy = B.allocFor(.scratch, cap * 4) catch |e| {
             hal.noteGrowFail("gpu.reserve", cap * 4);
             return e;
         };

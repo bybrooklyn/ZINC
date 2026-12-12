@@ -1,4 +1,5 @@
 const std = @import("std");
+const mem = @import("../mem/mem.zig");
 
 pub const DevPtr = u64;
 pub const Stream = ?*anyopaque;
@@ -260,6 +261,47 @@ pub fn timedLoad(comptime Ctx: type, ctx: Ctx, comptime load: anytype, needs_jit
     return load(ctx);
 }
 
+/// The ledger's side in the HAL (mem.zig): each live device allocation's account and size,
+/// so `free` gives back to the account that took it. 0 and unknown pointers give nothing.
+pub const ledger = struct {
+    var lock: std.atomic.Mutex = .unlocked;
+    var map: std.AutoHashMapUnmanaged(DevPtr, Tag) = .empty;
+    pub const Tag = struct { acct: mem.Vram, bytes: u64 };
+
+    fn take() void {
+        while (!lock.tryLock()) std.atomic.spinLoopHint();
+    }
+    pub fn note(p: DevPtr, a: mem.Vram, bytes: u64) void {
+        if (p == 0) return;
+        take();
+        defer lock.unlock();
+        const g = map.getOrPut(std.heap.c_allocator, p) catch return; // (uncounted, then)
+        if (g.found_existing) mem.vram.getPtr(g.value_ptr.acct).give(g.value_ptr.bytes);
+        g.value_ptr.* = .{ .acct = a, .bytes = bytes };
+        mem.vram.getPtr(a).take(bytes);
+    }
+    pub fn drop(p: DevPtr) void {
+        if (p == 0) return;
+        take();
+        defer lock.unlock();
+        const kv = map.fetchRemove(p) orelse return;
+        mem.vram.getPtr(kv.value.acct).give(kv.value.bytes);
+    }
+    /// The context is gone: nothing is held.
+    pub fn clear() void {
+        take();
+        defer lock.unlock();
+        map.clearAndFree(std.heap.c_allocator);
+        mem.vramReset();
+    }
+    /// Tests: p's account and size.
+    pub fn of(p: DevPtr) ?Tag {
+        take();
+        defer lock.unlock();
+        return map.get(p);
+    }
+};
+
 /// Apple GPUs run the Metal HAL (metal.zig); elsewhere CUDA or Vulkan, picked at init.
 pub const metal = @import("builtin").os.tag.isDarwin();
 pub const Backend = if (metal) @import("metal.zig").Backend else Dispatch;
@@ -323,6 +365,7 @@ const Dispatch = struct {
     }
     pub fn shutdown() void {
         if (vulkan()) Vk.shutdown() else Cuda.shutdown();
+        ledger.clear();
     }
     pub fn info() ?DevInfo {
         return if (vulkan()) Vk.info() else Cuda.info();
@@ -344,13 +387,19 @@ const Dispatch = struct {
         };
         return .{ .free = m.free, .total = m.total };
     }
+    /// Device memory counted in `untagged` (allocFor names the account).
     pub fn alloc(bytes: usize) !DevPtr {
-        if (!first_alloc.load(.monotonic) and !first_alloc.swap(true, .acq_rel)) { // the driver's first
+        return allocFor(.untagged, bytes);
+    }
+    /// Device memory counted in account `a` until `free`.
+    pub fn allocFor(a: mem.Vram, bytes: usize) !DevPtr {
+        const p = if (!first_alloc.load(.monotonic) and !first_alloc.swap(true, .acq_rel)) blk: { // the driver's first
             const t = watch.begin(if (vulkan()) .vulkan else .cuda);
             defer watch.end(t);
-            return allocNow(bytes);
-        }
-        return allocNow(bytes);
+            break :blk try allocNow(bytes);
+        } else try allocNow(bytes);
+        ledger.note(p, a, bytes);
+        return p;
     }
     var first_alloc = std.atomic.Value(bool).init(false);
     fn allocNow(bytes: usize) !DevPtr {
@@ -375,12 +424,20 @@ const Dispatch = struct {
         if (!vulkan()) Cuda.vaFree(p, bytes);
     }
     pub fn vmmMap(p: DevPtr, bytes: usize) !u64 {
-        return if (vulkan()) error.Unsupported else Cuda.vmmMap(p, bytes);
+        return vmmMapFor(.untagged, p, bytes);
+    }
+    /// vmmMap counted in account `a` until vmmUnmap.
+    pub fn vmmMapFor(a: mem.Vram, p: DevPtr, bytes: usize) !u64 {
+        const h = if (vulkan()) return error.Unsupported else try Cuda.vmmMap(p, bytes);
+        ledger.note(p, a, bytes);
+        return h;
     }
     pub fn vmmUnmap(p: DevPtr, bytes: usize, h: u64) void {
+        ledger.drop(p);
         if (!vulkan()) Cuda.vmmUnmap(p, bytes, h);
     }
     pub fn free(ptr: DevPtr) void {
+        ledger.drop(ptr);
         if (vulkan()) Vk.free(ptr) else Cuda.free(ptr);
     }
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
@@ -443,10 +500,14 @@ const Dispatch = struct {
         if (vulkan() or hip or metal) return null;
         return Cuda.hostMap(p);
     }
+    /// Pinned host memory, counted in RAM's `staging`.
     pub fn allocHostRing(bytes: usize) !HostRing {
-        return if (vulkan()) Vk.allocHostRing(bytes) else Cuda.allocHostRing(bytes);
+        const r = if (vulkan()) try Vk.allocHostRing(bytes) else try Cuda.allocHostRing(bytes);
+        mem.ram.getPtr(.staging).take(r.bytes);
+        return r;
     }
     pub fn freeHostRing(ring: *HostRing) void {
+        if (ring.host_ptr != null) mem.ram.getPtr(.staging).give(ring.bytes);
         if (vulkan()) Vk.freeHostRing(ring) else Cuda.freeHostRing(ring);
     }
     /// PTX for CUDA; Vulkan loads its embedded SPIR-V and ignores it.

@@ -60,6 +60,7 @@ pub const Backend = struct {
     }
     pub fn shutdown() void {
         zinc_mtl_shutdown();
+        hal.ledger.clear();
     }
     pub fn info() ?hal.DevInfo {
         var d: hal.DevInfo = undefined;
@@ -82,12 +83,19 @@ pub const Backend = struct {
         return 0; // Metal has no sticky context code; failures are per-call
     }
     pub fn alloc(bytes: usize) !DevPtr {
+        return allocFor(.untagged, bytes);
+    }
+    /// As hal's: counted in account `a` until free.
+    pub fn allocFor(a: @import("../mem/mem.zig").Vram, bytes: usize) !DevPtr {
         if (hal.ctxDead()) return error.GpuDead;
         if (hal.refuse_above) |r| if (bytes > r) return error.GpuOom;
         const p = zinc_mtl_buf_alloc(bytes);
-        return if (p != 0) p else error.GpuOom;
+        if (p == 0) return error.GpuOom;
+        hal.ledger.note(p, a, bytes);
+        return p;
     }
     pub fn free(ptr: DevPtr) void {
+        hal.ledger.drop(ptr);
         zinc_mtl_buf_free(ptr);
     }
     /// No virtual memory here: xslab.zig falls back to one fixed allocation.
@@ -99,6 +107,9 @@ pub const Backend = struct {
     }
     pub fn vaFree(_: DevPtr, _: usize) void {}
     pub fn vmmMap(_: DevPtr, _: usize) !u64 {
+        return error.Unsupported;
+    }
+    pub fn vmmMapFor(_: @import("../mem/mem.zig").Vram, _: DevPtr, _: usize) !u64 {
         return error.Unsupported;
     }
     pub fn vmmUnmap(_: DevPtr, _: usize, _: u64) void {}
