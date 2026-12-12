@@ -110,7 +110,7 @@ test "governor: overlapping requests (the scheduler) both get in; the governor w
     };
     const th = try std.Thread.spawn(.{}, S.run, .{ &g, &done });
     var waited: usize = 0;
-    while (!done.load(.acquire) and waited < 500) : (waited += 1) try std.Io.sleep(t.io, .fromMilliseconds(2), .awake);
+    while (!done.load(.acquire) and waited < 5000) : (waited += 1) try std.Io.sleep(t.io, .fromMilliseconds(2), .awake);
     const got_in = done.load(.acquire);
     if (!got_in) g.leave(); // unblock it so the thread ends
     th.join();

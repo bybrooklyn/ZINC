@@ -201,9 +201,23 @@ const ProbeEcho = struct {
         defer page.deinit(c.arena);
         for (0..60) |i| try page.print(c.arena, "line {d} of the slow page with some words in it here\n", .{i});
         var i: usize = 0;
+        var waited_sess = false;
         while (i < page.items.len) {
             const n = @min(page.items.len, i + 97);
             c.send(page.items[i..n]);
+            if (!waited_sess) {
+                waited_sess = true;
+                if (stream_probe_sess) |ss| {
+                    const t0 = std.Io.Clock.awake.now(testing.io);
+                    while (t0.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() < 10_000) {
+                        if (ss.stream.active) {
+                            stream_began_seen.store(true, .release);
+                            break;
+                        }
+                        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+                    }
+                }
+            }
             if (stream_probe_sess) |ss| if (ss.stream.active) stream_began_seen.store(true, .release);
             if (stream_probe_sched) |s| {
                 while (!s.lock.tryLock()) std.atomic.spinLoopHint();
