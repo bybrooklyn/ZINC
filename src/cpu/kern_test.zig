@@ -122,6 +122,63 @@ test "gemv and gemm of every table and format equal the oracle bit for bit" {
     }
 }
 
+// Negative control for the oracle above: flip one packed weight bit and assert every
+// table's output changes; a kernel that ignored that byte would pass an oracle-vs-table check
+// on corrupted data while being wrong on real weights.
+test "negative control: flipping one packed weight bit breaks the oracle comparison" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xc0ffee);
+    const rnd = prng.random();
+    const rows, const cols = .{ 13, 256 };
+    const aq = try a.alignedAlloc(i8, .@"64", cols);
+    for (aq) |*v| v.* = rnd.intRangeAtMost(i8, -127, 127);
+    const sum = try a.alloc(i32, cols / 64);
+    const sc = try a.alloc(f32, cols / 64);
+    for (sum, sc, 0..) |*s, *c, g| {
+        s.* = 0;
+        for (aq[g * 64 ..][0..64]) |v| s.* += v;
+        c.* = 0.02;
+    }
+    var buf: [5]*const kern.Table = undefined;
+    const tables = kern.available(&buf);
+    for (Kind.all ++ [_]Kind{.tcq3}) |kd| {
+        const nrt = (rows + 7) / 8;
+        const ng = cols / 128;
+        const data = try a.alignedAlloc(u8, .@"64", nrt * ng * kd.tileBytes() + 64); // BP3 reads past
+        rnd.bytes(data);
+        const scl = try a.alloc(u16, nrt * ng * 8);
+        for (scl) |*s| s.* = @bitCast(@as(f16, @floatCast((rnd.float(f32) - 0.3) * 0.03)));
+        var m = xmat.XMat.init(kd, rows, cols, data.ptr, scl.ptr);
+        var table: xmat.TcqTable = undefined;
+        rnd.bytes(&table);
+        if (kd == .tcq3) m.table = &table;
+        var clean: [64]f32 = undefined;
+        var dirty: [64]f32 = undefined;
+        gemv(&kern.scalar, &m, aq.ptr, sum.ptr, sc.ptr, &clean);
+        // one bit in the packed data (tile 0, byte 7: a weight of row 0..7, group 0); a
+        // kernel that ignored that byte still matches the oracle on corrupted data, so the
+        // check that must fail is corrupted output vs the clean oracle output.
+        // every table must see it: one that ignored the byte is what the control is for
+        data[7] ^= 0x01;
+        for (tables) |k| {
+            gemv(k, &m, aq.ptr, sum.ptr, sc.ptr, &dirty);
+            const u: []const u32 = @ptrCast(clean[0..rows]);
+            const v: []const u32 = @ptrCast(dirty[0..rows]);
+            if (std.mem.eql(u32, u, v)) {
+                std.debug.print("negative control {s} {s}: flipping packed byte 7 changed nothing\n", .{ @tagName(k.isa), @tagName(kd) });
+                return error.TestUnexpectedResult;
+            }
+        }
+        data[7] ^= 0x01; // restore: every table must again match the clean oracle
+        for (tables) |k| {
+            gemv(k, &m, aq.ptr, sum.ptr, sc.ptr, &dirty);
+            try same(clean[0..rows], dirty[0..rows]);
+        }
+    }
+}
+
 // (audit HIGH) simulated AVX2-only set (avx512f/bw/vnni/gfni/vbmi cleared) picks avx2_table; full set picks x86.
 test "audit-isa: AVX2-only picks avx2_table" {
     if (@import("builtin").cpu.arch != .x86_64) return @import("../testkit.zig").skip("x86 only", .{});
