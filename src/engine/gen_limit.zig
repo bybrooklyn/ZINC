@@ -6,9 +6,10 @@ const std = @import("std");
 
 pub const Why = enum { wall, idle };
 
-/// serve's defaults. Wall: an hour is 36K-65K tokens at a GTX 1080's 10-18 tok/s (past
-/// Qwen's advised 32K reply); on a fast GPU max_tokens ends a reply long before. Idle: five
-/// minutes in which the model finishes no step for anyone is a stall, not a slow box.
+/// serve's defaults, per generation (a tool loop's every step, prefill included). Wall: an
+/// hour is 36K tokens at 10 tok/s, past Qwen's advised 32K reply; at 85 tok/s max_tokens
+/// (131072) ends a reply first. Idle: five minutes in which the model finishes no step
+/// for anyone is a stall, not a slow box.
 pub const default_timeout_s: u64 = 3600;
 pub const default_idle_s: u64 = 300;
 
