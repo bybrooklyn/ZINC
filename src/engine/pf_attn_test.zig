@@ -132,7 +132,10 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
         std.debug.print("gathered K/V: no VRAM ({d} MB free)\n", .{gpu.freeVram() >> 20});
         return error.SkipZigTest;
     };
-    defer x.deinit();
+    var live = true;
+    defer if (live) x.deinit();
+    const gather = @import("../mem/mem.zig").ram.getPtr(.gather);
+    const g0 = gather.get();
     const out = try gpu.allocF32(n * qd);
     defer gpu.freeDev(out);
     const got = try gpa.alloc(f32, n * qd);
@@ -142,6 +145,8 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
     var want: [qd]f32 = undefined;
     for ([_]bool{ false, true }) |nv4| {
         try testing.expect(try x.gatherAttend(&as, nv4, p0, n, q, sel, out));
+        // the ledger: the staged rows are `gather`'s while x holds them
+        try testing.expectEqual(g0 + std.mem.sliceAsBytes(x.gk).len, gather.get());
         try gpu.get(got, out);
         var worst: f32 = 0;
         for (0..n) |t| {
@@ -159,6 +164,9 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
         try testing.expect(worst < @as(f32, if (nv4) 2e-2 else if (x.ftc != null) 2e-4 else 1e-5)); // TC: F16 K/V
     }
     try testing.expect(!gpu.failed);
+    live = false;
+    x.deinit();
+    try testing.expectEqual(g0, gather.get());
 }
 
 test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU prefill (tiny model)" {

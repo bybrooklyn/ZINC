@@ -18,6 +18,7 @@ const AttnState = @import("attn.zig").AttnState;
 const State = @import("state.zig").State;
 const Rows = @import("../kv/pages.zig").Rows;
 const diag = @import("diag.zig");
+const mem = @import("../mem/mem.zig");
 const Ptr = hal.DevPtr;
 
 const reserve: u64 = 300 << 20; // VRAM left free
@@ -206,7 +207,11 @@ pub const PfAttn = struct {
         }
         gathered += 1;
         const kvd: usize = x.nkv * x.hd;
-        if (x.gk.len < 2 * rows * kvd) x.gk = try x.gpa.realloc(x.gk, 2 * rows * kvd);
+        if (x.gk.len < 2 * rows * kvd) {
+            const was = x.gk.len * 2; // the ledger's `gather` (mem.zig)
+            x.gk = try x.gpa.realloc(x.gk, 2 * rows * kvd);
+            mem.ram.getPtr(.gather).resize(was, x.gk.len * 2);
+        }
         const sk = x.gk[0 .. rows * kvd];
         const sv = x.gk[rows * kvd ..][0 .. rows * kvd];
         var r: usize = 0;
@@ -261,6 +266,7 @@ pub const PfAttn = struct {
 
     pub fn deinit(x: *PfAttn) void {
         B.syncStream(x.gpu.stream) catch {};
+        mem.ram.getPtr(.gather).resize(x.gk.len * 2, 0);
         x.gpa.free(x.gk);
         x.gpa.free(x.gmap);
         x.gpa.free(x.gsel);
