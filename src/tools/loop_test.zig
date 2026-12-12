@@ -22,6 +22,8 @@ const Script = struct {
     /// set during the first step (the "answer now" race in tests)
     flag: ?*std.atomic.Value(bool) = null,
     truncated: bool = false,
+    /// the reply never closes its thinking (every token is reasoning)
+    open_think: bool = false,
 
     fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const s: *Script = @ptrCast(@alignCast(ctx));
@@ -33,7 +35,7 @@ const Script = struct {
         var calls: std.ArrayList([]const u8) = .empty;
         var rest = text;
         while (std.mem.indexOf(u8, rest, "<tool_call>")) |at| {
-            const end = std.mem.indexOf(u8, rest, "</tool_call>").?;
+            const end = std.mem.indexOf(u8, rest, "</tool_call>") orelse break; // a call the cut left open
             try calls.append(a, rest[at + "<tool_call>".len .. end]);
             rest = rest[end + "</tool_call>".len ..];
         }
@@ -41,7 +43,7 @@ const Script = struct {
         const reused = if (s.last.len > 0 and std.mem.startsWith(u32, prompt, s.last)) s.last.len else 0;
         const ids = try s.tok.encode(a, text);
         s.last = try std.mem.concat(a, u32, &.{ prompt, ids });
-        return .{ .ids = ids, .calls = calls.items, .reused = reused, .truncated = s.truncated };
+        return .{ .ids = ids, .calls = calls.items, .reused = reused, .truncated = s.truncated, .reasoning = if (s.open_think) ids.len else 0 };
     }
 };
 
@@ -532,7 +534,8 @@ test "a client tool ends the turn; the step limit ends it without tools" {
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 3 }, .{ .prompt = prompt, .thinking = true }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
         try testing.expectEqual(@as(usize, 3), o.gens.len);
-        try testing.expectEqual(@as(usize, 2), o.steps.len);
+        try testing.expectEqual(@as(usize, 3), o.steps.len); // the last one did not run
+        try testing.expectEqualStrings("Not run (step limit)", o.steps[2].summary);
         try testing.expectEqual(loop.Choice.none, script.choices.items[2]);
         const p1 = try tok.decode(a, script.prompts.items[1]);
         try testing.expect(std.mem.endsWith(u8, p1, "<|im_start|>assistant\n<think>"));
@@ -558,7 +561,53 @@ test "B5: a tool call on the last step is not dropped silently (finish length, n
     try testing.expect(std.mem.endsWith(u8, o.content, "\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]"));
     // a stored conversation rebuilds its text from the parts (conv_tools.run): the note is there too
     try testing.expect(std.mem.endsWith(u8, o.content_parts[o.content_parts.len - 1], "[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]"));
-    try testing.expectEqual(@as(usize, 1), o.steps.len);
+    // the call that ran, then the last step's call as a step that says it did not run
+    try testing.expectEqual(@as(usize, 2), o.steps.len);
+    try testing.expect(o.steps[0].ok);
+    try testing.expectEqualStrings("Not run (step limit)", o.steps[1].summary);
+    try testing.expectEqual(@as(usize, 1), o.steps[1].round);
+    try testing.expectEqual(@as(usize, 2), script.prompts.items.len); // nothing generated after
+    // the stored ids answer both calls, then the note (they extend the session's tokens)
+    try testing.expectEqualStrings(call_rf ++ tool_turn ++ call_rf ++ "<|im_end|>\n<|im_start|>tool\nNot run: the step limit was reached before this call ran.\n<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]", try tok.decode(a, o.ids[prompt.len..]));
+}
+
+/// The tool turn after call_rf, up to the next reply's open (thinking off).
+const tool_turn = "<|im_end|>\n<|im_start|>tool\npage for a\n<|im_end|>\n<|im_start|>assistant\n<think></think>";
+
+test "a turn that ends with no reply to its calls: the ids hold their results, never an open call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const half = "<tool_call>\n<function=read_file>\n<parameter=path>\n";
+    const cases = [_]struct { reply: []const u8, thinking: bool, steps: usize, want: []const u8, open: bool = false }{
+        // cut (a time cap, max_tokens) after a complete call: it ran; an empty answer follows
+        .{ .reply = call_rf, .thinking = false, .steps = 1, .want = call_rf ++ tool_turn },
+        .{ .reply = call_rf, .thinking = true, .steps = 1, .want = call_rf ++ "<|im_end|>\n<|im_start|>tool\npage for a\n<|im_end|>\n<|im_start|>assistant\n<think></think>" },
+        // cut inside a call: what was written of it never ran, so the ids end before it
+        .{ .reply = "Let me look." ++ half, .thinking = false, .steps = 0, .want = "Let me look." },
+        // a call ran, the next was cut mid-way: the first keeps its result, the second goes
+        .{ .reply = call_rf ++ half, .thinking = false, .steps = 1, .want = call_rf ++ tool_turn },
+        // cut in its thinking: the ids close it, as the stored reasoning renders
+        .{ .reply = "Hmm, let me", .thinking = true, .steps = 0, .want = "Hmm, let me</think>", .open = true },
+    };
+    for (cases) |c| {
+        const prompt = try tok.encode(a, "hi");
+        var script: Script = .{ .tok = &tok, .replies = &.{c.reply}, .truncated = true, .open_think = c.open };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = c.thinking }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqualStrings("length", o.finish());
+        try testing.expectEqual(c.steps, o.steps.len);
+        try testing.expectEqual(@as(usize, 1), script.prompts.items.len); // nothing generated after
+        try testing.expectEqualStrings(c.want, try tok.decode(a, o.ids[prompt.len..]));
+        try testing.expectEqual(c.steps > 0, o.ids_steps); // a stored reply splices them as "steps"
+    }
 }
 
 test "answer now during a tool round cancels the call (pairing kept) and an answer follows" {

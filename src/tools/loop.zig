@@ -240,6 +240,8 @@ pub const Outcome = struct {
     harness_warm: bool = false,
     /// The turn stopped because its next step did not fit the context (finish "length").
     context_full: bool = false,
+    /// `ids` past the first prompt hold tool turns (a stored reply's ids_span "steps").
+    ids_steps: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
     /// The turn's sources: one number per page (n, title, url, domain, date).
@@ -401,6 +403,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 std.debug.print("zn: tool loop stopped at step {d}: the next step does not fit ({s}, {d} tokens)\n", .{ n, @errorName(e), ids.len });
                 try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"context_full\",\"step\":{d},\"tokens\":{d},\"error\":\"{s}\",\"message\":\"{s}\"}}", .{ n, ids.len, @errorName(e), context_full_text }) });
                 try sink.send(.{ .round_end = n });
+                o.ids = try closeThink(a, env.tok, turn.thinking, ids); // the last results stay answered
                 break;
             }
             return e;
@@ -414,24 +417,31 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             o.round.next_token_ms += @as(f64, @floatFromInt(nt)) / std.time.ns_per_ms;
         }
         try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .reasoning = r.reasoning, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
+        const ids_before = ids;
         const history = try std.mem.concat(a, u32, &.{ ids, r.ids });
         o.ids = history;
         o.truncated = r.truncated;
         o.stop = r.stop;
         if (r.answered_now) o.answered_now = true; // its thinking was closed: an answer, not a tool round
-        if (last and r.calls.len > 0) {
-            // the last step still called a tool: say so, never drop it silently
-            o.truncated = true;
-            // through the tee: content, this round's part (what a stored conversation keeps) and out
-            try sink.send(.{ .content = "\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]" });
+        if (r.calls.len == 0) {
+            // the turn ends on this reply with no call to run: one it left open (a cut) or that
+            // the generator dropped (a stop string, a server stop) is not in its ids, which end
+            // before it, so no call is replayed without a result
+            o.ids = try std.mem.concat(a, u32, &.{ ids, r.ids[0..beforeCalls(env.tok, r)] });
+            // cut in its thinking (a cap, max_tokens): closed, so the ids are what the stored
+            // reasoning renders as
+            if (r.reasoning >= r.ids.len) o.ids = try closeThink(a, env.tok, turn.thinking, o.ids);
+            break;
         }
-        if (r.calls.len == 0 or last) break;
         // a truncated generation that already completed calls still runs them (below),
         // then ends: dropping completed calls would lose their tool_start/tool_end.
         // "Answer now" while this step generated: its calls are cancelled (pairing kept
         // below), never run; the answer follows with no tools.
         const now_flag = out.answer_now != null and out.answer_now.?.load(.acquire);
         if (now_flag) finishing = true;
+        // calls not run: the last step's (never dropped silently: each says it did not run,
+        // and the turn ends with a note, finish "length"), or answer now's (an answer follows)
+        const cut: ?Cut = if (last) .limit else if (finishing) .answer_now else null;
         const t_decode = nowNs();
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
         var client: std.ArrayList(Call) = .empty;
@@ -447,7 +457,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             }
         } else |_| {}
         for (r.calls) |raw| {
-            const p = try tool_call.parse(a, raw, offered_tools);
+            // (the last step was not asked for calls: one it wrote anyway may not parse)
+            const p = tool_call.parse(a, raw, offered_tools) catch |e| if (cut == .limit) tool_call.Parsed{ .name = "unknown_tool", .arguments = try a.dupe(u8, "{}") } else return e;
             // truncated: a looping generation repeats one call; run each distinct (name+args) once
             if (r.truncated) {
                 var dup = false;
@@ -462,7 +473,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 if (dup) continue;
             }
             // only built-ins this turn offered: without the grammar a page could name any
-            if (env.reg.find(p.name) != null and offered(offered_tools, p.name)) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
+            // only built-ins this turn offered: without the grammar a page could name any
+            // (the step limit's calls all stay here, as steps that did not run)
+            if (cut == .limit or (env.reg.find(p.name) != null and offered(offered_tools, p.name))) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }
         {
             const d = nowNs() - t_decode;
@@ -487,11 +500,11 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         defer freeStreamers(&pending);
         // Once one call in a step does not stream, stop streaming for the
         // step: later calls would re-base on [] and evict the session cache.
-        var streamable = env.prefill != null and serial and !finishing;
-        const called = if (serial) try a.alloc(Called, builtin.items.len) else try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
+        var streamable = env.prefill != null and serial and cut == null;
+        const called = if (serial) try a.alloc(Called, builtin.items.len) else try runRound(o, env, turn.conversation, builtin.items, sink, cut);
         for (builtin.items, 0..) |p, ci| {
             const s = if (serial) blk: {
-                const c = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing, if (streamable) .{ .history = history, .pending = &pending } else null);
+                const c = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, cut, if (streamable) .{ .history = history, .pending = &pending } else null);
                 if (pending) |cur| {
                     if (!cur.began()) streamable = false;
                 }
@@ -510,8 +523,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             };
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
             // answer-now cancels must not count toward the doom streak (they never ran)
-            const doom = !finishing and !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
-            if (finishing) {
+            const doom = cut == null and !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
+            if (cut != null) {
                 doom_name = p.name;
                 doom_args = p.arguments;
                 doom_streak = 0;
@@ -545,9 +558,21 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         }
         const t_prefill = nowNs();
         try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
-        if (r.truncated) break; // the calls ran; no room for another generation
         const tail = try env.tok.encodeSegments(a, segs.items);
         ids = try std.mem.concat(a, u32, &.{ history, tail });
+        o.ids_steps = true;
+        if (r.truncated or cut == .limit) {
+            // the calls ran (or did not, at the step limit) and nothing answers them: the ids
+            // get their tool turns and an empty answer; a call the cut left open is not in them
+            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..beforeOpenCall(env.tok, r)], tail }));
+            if (cut == .limit) {
+                o.truncated = true;
+                // through the tee: content, this round's part (what a stored conversation keeps) and out
+                try sink.send(.{ .content = limit_note });
+                o.ids = try std.mem.concat(a, u32, &.{ o.ids, try env.tok.encode(a, limit_note) });
+            }
+            break;
+        }
         {
             const d = nowNs() - t_prefill;
             o.round.prefill_ns += d;
@@ -928,12 +953,12 @@ fn askApproval(o: *Outcome, env: Env, conversation: []const u8, sink: Sink, id: 
 /// then run together, at most parallel_max at a time, except the serial ones (run_code,
 /// MCP) which run alone in order. Results are merged into the turn in call order, so
 /// source numbers and the model-facing text are exactly as if run one by one.
-fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool_call.Parsed, sink: Sink, finishing: bool) ![]Called {
+fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool_call.Parsed, sink: Sink, cut: ?Cut) ![]Called {
     const a = o.arena.allocator();
     // Fast path: serial, exactly as before (also /v1, which never sets parallel).
     if (!env.parallel or calls.len <= 1) {
         const out = try a.alloc(Called, calls.len);
-        for (calls, out) |p, *c| c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, finishing, null);
+        for (calls, out) |p, *c| c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, cut, null);
         return out;
     }
     // Phase 1 (this thread): ids, args, approvals one by one, tool_start each.
@@ -946,8 +971,8 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     const guard: *SinkGuard = try a.create(SinkGuard);
     guard.* = .{ .sink = sink };
     for (calls, exs, skip, approved, 0..) |p, *e, *sk, *ap, i| {
-        if (finishing) {
-            sk.* = try cancelledStep(o, sink, p.name, p.arguments);
+        if (cut) |why| {
+            sk.* = try cancelledStep(o, sink, null, p.name, p.arguments, why);
             continue;
         }
         const t = env.reg.find(p.name) orelse return error.NoSuchTool;
@@ -1076,22 +1101,73 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     return out;
 }
 
-fn cancelledStep(o: *Outcome, sink: Sink, name: []const u8, arguments: []const u8) !Called {
+/// What the last step says when it still called a tool (finish "length").
+const limit_note = "\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]";
+
+/// The ids end in an open <think> (an empty answer after the last tool turns, or a reply
+/// cut in its thinking): </think> closes it, as the chat template writes a stored reply
+/// (thinking off: the prompt has "<think></think>" already).
+fn closeThink(a: std.mem.Allocator, tok: *const bpe.Tokenizer, thinking: bool, ids: []const u32) ![]const u32 {
+    if (!thinking) return ids;
+    const e = tok.special_to_id.get("</think>") orelse return ids;
+    return std.mem.concat(a, u32, &.{ ids, &.{e} });
+}
+
+/// Where a reply's ids stop when none of its calls run: before its first <tool_call>
+/// after the reasoning (none: all of them).
+fn beforeCalls(tok: *const bpe.Tokenizer, r: StepOut) usize {
+    const open = tok.special_to_id.get("<tool_call>") orelse return r.ids.len;
+    return std.mem.indexOfScalarPos(u32, r.ids, @min(r.reasoning, r.ids.len), open) orelse r.ids.len;
+}
+
+/// Where they stop when its calls ran: before a <tool_call> the cut left unclosed.
+fn beforeOpenCall(tok: *const bpe.Tokenizer, r: StepOut) usize {
+    const open = tok.special_to_id.get("<tool_call>") orelse return r.ids.len;
+    const close = tok.special_to_id.get("</tool_call>") orelse return r.ids.len;
+    const from = @min(r.reasoning, r.ids.len);
+    var at: ?usize = null;
+    for (r.ids[from..], from..) |id, k| {
+        if (id == open) at = k else if (id == close) at = null;
+    }
+    return at orelse r.ids.len;
+}
+
+/// Why a call is not run: answer now (an answer follows) or the step limit (the turn ends).
+const Cut = enum {
+    answer_now,
+    limit,
+    fn summary(c: Cut) []const u8 {
+        return switch (c) {
+            .answer_now => "Cancelled by the user",
+            .limit => "Not run (step limit)",
+        };
+    }
+    fn text(c: Cut) []const u8 {
+        return switch (c) {
+            .answer_now => "Cancelled by the user (answer now): the call was not run. Answer with what you have.",
+            .limit => "Not run: the step limit was reached before this call ran.",
+        };
+    }
+};
+
+/// A call that is not run, as a step (its tool turn tells the model so). `id_in`: the id
+/// its tool_start already carried, else a new one.
+fn cancelledStep(o: *Outcome, sink: Sink, id_in: ?[]const u8, name: []const u8, arguments: []const u8, why: Cut) !Called {
     const a = o.arena.allocator();
     var idb: [approvals.id_len]u8 = undefined;
-    const id = try a.dupe(u8, approvals.nextId(&idb));
+    const id = id_in orelse try a.dupe(u8, approvals.nextId(&idb));
     const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
-    const step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = "Cancelled by the user", .ms = 0, .preview = "", .text = "Cancelled by the user (answer now): the call was not run. Answer with what you have." };
+    const step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = why.summary(), .ms = 0, .preview = "", .text = why.text() };
     try sendEnd(a, sink, step);
     return .{ .step = step, .text = step.text };
 }
 
 pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !Called {
-    return callOneFlag(o, env, conversation, name, arguments, ask, sink, false, null);
+    return callOneFlag(o, env, conversation, name, arguments, ask, sink, null, null);
 }
 
-fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink, cancelled_flag: bool, stream: ?StreamCtx) !Called {
-    if (cancelled_flag) return cancelledStep(o, sink, name, arguments);
+fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink, cut: ?Cut, stream: ?StreamCtx) !Called {
+    if (cut) |why| return cancelledStep(o, sink, null, name, arguments, why);
     const a = o.arena.allocator();
     const t = env.reg.find(name) orelse return error.NoSuchTool;
     var idb: [approvals.id_len]u8 = undefined;

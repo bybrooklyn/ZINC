@@ -33,12 +33,13 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     try t.reasoning.appendSlice(a, o.reasoning);
     for (o.steps) |s| try t.tools.append(a, try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, s, .{}), .{}));
     t.tainted = o.tainted;
-    // the turn's tokens after its first prompt: replies and tool turns (conv_ids.splice)
+    // the turn's tokens after its first prompt: replies and tool turns (conv_ids.splice); a
+    // cut turn's too (the loop ends them so every call in them keeps its result)
     t.ids.clearRetainingCapacity();
     if (o.gens.len > 0 and o.ids.len >= o.gens[0].prompt and o.client_calls.len == 0) {
         try t.ids.appendSlice(a, o.ids[o.gens[0].prompt..]);
         t.after_end_think = !o.thinking;
-        t.ids_steps = o.gens.len > 1;
+        t.ids_steps = o.ids_steps;
     }
     var s: ct.Stats = .{ .stopped = tap.stopped, .truncated = o.truncated and !tap.stopped };
     for (o.gens, 0..) |g, i| {

@@ -322,6 +322,8 @@ test "gen limit: the tool loop's step is cut too, and the turn ends there" {
     try testing.expect(o.truncated);
     try testing.expectEqual(@as(usize, 1), o.gens.len); // no tool ran, no second step
     try testing.expect(o.gens[0].produced <= 3);
+    // the call the cut left open is not in the ids (a stored reply would replay it)
+    try testing.expect(std.mem.indexOfScalar(u32, o.ids[o.gens[0].prompt..], tok.special_to_id.get("<tool_call>").?) == null);
 }
 
 test "gen limit: a reply decoding on the scheduler is cut mid-way, and its stream ends cleanly" {
