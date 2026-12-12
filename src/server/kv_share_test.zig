@@ -244,10 +244,10 @@ test "kv share: a reply cut beside a peer runs on once the peer ends (review-b11
     var rig: Rig = undefined;
     try rig.init(gpa, false);
     defer rig.deinit();
-    // a's prompt and first window (48) leave b room to start (16), not to finish (56): b is
-    // cut beside a, then a ends (8 tokens, ahead of b) and b's check at its cut point finds
-    // the room back
-    const env = Env.set(&rig.model, 66);
+    // a's prompt and window (44) leave b room to start (16), not its next window beside a's
+    // pages: b is cut at its first token, a ends (4 tokens; b decodes in step with it) and
+    // b's check at its cut point (8) finds the room back
+    const env = Env.set(&rig.model, 61);
     defer env.restore();
     var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
     defer slots.deinit();
@@ -256,10 +256,11 @@ test "kv share: a reply cut beside a peer runs on once the peer ends (review-b11
     try s.start();
     var pa: [40]u32 = undefined;
     var pb: [8]u32 = undefined;
-    var cs = [_]Client{ greedy(ids(&pa, 14), 8), greedy(ids(&pb, 15), 48) };
+    var cs = [_]Client{ greedy(ids(&pa, 14), 4), greedy(ids(&pb, 15), 48) };
     defer for (&cs) |*c| c.got.deinit(gpa);
     try st.runAll(s, &rig.model, &cs);
-    try expectAlone(&rig, &cs); // b whole: its cut was for now, not for good
+    try testing.expect(s.mem_cuts >= 1); // b was cut beside a
+    try expectAlone(&rig, &cs); // and runs whole: the cut was for now, not for good
     try testing.expectEqual(@as(u64, 0), s.mem_waits);
 }
 
