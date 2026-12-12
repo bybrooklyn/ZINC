@@ -41,8 +41,13 @@ pub const Params = struct {
 /// subtracts partial uploads: dontNeed runs per matrix, but a skipped matrix
 /// stays host-resident and the budget stays safe).
 fn fixedOf(z: placement.Sizes, p: Params) u64 {
-    return if (p.trunk_on_gpu) p.fixed -| z.trunk[0] else p.fixed;
+    return if (p.trunk_on_gpu) @max(p.fixed -| z.trunk[0], runtime_floor) else p.fixed;
 }
+
+/// What the runtime (CUDA context's host side, scratch, stacks) keeps once the trunk is on the GPU: a
+/// floor until the RSS-vs-plan measurement (design step M0) gives the real figure. Without it the
+/// budget would leave ~0.3 GB for all of that and a 16 GiB box could over-commit.
+pub const runtime_floor: u64 = GiB;
 
 pub const Budget = struct {
     total: u64,
@@ -198,24 +203,24 @@ test "budget: monotonic, sums within N, minimums, refusal" {
 
 test "budget: trunk on GPU frees its host bytes to experts; CPU split unchanged" {
     const z = placement.qwen4;
-    const trunk = z.trunk[0]; // int8 trunk inside `fixed`
     const cpu = try split(z, 12 * GiB, 1 << 20, .{});
     const gp = try split(z, 12 * GiB, 1 << 20, .{ .trunk_on_gpu = true });
     try t.expectEqual(@as(u64, 5 * GiB / 2), cpu.fixed);
-    try t.expectEqual(trunk, cpu.fixed - gp.fixed);
-    try t.expectEqual(cpu.experts + trunk, gp.experts);
+    const freed = cpu.fixed - gp.fixed; // the trunk, less what the runtime floor keeps
+    try t.expectEqual(runtime_floor, gp.fixed);
+    try t.expectEqual(cpu.experts + freed, gp.experts);
     try t.expect(gp.hot_per_layer > cpu.hot_per_layer);
-    try t.expectEqual(minimum(z, .{}) - trunk, minimum(z, .{ .trunk_on_gpu = true }));
+    try t.expectEqual(minimum(z, .{}) - freed, minimum(z, .{ .trunk_on_gpu = true }));
     // whole file resident: the freed bytes go to sessions, so the KV fit grows
     const cpu_big = try split(z, 40 * GiB, 1 << 20, .{});
     const gpu_big = try split(z, 40 * GiB, 1 << 20, .{ .trunk_on_gpu = true });
     try t.expectEqual(cpu_big.experts, gpu_big.experts);
-    try t.expectEqual(cpu_big.sessions + trunk, gpu_big.sessions);
+    try t.expectEqual(cpu_big.sessions + freed, gpu_big.sessions);
     try t.expect(fitAt(gpu_big, z.conv_tok) > fitAt(cpu_big, z.conv_tok));
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try format(gp, null, &w);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "fixed 0.29 GB") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "fixed 1.00 GB") != null);
 }
 
 test "budget: lite is a real plan; strip and parse" {

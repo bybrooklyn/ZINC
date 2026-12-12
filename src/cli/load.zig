@@ -489,7 +489,7 @@ fn plePlanned(out: *std.Io.Writer) !usize {
     return engine.ram_budget.current.?.ple >> 20;
 }
 
-test "--ram: trunk on GPU re-splits (experts up by the trunk, line follows)" {
+test "--ram: trunk on GPU re-splits (experts up by the freed trunk, line follows)" {
     const rb = engine.ram_budget;
     const saved = .{ rb.request, rb.current, experts_mode };
     defer rb.request, rb.current, experts_mode = saved;
@@ -511,11 +511,13 @@ test "--ram: trunk on GPU re-splits (experts up by the trunk, line follows)" {
     defer mdl.deinit();
     try trunkReleased(&w, &mdl);
     const b = rb.current.?;
-    try std.testing.expectEqual(engine.placement.qwen4.trunk[0], old.fixed - b.fixed);
-    try std.testing.expectEqual(old.experts + engine.placement.qwen4.trunk[0], b.experts);
+    // the trunk leaves `fixed`, down to the runtime floor (ram_budget.runtime_floor)
+    try std.testing.expectEqual(rb.runtime_floor, b.fixed);
+    const freed = old.fixed - b.fixed;
+    try std.testing.expectEqual(old.experts + freed, b.experts);
     try std.testing.expectEqual(tier_budget, old.experts); // tier raised below when present
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "RAM budget") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "fixed 0.29 GB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "fixed 1.00 GB") != null);
     // second call is a no-op (already re-split)
     const again = rb.current.?;
     try trunkReleased(&w, &mdl);
