@@ -1193,6 +1193,78 @@ test "scheduler: overlapping requests through the governor's gate (serve's wirin
     try testing.expectEqual(@as(u32, 0), g.gate.load(.acquire));
 }
 
+// A short side request (title/summary/classifier) between a long conversation's
+// turns must not evict it: with the slots budget scaled to one conversation,
+// B goes to a free slot, and A's next turn reuses its cached prefix instead
+// of re-prefilling the whole long prompt.
+test "scheduler: a side request does not evict a long conversation under a tight budget" {
+    const gpa = testing.allocator;
+    const kv_room = engine.kv_room;
+    const saved_avail = kv_room.avail;
+    const saved_margin = kv_room.margin;
+    defer kv_room.avail = saved_avail;
+    defer kv_room.margin = saved_margin;
+    kv_room.avail = roomAvail;
+    kv_room.margin = 0;
+    room_fake = std.math.maxInt(u64);
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    // A's long prompt (several K tokens on the tiny model) and its next turn.
+    const n_long = 512;
+    var longA: [n_long]u32 = undefined;
+    for (&longA, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
+    var a_first = [_]Client{.{ .prompt = &longA, .max = 6 }};
+    defer a_first[0].got.deinit(gpa);
+    // budget: exactly one conversation's footprint (A after its first turn) --
+    // scaled down from a 16 GB box's default slots budget.
+    var probe = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer probe.deinit();
+    const s_probe = try Scheduler.create(gpa, testing.io, &probe, .{ .prefix_every = 0 });
+    defer s_probe.destroy();
+    try s_probe.start();
+    try runAll(s_probe, &rig.model, &a_first);
+    try testing.expectEqual(@as(?anyerror, null), a_first[0].err);
+    const one = probe.usedBytes();
+    try testing.expect(one > 0);
+    // A's next prompt: the first prompt plus its reply plus a new token.
+    var a_next_buf: [n_long + 8]u32 = undefined;
+    @memcpy(a_next_buf[0..n_long], &longA);
+    @memcpy(a_next_buf[n_long .. n_long + a_first[0].got.items.len], a_first[0].got.items);
+    a_next_buf[n_long + a_first[0].got.items.len] = 99;
+    const a_next = a_next_buf[0 .. n_long + a_first[0].got.items.len + 1];
+    var a_second = [_]Client{.{ .prompt = a_next, .max = 6, .seed = 1 }};
+    defer a_second[0].got.deinit(gpa);
+    // the real rig: 3 slots (the default), budget = one conversation.
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, one);
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 256 });
+    defer s.destroy();
+    try s.start();
+    var a1 = [_]Client{.{ .prompt = &longA, .max = 6 }};
+    defer a1[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &a1);
+    try testing.expectEqual(@as(?anyerror, null), a1[0].err);
+    try testing.expectEqualSlices(u32, a_first[0].got.items, a1[0].got.items);
+    // B: a short unrelated side request.
+    var b = [_]Client{.{ .prompt = &.{ 201, 202, 203, 204 }, .max = 4 }};
+    defer b[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &b);
+    try testing.expectEqual(@as(?anyerror, null), b[0].err);
+    // A's next turn must reuse its cached prefix, not re-prefill it all.
+    var a2 = [_]Client{.{ .prompt = a_next, .max = 6 }};
+    defer a2[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &a2);
+    try testing.expectEqual(@as(?anyerror, null), a2[0].err);
+    try testing.expect(a2[0].reused + 2 >= a_next.len); // only the tail is prefilled, not the whole long prompt
+    // A kept its slot through B (a later turn may evict the side slot itself)
+    var a_live = false;
+    for (slots.sessions) |x0| if (x0) |*x| if (x.history.items.len >= a_next.len - 1) {
+        a_live = true;
+    };
+    try testing.expect(a_live);
+}
+
 test "scheduler: a stop ends decoding and prefilling streams at the next tick, refuses new ones" {
     const shutdown = @import("../sys/shutdown.zig");
     const gpa = testing.allocator;
