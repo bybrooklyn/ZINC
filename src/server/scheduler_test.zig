@@ -1456,3 +1456,56 @@ test "scheduler: 4/8/16 concurrent streams under VRAM pressure all complete (gre
         for (cs[0..n]) |*c| c.got.deinit(gpa);
     }
 }
+
+test "kv budget: one conversation's own prefix-cache entries do not count twice" {
+    // One client, two turns. The cache's periodic entries hold the conversation's own
+    // pages (shared, refcounted). The share holds the whole second turn plus every
+    // entry's copied state, so counting each KV page once, it fits.
+    const gpa = testing.allocator;
+    const pages = @import("../kv/pages.zig");
+    pages.default_shift = 2; // 4 rows a page: page bytes track tokens
+    defer pages.default_shift = 8;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const kv_room = engine.kv_room;
+    const rb = engine.ram_budget;
+    const saved = .{ kv_room.avail, kv_room.reply_horizon, kv_room.nvfp4_after, rb.current };
+    defer kv_room.avail, kv_room.reply_horizon, kv_room.nvfp4_after, rb.current = saved;
+    kv_room.reply_horizon = 64;
+    kv_room.nvfp4_after = std.math.maxInt(usize);
+    kv_room.avail = struct {
+        fn f() ?u64 {
+            return std.math.maxInt(u64) - 1;
+        }
+    }.f;
+    const per = kv_room.tokenBytes(&rig.model, .bf16) + kv_room.groupBytes(&rig.model) / rig.model.cfg.idx_group;
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = 1000 * per, .sessions = 0 };
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .prefix_every = 16 });
+    defer s.destroy();
+    s.cache.min_len = 8;
+    try s.start();
+    var p1: [48]u32 = undefined;
+    for (&p1, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
+    var one = [_]Client{.{ .prompt = &p1, .max = 8, .params = .{ .temperature = 0, .given = 1 } }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    try testing.expect(s.cache.entries.items.len > 0); // its own periodic entries
+    var copies: usize = 0;
+    for (s.cache.entries.items) |e| copies += e.snap.copy_bytes;
+    // turn 2: the history plus 24 new tokens, 8 reply: 88 tokens of a 100-token share
+    var p2: std.ArrayList(u32) = .empty;
+    defer p2.deinit(gpa);
+    try p2.appendSlice(gpa, &p1);
+    try p2.appendSlice(gpa, one[0].got.items);
+    for (0..24) |i| try p2.append(gpa, @intCast((i * 13 + 70) % 250));
+    rb.current.?.kv = 100 * per + copies;
+    var two = [_]Client{.{ .prompt = p2.items, .max = 8, .params = .{ .temperature = 0, .given = 1 } }};
+    defer two[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &two);
+    try testing.expectEqual(@as(?anyerror, null), two[0].err);
+    try testing.expectEqual(@as(usize, 8), two[0].got.items.len);
+}
