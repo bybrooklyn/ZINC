@@ -672,9 +672,10 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     const x = (dev orelse return null).xc orelse return null;
     var nres: usize = 0;
     while (nres < x.layers and x.resident(nres)) nres += 1;
-    const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{}) catch return null;
+    const keep = engine.xadapt.keepFor();
+    const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{ .headroom = keep }) catch return null;
     a.setCap(vram_cap);
-    a.dev = dev;
+    std.debug.print("zn: VRAM keep {d} MiB free for other programs ({s})\n", .{ keep >> 20, if (hal.displayOn()) |d| (if (d) "a display runs on this GPU" else "no display") else "display unknown" });
     engine.xadapt.active = a;
     hal.oom_hook = engine.xadapt.oomHook;
     @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;

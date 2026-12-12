@@ -269,11 +269,6 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     p.xcache_total = e.slots * (z.layers -| e.layers);
 }
 
-/// What `split` gets out of `v` bytes of VRAM after the plan's fixed parts (the admin cap).
-pub fn adaptRoom(p: Plan, v: u64) u64 {
-    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.gather_bytes + p.mtp_bytes + p.dflash_bytes);
-}
-
 pub const Split = struct { layers: usize = 0, cache_mb: u64 = 0, slots: usize = 0 };
 
 /// `left` bytes between resident layers and the cache's slots (the startup plan, and

@@ -361,7 +361,6 @@ pub const XPf = struct {
     /// begin asks again. Lent VRAM is the lender's again once this returns (every stream
     /// that wrote it synced).
     pub fn release(x: *XPf) void {
-        defer @import("xadapt.zig").xpfRelease(); // our grant is no longer held VRAM
         B.syncStream(x.gpu.stream) catch {};
         if (x.stager) |st| {
             const n = st.pushed.load(.acquire);

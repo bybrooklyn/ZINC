@@ -128,6 +128,7 @@ extern "c" fn zinc_cuda_set_device(device_ordinal: c_int) bool;
 extern "c" fn zinc_cuda_shutdown() void;
 extern "c" fn zinc_cuda_dev_info(out: *DevInfo) bool;
 extern "c" fn zinc_cuda_dev_info_at(ordinal: c_int, out: *DevInfo) bool;
+extern "c" fn zinc_cuda_display() c_int;
 extern "c" fn zinc_cuda_mem_info(out_free: *u64, out_total: *u64) bool;
 extern "c" fn zinc_cuda_buf_alloc(bytes: usize) DevPtr;
 extern "c" fn zinc_cuda_buf_free(ptr: DevPtr) void;
@@ -448,6 +449,15 @@ const watch = @import("init_watch.zig");
 pub const Api = enum { none, cuda, vulkan };
 pub var api: Api = .none;
 var chosen = false;
+
+/// Whether a display runs on the GPU (CUDA's KERNEL_EXEC_TIMEOUT: its watchdog); null when
+/// it cannot be told (Vulkan, HIP). A Mac always has one.
+pub fn displayOn() ?bool {
+    if (comptime metal) return true;
+    if (api != .cuda or hip) return null;
+    const v = zinc_cuda_display();
+    return if (v < 0) null else v != 0;
+}
 
 /// Whether the Vulkan HAL is the one in use.
 pub fn vulkan() bool {

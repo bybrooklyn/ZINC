@@ -272,6 +272,13 @@ bool zinc_cuda_dev_info_at(int ordinal, ZincDevInfo *out) {
     return true;
 }
 
+int zinc_cuda_display(void) {
+    bind();
+    int v = -1; // CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT: a display's watchdog
+    if (!G.ready || !G.cuDeviceGetAttribute || G.cuDeviceGetAttribute(&v, 17, G.dev) != 0) return -1;
+    return v;
+}
+
 ZincDevPtr zinc_cuda_buf_alloc(size_t bytes) {
     bind();
     if (!G.ready || !G.cuMemAlloc || bytes == 0) return 0;
