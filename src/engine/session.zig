@@ -2460,6 +2460,52 @@ test "images: the same image reuses the state, a different one with the same tok
     try testing.expect(differ);
 }
 
+test "images: a prefix entry filed before the image does not lend it to the next prompt" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    const emb = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*e, i| e.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    // mark at 4 (every 4, min_len 4); A's image at 6 sits past it
+    const img = [_]Image{.{ .start = 6, .h = 1, .w = 2, .emb = emb, .hash = 1 }};
+    const prompt_a = [_]u32{ 11, 22, 33, 44, 55, 66, 7, 7, 77, 88, 99 };
+    // B: A's tokens up to the mark, then plain text running past the image's place
+    const prompt_b = [_]u32{ 11, 22, 33, 44, 101, 102, 103, 104, 105, 106, 107 };
+
+    var cache = PrefixCache.init(gpa, std.math.maxInt(usize));
+    defer cache.deinit();
+    cache.min_len = 4;
+    cache.every = 4;
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.prefixes = &cache;
+    s.images = &img;
+    const a = try s.generate(gpa, &prompt_a, 2, null, .{});
+    defer gpa.free(a);
+    try testing.expect(cache.match(&prompt_b, &.{}).?.len >= 4);
+    try testing.expect(cache.match(&prompt_b, &.{}).?.len < 6);
+
+    s.images = &.{};
+    const got = try s.generate(gpa, &prompt_b, 10, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, 4), s.reused_tokens);
+    try testing.expectEqual(@as(?prefix_cache.Source, .shared), s.reuse_src);
+    const got_logits = try gpa.dupe(f32, s.st.logits);
+    defer gpa.free(got_logits);
+
+    var fresh = try Session.init(gpa, &model, null);
+    defer fresh.deinit();
+    const want = try fresh.generate(gpa, &prompt_b, 10, null, .{});
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, got);
+    try testing.expectEqualSlices(f32, fresh.st.logits, got_logits);
+}
+
 test "session ngram proposals match a fresh search across history reuse and replacement" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);

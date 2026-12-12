@@ -84,6 +84,9 @@ pub const Snapshot = struct {
             for (&l.kv.?, as.tables()) |*r, src| try r.reserve(self.gpa, src.pages.items.len);
         };
         self.pos = st.pos;
+        // only images this position has reached: a span past it must not survive a restore
+        self.spans_len = 0;
+        while (self.spans_len < st.spans.items.len and st.spans.items[self.spans_len].start < st.pos) self.spans_len += 1;
         self.codec = st.kv_codec;
         self.kv_f32 = st.kv_f32;
         for (self.layers, st.layers) |*l, *ls| {
@@ -95,7 +98,6 @@ pub const Snapshot = struct {
                 for (&l.kv.?, as.tables()) |*r, src| r.assign(src);
                 @memcpy(l.tail, as.tail);
                 l.tail_n = as.tail_n;
-                self.spans_len = st.spans.items.len;
             }
             if (ls.ple) |p| {
                 @memcpy(l.ple_hist, p.hist);

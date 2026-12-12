@@ -465,7 +465,7 @@ pub const Scheduler = struct {
             inited = true;
             try sn.save(&ss.st);
             t.stash = sn;
-            t.stash_img_n = ss.img_hashes.items.len;
+            t.stash_img_n = @min(ss.img_hashes.items.len, sn.spans_len);
         }
         try s.active.append(s.gpa, t);
         const mk = ss.marks(t.prompt, t.fed, part);
@@ -855,7 +855,7 @@ pub const Scheduler = struct {
             inited = true;
             try sn.save(&ss.st);
             t.stash = sn;
-            t.stash_img_n = ss.img_hashes.items.len;
+            t.stash_img_n = @min(ss.img_hashes.items.len, sn.spans_len);
         }
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
