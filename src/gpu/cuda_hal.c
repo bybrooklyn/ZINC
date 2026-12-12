@@ -231,6 +231,8 @@ bool zinc_cuda_dev_info(ZincDevInfo *out) {
         G.cuDeviceGetAttribute(&out->sm_count, 16, G.dev);  // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
         G.cuDeviceGetAttribute(&out->cc_major, 75, G.dev);
         G.cuDeviceGetAttribute(&out->cc_minor, 76, G.dev);
+        G.cuDeviceGetAttribute((int *)&out->mem_clock_khz, 36, G.dev); /* MEMORY_CLOCK_RATE kHz */
+        G.cuDeviceGetAttribute((int *)&out->mem_bus_bits, 37, G.dev);  /* GLOBAL_MEMORY_BUS_WIDTH bits */
     }
     out->has_int8_dot = (out->cc_major > 6) || (out->cc_major == 6 && out->cc_minor >= 1);
     out->has_fp16_mma = (out->cc_major >= 7);

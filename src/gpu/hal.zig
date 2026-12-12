@@ -17,9 +17,19 @@ pub const DevInfo = extern struct {
     warp_size: c_int,
     has_int8_dot: bool,
     has_fp16_mma: bool,
+    mem_clock_khz: u32 = 0,
+    mem_bus_bits: u32 = 0,
 
     pub fn nameSlice(self: *const DevInfo) []const u8 {
         return std.mem.sliceTo(&self.name, 0);
+    }
+
+    /// DRAM peak bandwidth in GB/s: clock x bus, double data rate (the reported
+    /// clock is the effective rate; 9501 MHz x 256 bit = 608 GB/s on a 3070 Ti).
+    /// Null when the device does not say.
+    pub fn peakGbs(self: *const DevInfo) ?f64 {
+        if (self.mem_clock_khz == 0 or self.mem_bus_bits == 0) return null;
+        return @as(f64, @floatFromInt(self.mem_clock_khz)) * @as(f64, @floatFromInt(self.mem_bus_bits)) / 4e6;
     }
 };
 

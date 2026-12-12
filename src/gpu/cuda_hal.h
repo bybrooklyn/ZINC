@@ -16,6 +16,8 @@ typedef struct {
     uint64_t vram_free;
     int      cc_major, cc_minor, sm_count, warp_size;
     bool     has_int8_dot, has_fp16_mma;
+    /* DRAM peak: memory clock (kHz) x bus width (bits); 0 when the device does not say. */
+    uint32_t mem_clock_khz, mem_bus_bits;
 } ZincDevInfo;
 
 typedef struct {

@@ -423,7 +423,7 @@ pub const Gpu = struct {
 
     /// The cached or freshly tuned RW for a matvec shape at the default T, or null
     /// (today's choice). Runs at most once per (fmt, rows, cols) per process.
-    fn ktMvPick(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr) ?u16 {
+    pub fn ktMvPick(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr) ?u16 {
         if (self.kt_off or hal.vulkan() or hal.metal or hal.hip) return null;
         const sf: ?spec.Fmt = if (w.q6) null else if (w.q8) (if (w.gl == 6 and !w.fact) .q8q8 else if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         const fmt = sf orelse return null;
@@ -436,7 +436,12 @@ pub const Gpu = struct {
             const rw: u16 = @intCast(@max(1, @min(4, e.choice)));
             return if (std.mem.indexOfScalar(u16, spec.rwChoices(fmt, cols_n, t), rw) != null) rw else null;
         };
-        // first use: time the bit-identical RW choices on the real resident weights
+        // first use: time the bit-identical RW choices on the real resident weights.
+        // x == 0 (launchQ8's caller has no float x): never tune; the cached pick above
+        // still applies, and tuning would quantize a null pointer inside ktTuneMv.
+        // Inside an open graph segment: defer too; tuning syncs the stream, and a
+        // sync during capture invalidates it (900/901), failing the whole step.
+        if (x == 0 or self.mode != .direct) return null;
         return self.ktTuneMv(w, fmt, rows_n, cols_n, t, x);
     }
 
@@ -509,6 +514,7 @@ pub const Gpu = struct {
     /// weights already in VRAM; the winner feeds the spec table's `ask` (and the
     /// cache). A variant that errors or mismatches is dropped, never fatal.
     fn ktTuneMv(self: *Gpu, w: Hit, fmt: spec.Fmt, rows_n: usize, cols_n: usize, t: u16, x: hal.DevPtr) ?u16 {
+        if (self.mode != .direct) return null; // tuning syncs: never inside a segment
         if (now() >= self.kt_deadline) return null;
         const rws = spec.rwChoices(fmt, cols_n, t);
         if (rws.len < 2) return null;
@@ -633,6 +639,7 @@ pub const Gpu = struct {
     };
 
     fn ktTuneGemm80(self: *Gpu, heuristic: u1, w: Hit, rows_n: usize, cols_n: usize, n: usize, bq: hal.DevPtr, bs: hal.DevPtr) u1 {
+        if (self.mode != .direct) return heuristic; // tuning syncs: never inside a segment
         if (now() >= self.kt_deadline) return heuristic;
         if (self.k_gemm80 == null) self.k_gemm80 = .{ (self.func80("mm_q8q8_tc80") catch return heuristic).?, (self.func80("mm_q8q8_tc80s") catch return heuristic).? };
         var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -1945,6 +1952,9 @@ pub const Gpu = struct {
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &gl };
         const f = self.funcs(w, enc);
         const np: usize = if (w.q8 and w.gl != 6) 6 else 5;
+        // gl == 6's int8 kernels take the float x (a slot would have gone to launchQ8
+        // above); the tuned-RW branch below must therefore never fire for them: it
+        // launches mvs_<fmt> with params[0..4], right only for a float-x fmt.
         const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         if (sf) |fmt| if (try self.specFor(fmt, rows_n, cols_n)) |k| {
             vec16(pw, px);
@@ -1954,7 +1964,7 @@ pub const Gpu = struct {
         if (!self.spec.off and self.spec.model != null) {
             if (self.ktMvPick(w, enc, rows_n, cols_n, x)) |rw| {
                 if (rw > 1) {
-                    const fmt2 = sf orelse unreachable;
+                    const fmt2 = sf orelse return self.launch(f[if (rows_n >= warp_rows_min) 0 else 1], if (rows_n >= warp_rows_min) .{ (rows + 7) / 8, 1, 1 } else .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
                     const t = spec.default(fmt2, rows_n, cols_n);
                     if (t != 0) {
                         vec16(pw, px);
