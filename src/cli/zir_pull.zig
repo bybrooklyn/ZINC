@@ -10,6 +10,8 @@ const preflight = @import("../preflight.zig");
 /// (and the release key is in zir/sign.zig); until then `zn pull` with no repository and
 /// `zn setup` keep to the raw checkpoint. The staging name waits for the owner's rename
 /// decision: bybrooklyn/<name>-Qwen4-35B-A3B, published --private first (docs/23).
+/// (D3) lite (q4g32 PLE) is opt-in only until a real-model KL measurement clears it:
+/// automatic picks (zn pull / setup / doctor advice) always take default (q8g32 PLE).
 pub const official_repo = "Zinc-Inference-Runtime/Zinc-Qwen4-35B-A3B";
 
 /// A package variant offered for publication (docs/23, "Published variants"). `bytes`
@@ -34,6 +36,20 @@ pub const published_variants = [_]PublishedVariant{
     .{ .name = "lite", .path = "lite", .ple_codec = "q4g32", .vision = false, .mtp = true, .bytes = 30_836_023_716, .min_ram_gib = zir.pull.minRamGib(experts_bytes, ple_lite_bytes) },
 };
 
+test "published variants: lite is opt-in only, never the automatic pick (D3)" {
+    // the automatic choice (zir.pull.choose) skips lite at any RAM/disk; only an
+    // explicit --variant lite reaches it. Default is first and always the offer.
+    const vs = [_]zir.pull.Variant{
+        .{ .name = "default", .path = "default", .bytes = published_variants[0].bytes, .min_ram_gib = published_variants[0].min_ram_gib },
+        .{ .name = "lite", .path = "lite", .bytes = published_variants[1].bytes, .min_ram_gib = published_variants[1].min_ram_gib },
+    };
+    for ([_]f64{ 8, 16, 24, 64 }) |ram| {
+        for ([_]u64{ 1 << 30, 35 << 30, 1 << 40 }) |free| {
+            try std.testing.expectEqualStrings("default", zir.pull.choose(&vs, ram, free, 0).?.name);
+        }
+    }
+}
+
 test "published variants: default first, lite smaller and lighter" {
     try std.testing.expectEqualStrings("default", published_variants[0].name);
     try std.testing.expectEqualStrings("lite", published_variants[1].name);
@@ -48,7 +64,9 @@ const usage =
     \\               [--no-vision] [--no-mtp] [--jobs N] [--allow-unsigned]
     \\  a ZIR package from Hugging Face (owner/name), a URL or a mirror directory; resumable,
     \\  every shard checked against the signed manifest. Default --out ~/.zinc/models/zir.
-    \\  With several variants: --variant NAME (default|lite), else the best the RAM and disk allow.
+    \\  With several variants: --variant NAME (default|lite), else the best the RAM and disk allow
+    \\    (lite, the q4g32 PLE package, is opt-in only until a real-model KL measurement clears
+    \\    it: never picked automatically, so boxes under ~24 GiB get default with q8g32 PLE).
     \\  zn pull --run: the raw BF16 checkpoint instead; zn pull --mtp: the MTP head only.
     \\
 ;

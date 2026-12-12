@@ -39,7 +39,9 @@ parallel against this file; change it only together.
   127.0.0.1 stays (zn chat/status/stop use it).
 
 ## Built-in tools
-Names the model sees (JSON schema args), executed by zn:
+zn's built-in tools are a sandbox for the web UI and `zn chat`; coding on a real repo goes
+through harness clients (`zn claude`, opencode, pi) and their own Edit tools — no new tools
+in zn for that. Names the model sees (JSON schema args), executed by zn:
 - `web_search {query, n?, recency?: "day"|"week"|"month"|"year"}`: DuckDuckGo (no key; `recency`
   is its `df=`) or the backend in `<data>/search.json` (below). All hits on the page are parsed;
   listing, tag, search, login and feed pages are dropped, the same page (canonical URL) once, at

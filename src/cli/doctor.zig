@@ -270,6 +270,8 @@ fn vulkan(r: *Report, p: ?*const dg.Probe, cuda: bool) !bool {
 }
 
 fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8, ram_total: u64) !void {
+    _ = ram_total; // the package need no longer varies with RAM (D3: always default)
+
     const models = std.fs.path.dirname(raw) orelse raw; // +m here covers raw/, experts and MTP
     const at = fsinfo.existing(raw);
     const st = fsinfo.stat(at) orelse {
@@ -280,10 +282,12 @@ fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: 
     const none = size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null;
     const official = @import("zir_pull.zig").official_repo;
     const pkg_here = mount.isPackage(io, raw);
-    // what `zn pull` would fetch here: below the default variant's RAM it picks lite (~31 GiB)
-    const pkg_need: u64 = if (gib(ram_total) < @import("../zir/pull.zig").minRamGib(13 << 30, 22 << 30)) 31 * GiB else 42 * GiB;
+    // what `zn pull` would fetch here: default (q8g32 PLE, ~42 GiB). Lite is opt-in
+    // only (owner D3, pending a real-model KL measurement): never picked automatically,
+    // so a small box gets default or nothing, never lite by itself.
+    const pkg_need: u64 = 42 * GiB;
     const need: u64 = if (pkg_here or !none) 0 else if (official.len > 0) pkg_need else if (mac) 30 * GiB else 125 * GiB;
-    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) (if (pkg_here) "" else if (official.len > 0) " (a ZIR package needs ~29-42 GiB; `zn pull` picks lite on a small disk)" else if (mac) " (a ZIR package needs ~25-30 GiB)" else " (the checkpoint and experts need ~120 GiB; or `zn pull` for a ~29-42 GiB ZIR package)") else "" });
+    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) (if (pkg_here) "" else if (official.len > 0) " (a ZIR package needs ~42 GiB; lite (~29 GiB) only with --variant lite)" else if (mac) " (a ZIR package needs ~25-30 GiB)" else " (the checkpoint and experts need ~120 GiB; or `zn pull` for a ZIR package, lite only with --variant lite)") else "" });
     if (st.magic != fsinfo.btrfs_magic) return;
     const mi = readAll(io, a, "/proc/self/mountinfo", 1 << 20) orelse return;
     const m = chk.mountFor(mi, at) orelse return;

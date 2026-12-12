@@ -250,7 +250,7 @@ test "pull: from a directory with variants; no room is refused before any shard"
     try testing.expectError(error.NoVariant, pull.run(io, testing.allocator, &o));
 }
 
-test "pull: chosen variant is stored; resume honours it, fresh pull with little space picks lite" {
+test "pull: chosen variant is stored; resume honours it; fresh pull never picks lite automatically (D3)" {
     var e = try env();
     defer e.f.deinit();
     try setup(&e);
@@ -269,12 +269,20 @@ test "pull: chosen variant is stored; resume honours it, fresh pull with little 
         \\{"variants":[{"name":"default","path":"default","bytes":45097156608,"min_ram_gib":8},{"name":"lite","path":"lite","bytes":33285996544,"min_ram_gib":8}]}
     });
     var o: pull.Options = .{ .dest = e.f.path("dl"), .source = .{ .dir = e.f.path("mirror") }, .keys = &e.keys, .ram_gib = 30 };
-    // fresh, little space: 35 GiB free fits lite (31+1) but not default (42+1)
-    o.free = 35 << 30;
+    // fresh, little space: 35 GiB free fits lite (31+1) but not default (42+1).
+    // Owner D3: lite is opt-in only, so a fresh automatic pull takes default
+    // here (the need check in run() then refuses it on space) -- never lite.
+    o.free = 1 << 40;
     var r = try pull.run(io, testing.allocator, &o);
+    try testing.expectEqualStrings("default", r.variant().?);
+    r = try pull.run(io, testing.allocator, &o); // marker says default, still honoured
+    try testing.expectEqualStrings("default", r.variant().?);
+    // an explicit --variant lite is honoured (and stored), even on little space
+    o.variant = "lite";
+    o.free = 35 << 30;
+    r = try pull.run(io, testing.allocator, &o);
     try testing.expectEqualStrings("lite", r.variant().?);
-    r = try pull.run(io, testing.allocator, &o); // marker says lite, still honoured
-    try testing.expectEqualStrings("lite", r.variant().?);
+    o.free = 1 << 40;
     // explicit --variant overrides the stored choice and rewrites the marker
     o.variant = "default";
     r = try pull.run(io, testing.allocator, &o);
@@ -286,11 +294,12 @@ test "pull: chosen variant is stored; resume honours it, fresh pull with little 
     o.variant = null;
     r = try pull.run(io, testing.allocator, &o);
     try testing.expectEqualStrings("default", r.variant().?);
-    // fresh destination, little space: still picks lite
+    // fresh destination: the automatic pick is default, never lite (D3)
     o.dest = e.f.path("dl2");
+    o.variant = null;
     r = try pull.run(io, testing.allocator, &o);
-    try testing.expectEqualStrings("lite", r.variant().?);
-    try testing.expectEqualStrings("lite", std.mem.trim(u8, try cwd.readFileAlloc(io, e.f.path("dl2/" ++ pull.marker_name), a, .limited(4096)), " \r\n"));
+    try testing.expectEqualStrings("default", r.variant().?);
+    try testing.expectEqualStrings("default", std.mem.trim(u8, try cwd.readFileAlloc(io, e.f.path("dl2/" ++ pull.marker_name), a, .limited(4096)), " \r\n"));
 }
 
 test "pull --from: a directory mirror installs, verifies, stamps and mounts (no checkpoint)" {
