@@ -1514,7 +1514,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     const req_line = req[0..line_end];
 
     if (try idleRoute(alloc, cfg, req_line)) |r| return r;
-    if (try zincRoutes(alloc, cfg, req)) |r| return r;
+    if (try zincRoutes(alloc, cfg, req, access.caller(cfg.api_key, peerOf(cfg, fd), req))) |r| return r;
     if (getRoute(req_line, "/props")) return props(alloc, cfg);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
     if (getRoute(req_line, "/zinc/stats")) return .{ .status = "200 OK", .content_type = "application/json", .body = try zstats.json(alloc, engineStats(cfg)) };
@@ -1751,7 +1751,7 @@ fn idleRoute(alloc: std.mem.Allocator, cfg: ServerConfig, line: []const u8) !?Re
 }
 
 /// /zinc/conversations (all but generating), /zinc/settings, /zinc/admin, /zinc/mcp.
-fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Response {
+fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, who: access.Caller) !?Response {
     const io = cfg.io orelse return null;
     const line = req[0 .. std.mem.indexOf(u8, req, "\r\n") orelse req.len];
     const method = std.mem.sliceTo(line, ' ');
@@ -1769,7 +1769,7 @@ fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Re
         if (try conv_api.handle(a, st, method, target, body)) |r| return .{ .status = r.status, .content_type = r.content_type, .body = try alloc.dupe(u8, r.body) };
     }
     const path = std.mem.sliceTo(target, '?');
-    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, path, body, cfg.restart)) |r| {
+    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, path, body, cfg.restart, who)) |r| {
         // a new prompt, tools switch or thinking level: warm the prefix new chats start with
         if (std.mem.eql(u8, method, "PUT") and std.mem.eql(u8, path, "/zinc/settings") and r.status[0] == '2') warm_prompt.kick(cfg);
         return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };

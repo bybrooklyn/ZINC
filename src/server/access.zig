@@ -67,6 +67,13 @@ pub fn check(key: ?[]const u8, peer_in: Peer, req: []const u8) Verdict {
     return if (hasKey(k, req)) .ok else .unauthorized;
 }
 
+/// Who sent a request, for routes that decide more (settings_api: bind changes, MCP view).
+pub const Caller = struct { peer: Peer = .other, keyed: bool = false };
+
+pub fn caller(key: ?[]const u8, peer: Peer, req: []const u8) Caller {
+    return .{ .peer = effective(peer, req), .keyed = if (key) |k| hasKey(k, req) else false };
+}
+
 /// Headers a proxy adds: the socket is then the proxy's, not the client's, so the request
 /// counts as a remote peer's (the key), whatever its address or Host.
 const forwarded = [_][]const u8{ "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP", "Via" };
@@ -315,6 +322,7 @@ test "a proxied request needs the key, whatever its peer or Host" {
             const keyed = try std.mem.concat(std.testing.allocator, u8, &.{ req[0 .. req.len - 2], "Authorization: Bearer k\r\n\r\n" });
             defer std.testing.allocator.free(keyed);
             try std.testing.expectEqual(Verdict.ok, check("k", p, keyed));
+            try std.testing.expectEqual(Peer.other, caller("k", p, req).peer);
         };
     }
 }

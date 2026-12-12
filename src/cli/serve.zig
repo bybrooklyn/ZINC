@@ -146,7 +146,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ctx_given = false; // --ctx: kept as given, even past what a RAM budget holds
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
-    if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
+    if (saved.ctx > 0) ctx = @min(saved.ctx, config.Model.max_ctx); // chosen in the wizard (or the admin page); --ctx overrides
     var experts: ?[]const u8 = if (saved.experts().len > 0) try arena.dupe(u8, saved.experts()) else null;
     var spec_n: ?usize = null;
     var mtp_path: ?[]const u8 = if (saved.mtp == .on) try std.fmt.allocPrint(arena, "{s}/{s}/models/mtp.safetensors", .{ home, config.dataDirName(io, home) }) else null;
@@ -270,7 +270,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     filt.facts.model_bytes = ckpt.file_bytes;
     engine.trunk_cache.source = &ckpt;
     sp.mark("open");
-    const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
+    const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse {
+        try err.print("zn serve: no config.json in the model at '{s}'\n", .{model_dir});
+        try err.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    };
     var model = engine.Model.init(gpa, &ckpt, cfg_json) catch |e| {
         try err.print("zn serve: cannot load model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
         try err.flush();
@@ -284,7 +288,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer engine.warm.stop();
     sp.mark("model");
     load.background = true;
-    const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
+    const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch |e| {
+        // the loader's own line sits in the startup filter's buffer: out with it, and a reason
+        out.flush() catch {};
+        try err.print("zn serve: cannot use the experts file '{s}' ({s}); fix or clear \"experts\" in config.json or pass --experts\n", .{ experts orelse "(the default)", @errorName(e) });
+        try err.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    }) orelse &.{};
     sp.mark("experts");
     // the RAM budget is split now: without --ctx the context is what its KV share holds, so
     // replies, compaction and /v1/models follow it (before the GPU plan reads want.ctx)

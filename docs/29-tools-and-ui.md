@@ -507,7 +507,9 @@ over the neutral base).
 - `GET/PUT /zinc/admin` (config.json): `context` tokens, `ram`/`vram` MiB caps (0: what is free),
   `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool; read-only
   `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null). PUT refuses
-  a host not of this machine, a missing experts file, `mtp:on` without the head.
+  a host not of this machine, a context past 1048576, an experts path that is not an experts
+  file (a regular file with a Q4ZX/Q4ZB header, as the loader checks), `mtp:on` without the head,
+  and (403) a change of `host` or `tailscale` unless it comes from loopback with the key.
   `POST /zinc/admin/restart` → 202, then the graceful stop (turns stored, conversations saved) and
   an exec without the flags the page owns.
 - `GET/PUT /zinc/mcp` `{servers:[{name, command|url, args?, env?, headers?, enabled?}]}`

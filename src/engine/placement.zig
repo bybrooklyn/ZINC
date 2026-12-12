@@ -72,7 +72,7 @@ pub const Sizes = struct {
 /// keys-only layers): taken from the experts' share when a conversation gets there
 /// (attn_dev's lazy grant), or at startup with --long-reserve.
 pub fn keysGrant(z: Sizes, ctx: usize) u64 {
-    return (ctx + 2048) * z.keys_tok;
+    return (@as(u64, ctx) +| 2048) *| z.keys_tok; // saturates: a config's ctx may be anything
 }
 
 /// Qwen4-35B-A3B from real-model runs: trunk 4.31 GiB bf16 / 3.46 tiered / 2.21 int8;
@@ -320,7 +320,7 @@ fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
     if (!p.experts_ram and w.experts_ram == null) p.experts_tier = @import("xtier_plan.zig").tierBytes(z.experts_file, r, one);
     const left = r -| ram_margin -| (if (p.experts_ram) z.experts_file else p.experts_tier);
     // half the spare RAM, at least one working conversation, at most n of --ctx
-    const most = (w.ctx * z.conv_tok + z.conv_fixed) * @max(1, w.sessions);
+    const most = (@as(u64, w.ctx) *| z.conv_tok +| z.conv_fixed) *| @max(1, w.sessions); // saturates (huge ctx)
     p.session_bytes = std.math.clamp(left / 2, one, @max(one, most));
     p.ple_bytes = @min(w.ple, left -| p.session_bytes);
 }
@@ -604,3 +604,10 @@ test "the line names every decision" {
 
 /// Said at startup, in /health and /zinc/stats when the experts are only file-mapped.
 pub const not_resident = "zn: WARNING: experts not resident (not locked, no cgroup floor, no RAM copy): the first token after idle will be slow (seconds); `zn doctor` shows the options";
+
+test "a context near 2^64 plans without overflow (a hand-edited config.json)" {
+    for ([_]usize{ 1 << 44, 1 << 62, std.math.maxInt(usize) }) |ctx| {
+        const p = plan(qwen4, owner_vram, 20 * GiB, .{ .ctx = ctx, .sessions = 3, .long_reserve = true });
+        try t.expect(p.session_bytes <= 20 * GiB);
+    }
+}
