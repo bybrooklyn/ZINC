@@ -66,7 +66,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_SPEC_ROUTE_KEY`, `ZINC_SPEC_ROUTE_STATS` | `pair`: guess a draft's experts by (previous, token) instead of token. `1`: print the guesses' recall and how many rounds were cut, at exit. |
 | `ZINC_BENCH_PROF`, `ZINC_BENCH_VRAM`, `ZINC_BENCH_DRAFT_US` | `bench round`: kernel times of a 1- and 9-row round; the model's VRAM share of expert uses (%, default 20) and draft cost. |
 | `ZINC_COMMIT` | `gate`: the commit recorded in the report. |
-| `ZINC_THINK_SECONDS` | `serve`: seconds of thinking an API turn with no budget or effort gets, at the last measured decode rate. Opt-in for now: default `0` (no time cap, the level's tokens only) until the tool-call eval A/B (docs/34) decides; `90` turns it on (~900 tokens at 10 tok/s). |
+| `ZINC_THINK_SECONDS` | `serve`: seconds of thinking an API turn with no budget or effort gets, at the last measured decode rate. Default `90` (~900 tokens at 10 tok/s) since the 12-12 eval A/B (docs/34: same tool-call and coding scores, ~30% less coding time); `0` turns it off (the level's tokens only). |
 | `ZINC_BENCH_TOKENS` | `bench gpu`: tokens in the prefill GEMM (default 32). |
 | `ZINC_GDN_BENCH`, `ZINC_FUSE_BENCH`, `ZINC_ATTN_BENCH`, `ZINC_NO_THP` | Tests and benchmark programs only. |
 
