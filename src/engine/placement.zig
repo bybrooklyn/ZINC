@@ -351,6 +351,21 @@ fn gib(b: u64) f64 {
     return @as(f64, @floatFromInt(b)) / GiB;
 }
 
+/// The plan's figures beside what is held, in the ledger's table (mem.zig).
+pub fn planned(p: Plan) @import("../mem/mem.zig").Planned {
+    const v = p.vram != null;
+    const r = p.ram != null;
+    return .{
+        .trunk = if (v) p.trunk_bytes else null,
+        .mtp = if (v and p.mtp_bytes + p.dflash_bytes > 0) p.mtp_bytes + p.dflash_bytes else null,
+        .mirror = if (v) p.attn_bytes else null,
+        .experts_vram = if (v) p.xcache_mb * MiB + p.xres_bytes else null,
+        .experts_ram = if (!r) null else if (p.experts_ram) p.experts_bytes else p.experts_tier,
+        .ple = if (r) p.ple_bytes else null,
+        .conversations = if (r) p.session_bytes else null,
+    };
+}
+
 // Live state: the startup plan and what the engine's hooks read.
 pub var current: ?Plan = null;
 /// Startup knobs set by serve/gen before loading.

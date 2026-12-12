@@ -1166,6 +1166,7 @@ fn engineStats(cfg: ServerConfig) zstats.Engine {
         };
     };
     if (engine.xadapt.active) |a| e.vram_plan = a.report();
+    if (engine.placement.current) |p| e.planned = engine.placement.planned(p);
     if (cfg.tools) |rt| {
         if (rt.env.warm) |p| e.warm_shells = p.stats();
     }
