@@ -27,6 +27,10 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
+    // Before any AVX2/AVX-512 code can run: name a missing CPU feature
+    // instead of dying with a bare SIGILL (sys/guard.zig). First thing.
+    if (zinc.guard.checkCpu() != 0) return zinc.guard.cpu_exit;
+    zinc.guard.install();
     zinc.child.dieWithParent(); // started by another zn (sys/child.zig)
     zinc.sys_pc.initConsole();
     const arena = init.arena.allocator();

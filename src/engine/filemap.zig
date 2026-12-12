@@ -26,8 +26,22 @@ fn release() void {
 
 /// m maps fd from byte `off` of the file; fd is duplicated (the caller may close its own).
 pub fn add(m: []const u8, fd: anytype, off: usize) void {
-    if (@import("builtin").os.tag != .linux) return;
+    const os = @import("builtin").os.tag;
+    if (os == .linux or os.isDarwin()) @import("../sys/guard.zig").noteMap(@intFromPtr(m.ptr), m.len, fdOf(fd), off);
+    if (os != .linux) return;
     addFd(m, fd, off);
+}
+
+fn fdOf(fd: anytype) ?c_int {
+    const os = @import("builtin").os.tag;
+    if (os == .windows) return null;
+    // f.handle is an fd_t on POSIX (and a HANDLE cast already on Windows,
+    // excluded above); tests pass small ints too.
+    return switch (@typeInfo(@TypeOf(fd))) {
+        .int => @intCast(fd),
+        .pointer => @intCast(@intFromPtr(fd)),
+        else => null,
+    };
 }
 
 fn addFd(m: []const u8, fd: c_int, off: usize) void {
@@ -49,6 +63,8 @@ fn addFd(m: []const u8, fd: c_int, off: usize) void {
 pub fn remove(m: []const u8) void {
     const lo = @intFromPtr(m.ptr);
     const hi = lo + m.len;
+    const os = @import("builtin").os.tag;
+    if (os == .linux or os.isDarwin()) @import("../sys/guard.zig").forgetMap(lo, m.len);
     acquire();
     defer release();
     var i: usize = 0;
