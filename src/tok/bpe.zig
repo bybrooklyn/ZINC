@@ -39,11 +39,15 @@ const ByteUnicodeTable = struct {
 
 const byte_unicode = ByteUnicodeTable.init();
 
+const rev_table: [324]?u8 = blk: {
+    @setEvalBranchQuota(10000);
+    var t: [324]?u8 = @splat(null);
+    for (byte_unicode.codepoints, 0..) |cp, i| t[cp] = @intCast(i);
+    break :blk t;
+};
+
 fn unicodeToByte(cp: u21) ?u8 {
-    for (byte_unicode.codepoints, 0..) |c, i| {
-        if (c == cp) return @intCast(i);
-    }
-    return null;
+    return if (cp < rev_table.len) rev_table[cp] else null;
 }
 
 /// Pure-Zig byte-level BPE tokenizer supporting real Hugging Face Qwen4 `tokenizer.json`
@@ -54,6 +58,7 @@ pub const Tokenizer = struct {
     merges: std.AutoHashMap(u64, u32), // (left << 32) | right -> merged_id
     special_to_id: std.StringHashMap(u32),
     byte_level_unicode: bool = false,
+    ignore_merges: bool = false,
     allocator: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator, vocab: []const []const u8, merge_pairs: []const [3]u32, specials: []const struct { []const u8, u32 }) !Tokenizer {
@@ -285,7 +290,29 @@ pub const Tokenizer = struct {
     /// Heap BPE: symbols in a doubly linked list, a min-heap of adjacent pairs keyed by
     /// (merged id = rank, left position); stale entries are skipped. Same result as the
     /// quadratic rescan loop (see bpeRef), in O(n log n).
+    fn wholePieceId(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, scratch: *std.ArrayList(u8)) !?u32 {
+        if (self.byte_level_unicode) {
+            scratch.clearRetainingCapacity();
+            try scratch.ensureTotalCapacity(alloc, chunk.len * 2);
+            var u8_buf: [4]u8 = undefined;
+            for (chunk) |b| {
+                const len = std.unicode.utf8Encode(byte_unicode.codepoints[b], &u8_buf) catch return null;
+                try scratch.appendSlice(alloc, u8_buf[0..len]);
+            }
+            return self.bytes_to_id.get(scratch.items);
+        }
+        return self.bytes_to_id.get(chunk);
+    }
+
     fn bpePiece(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+        if (self.ignore_merges) {
+            var scratch: std.ArrayList(u8) = .empty;
+            defer scratch.deinit(alloc);
+            if (try self.wholePieceId(alloc, chunk, &scratch)) |id| {
+                try out.append(alloc, id);
+                return;
+            }
+        }
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(alloc);
         var u8_buf: [4]u8 = undefined;
@@ -346,6 +373,14 @@ pub const Tokenizer = struct {
 
     /// Yesterday's quadratic loop, kept as the test oracle for bpePiece.
     fn bpeRef(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+        if (self.ignore_merges) {
+            var scratch: std.ArrayList(u8) = .empty;
+            defer scratch.deinit(alloc);
+            if (try self.wholePieceId(alloc, chunk, &scratch)) |id| {
+                try out.append(alloc, id);
+                return;
+            }
+        }
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(alloc);
         var u8_buf: [4]u8 = undefined;
@@ -487,6 +522,10 @@ pub const Tokenizer = struct {
             }
         }
 
+        const ignore_merges = if (model_obj.get("ignore_merges")) |v| switch (v) {
+            .bool => |b| b,
+            else => return error.InvalidTokenizerJson,
+        } else false;
         const is_gpt2 = bytes_to_id.contains("\xC4\xA0"); // 'Ġ'
         return .{
             .id_to_bytes = id_to_bytes,
@@ -494,6 +533,7 @@ pub const Tokenizer = struct {
             .merges = merges,
             .special_to_id = special_to_id,
             .byte_level_unicode = is_gpt2,
+            .ignore_merges = ignore_merges,
             .allocator = alloc,
         };
     }
@@ -644,6 +684,44 @@ test "audit-timing: 64KiB run of one letter" {
     try std.testing.expectEqual(@as(usize, 1), ids.len);
     try std.testing.expectEqual(@as(u32, 16), ids[0]);
     try std.testing.expect(ms < 1000);
+}
+
+test "ignore_merges: a piece that is a vocabulary token encodes to that one token" {
+    const alloc = std.testing.allocator;
+    var tok = try Tokenizer.loadHuggingFaceJson(alloc,
+        \\{"model":{"type":"BPE","ignore_merges":true,"vocab":{"a":0,"b":1,"c":2,"bc":3,"abc":4},"merges":["b c"]}}
+    );
+    defer tok.deinit();
+    const ids = try tok.encodeOrdinary(alloc, "abc");
+    defer alloc.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{4}, ids);
+
+    var tok2 = try Tokenizer.loadHuggingFaceJson(alloc,
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"bc":3,"abc":4},"merges":["b c"]}}
+    );
+    defer tok2.deinit();
+    const ids2 = try tok2.encodeOrdinary(alloc, "abc");
+    defer alloc.free(ids2);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3 }, ids2);
+
+    var tok3 = try Tokenizer.loadHuggingFaceJson(alloc,
+        \\{"model":{"type":"BPE","ignore_merges":true,"vocab":{"Ġ":0,"a":1,"b":2,"Ġab":3},"merges":[]}}
+    );
+    defer tok3.deinit();
+    try std.testing.expect(tok3.byte_level_unicode);
+    const ids3 = try tok3.encodeOrdinary(alloc, " ab");
+    defer alloc.free(ids3);
+    try std.testing.expectEqualSlices(u32, &.{3}, ids3);
+}
+
+test "unicodeToByte: O(1) reverse table inverts every byte and rejects others" {
+    try std.testing.expectEqual(@as(usize, 324), rev_table.len);
+    for (0..256) |b| {
+        const byte: u8 = @intCast(b);
+        try std.testing.expectEqual(@as(?u8, byte), unicodeToByte(byte_unicode.codepoints[b]));
+        try std.testing.expectEqual(@as(?u8, byte), rev_table[byte_unicode.codepoints[b]]);
+    }
+    try std.testing.expectEqual(@as(?u8, null), unicodeToByte(0x4E00));
 }
 
 test "ASCII output uses decoded bytes and keeps ASCII control tokens and EOS" {
