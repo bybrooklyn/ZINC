@@ -177,7 +177,9 @@ pub const Adapt = struct {
         const room = if (borrow) @min(plan -| V.of(.mirror), borrow_keep) else plan -| V.of(.mirror);
         const gather = (if (p) |q| q.gather_bytes else 0) -| V.of(.prefill);
         var n = mem.kernels.load(.monotonic) + (V.of(.experts) -| h);
-        for ([_]mem.Vram{ .trunk, .mtp, .mirror, .step, .streams, .prefill, .scratch, .untagged }) |x| n += V.of(x);
+        for (std.enums.values(mem.Vram)) |x| if (x != .experts) {
+            n += V.of(x); // every account: a new one is zn's too
+        };
         return .{ .held = n, .plans = room + gather + placement.mtp_pending + placement.mtp_want.load(.monotonic) };
     }
 
@@ -446,4 +448,21 @@ test "keepFor: the operator's keep when set" {
     defer placement.want.keep = saved;
     placement.want.keep = 3 << 30;
     try std.testing.expectEqual(@as(u64, 3 << 30), keepFor());
+}
+
+test "ledger tags: zn's other VRAM is the same sum whichever account holds the bytes" {
+    const saved = mem.vram;
+    defer mem.vram = saved;
+    const At = struct {
+        fn others(untagged: u64, vision: u64, experts: u64, mtp: u64, h: u64) u64 {
+            mem.vram = .initFill(.{});
+            for ([_]struct { mem.Vram, u64 }{ .{ .untagged, untagged }, .{ .vision, vision }, .{ .experts, experts }, .{ .mtp, mtp }, .{ .trunk, 7 << 20 } }) |x| mem.vram.getPtr(x[0]).take(x[1]);
+            return Adapt.others(h).held;
+        }
+    };
+    const h = 96 << 20; // the cache's own: slots and resident layers
+    // the vision tower untagged, then in its own account
+    try std.testing.expectEqual(At.others(5 << 20, 0, h, 0, h), At.others(0, 5 << 20, h, 0, h));
+    // the MTP head's experts (one resident layer) in experts beside the cache, then in mtp
+    try std.testing.expectEqual(At.others(0, 0, h + (24 << 20), 0, h), At.others(0, 0, h, 24 << 20, h));
 }

@@ -7,20 +7,23 @@ const builtin = @import("builtin");
 
 pub const Pool = enum { vram, ram };
 
-/// VRAM accounts (the HAL's tags).
-pub const Vram = enum(u8) { trunk, mtp, mirror, experts, step, streams, prefill, scratch, untagged };
+/// VRAM accounts (the HAL's tags). mtp: the drafters (the MTP head, its experts, DFlash2).
+pub const Vram = enum(u8) { trunk, mtp, vision, mirror, experts, step, streams, prefill, scratch, untagged };
 
 /// RAM accounts. experts and ple are read from their owners (probes); the rest are counters.
 pub const Ram = enum(u8) { experts, ple, kv, states, staging };
 
-/// Live bytes and allocations of one account.
+/// Live bytes and allocations of one account; `taken`: every byte ever taken (tests: a
+/// buffer freed before a snapshot still shows).
 pub const Counter = struct {
     bytes: std.atomic.Value(u64) = .init(0),
     n: std.atomic.Value(u64) = .init(0),
+    taken: std.atomic.Value(u64) = .init(0),
 
     pub fn take(c: *Counter, b: u64) void {
         _ = c.bytes.fetchAdd(b, .monotonic);
         _ = c.n.fetchAdd(1, .monotonic);
+        _ = c.taken.fetchAdd(b, .monotonic);
     }
     pub fn give(c: *Counter, b: u64) void {
         _ = c.bytes.fetchSub(b, .monotonic);
@@ -282,7 +285,7 @@ test "rows: counters and probes, runtime is RssAnon less the anonymous ones" {
     probe.set(.ple, P.ple);
     var buf: [max_rows]Row = undefined;
     const rs = rows(&buf, .{ .trunk = 2048 }, .{ .rss_anon = 100 << 20 });
-    try std.testing.expectEqual(@as(usize, 1 + 9 + 5 + 1), rs.len);
+    try std.testing.expectEqual(@as(usize, 1 + 10 + 5 + 1), rs.len);
     try std.testing.expectEqualStrings("trunk", rs[1].name);
     try std.testing.expectEqual(@as(?u64, 1000), rs[1].held);
     try std.testing.expectEqual(@as(?u64, 2048), rs[1].plan);
