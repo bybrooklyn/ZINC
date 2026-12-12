@@ -251,11 +251,11 @@ static double mono_s(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
-static double wait_limit_s(void) { // ZINC_GPU_TIMEOUT_S, as cuda_hal.c
+static double wait_limit_s(void) { // ZINC_GPU_TIMEOUT_S, as cuda_hal.c (default 30)
     static double limit = -1;
     if (limit < 0) {
         const char *v = getenv("ZINC_GPU_TIMEOUT_S");
-        limit = v ? atof(v) : 120.0;
+        limit = v ? atof(v) : 30.0;
         if (limit <= 0) limit = 1e18;
     }
     return limit;

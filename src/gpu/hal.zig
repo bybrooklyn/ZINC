@@ -94,11 +94,52 @@ pub fn stickyCode(code: c_int) bool {
 /// is no portable context rebuild: every device pointer and graph dies with it).
 pub var ctx_dead = false;
 
+/// The device path was retired by the server (a GPU failure latched the engine)
+/// and lost its pointers: /health and /zinc/stats say retired even then. The
+/// first failure's error name, for `gpu_error`.
+pub var retired = std.atomic.Value(bool).init(false);
+pub var retired_err = std.atomic.Value(u32).init(0); // 0: none; else 1 + the enum index
+
+pub const FailKind = enum(u32) { none, GpuSyncFailed, GpuTransferFailed, GpuLaunchFailed, GpuGraphFailed, GpuEventFailed, GpuDead, GpuOom, Other };
+
+/// GPU state for /health and /zinc/stats: none (no Gpu), ok (alive), retired.
+pub const GpuState = struct {
+    state: []const u8 = "none", // none | ok | retired
+    error_name: ?[]const u8 = null,
+
+    pub fn degraded(self: GpuState) bool {
+        return std.mem.eql(u8, self.state, "retired");
+    }
+};
+
+/// Record a retirement (first failure's name sticks; a later one does not rewrite it).
+pub fn noteRetired(e: anyerror) void {
+    const name = @errorName(e);
+    const kind: FailKind = std.meta.stringToEnum(FailKind, name) orelse .Other;
+    _ = retired_err.cmpxchgWeak(0, @backingInt(kind) + 1, .acq_rel, .acquire);
+    retired.store(true, .release);
+}
+
+/// The retired error's name, if any.
+pub fn retiredError() ?[]const u8 {
+    const v = retired_err.load(.acquire);
+    if (v == 0) return null;
+    const k: FailKind = @fromBackingInt(@intCast(v - 1));
+    return if (k == .none) null else @tagName(k);
+}
+
+/// Is the device path retired (by the engine latch, the scheduler or ctx_dead)?
+pub fn isRetired() bool {
+    return retired.load(.acquire) or ctxDead();
+}
+
 /// Tests only: clear the latch between tests (a real sticky fault kills the process's
 /// GPU use for good; the runner would otherwise poison every later GPU test).
 pub fn resetForTest() void {
     if (!@import("builtin").is_test) return;
     ctx_dead = false;
+    retired.store(false, .release);
+    retired_err.store(0, .release);
     fail_ops = 0;
     if (!metal and !vulkan() and api == .cuda) {
         zinc_cuda_clear_last_error();

@@ -465,6 +465,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
 /// not resident, loudly, rather than reading what the ring left there).
 fn restoreFailed(gpu: anytype, m: *const Model) void {
     gpu.failed = true;
+    @import("../gpu/hal.zig").noteRetired(error.GpuTransferFailed); // the lm_head could not go back up
     gpu.drop(m.lm_head);
     std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
 }

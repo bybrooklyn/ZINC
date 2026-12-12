@@ -22,6 +22,10 @@ pub const Engine = struct {
     warm_shells: ?@import("../tools/warm.zig").Stats = null,
     /// The startup plan's figures, beside what the ledger's accounts hold (memory.ledger).
     planned: ledger.Planned = .{},
+    /// The retired GPU's failure (@errorName); null: GPU ok or none.
+    gpu_error: ?[]const u8 = null,
+    /// GPU path state: none | ok | retired (derived from gpu_error when unset).
+    gpu_state: []const u8 = "none",
 };
 
 /// The last tool round: decode a call, execute it, prefill its result, next token.
@@ -232,6 +236,9 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
                 .served_rate = if (c.uses > 0) @as(f64, @floatFromInt(c.served)) / @as(f64, @floatFromInt(c.uses)) else null,
             }) else null,
             .vram_plan = eng.vram_plan,
+            .gpu = eng.gpu_state,
+            .gpu_error = eng.gpu_error,
+            .degraded = if (eng.gpu_error != null) @as(?bool, true) else null,
             .last = timing,
             .round = round,
             .warm_shells = eng.warm_shells,

@@ -1139,8 +1139,21 @@ pub fn contextSize(cfg: ServerConfig) usize {
 }
 
 /// The engine's side of /zinc/stats (slot figures as of their last request).
+const hal = @import("../gpu/hal.zig");
+
+/// /health's and /zinc/stats' gpu state: none (no Gpu wired), ok (live), retired
+/// (the device path failed and the host serves now; `gpu_error` names it).
+fn gpuState(cfg: ServerConfig) hal.GpuState {
+    // a retired device loses its pointers (scheduler retireDevices nulls st.gpu),
+    // so the latch answers even with no live Gpu: retired, not none.
+    if (hal.isRetired()) return .{ .state = "retired", .error_name = hal.retiredError() orelse "GpuDead" };
+    if (gpuOf(cfg)) |x| return if (x.dead()) .{ .state = "retired", .error_name = hal.retiredError() orelse "GpuDead" } else .{ .state = "ok" };
+    return .{};
+}
+
 fn engineStats(cfg: ServerConfig) zstats.Engine {
-    var e: zstats.Engine = .{ .model = model_id, .loaded = hasModel(cfg), .context_limit = contextSize(cfg), .experts = cfg.experts_mode };
+    const gs = gpuState(cfg);
+    var e: zstats.Engine = .{ .model = model_id, .loaded = hasModel(cfg), .context_limit = contextSize(cfg), .experts = cfg.experts_mode, .gpu_error = gs.error_name, .gpu_state = gs.state };
     var dev: ?*engine.devstep.Dev = null;
     if (cfg.slots) |sl| {
         while (!sl.lock.tryLock()) std.atomic.spinLoopHint();
@@ -1480,12 +1493,15 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}{s}", .{ libc.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, mode, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
         const ctx_json = try @import("compact.zig").json(alloc, cfg.compact, contextSize(cfg));
         defer alloc.free(ctx_json);
-        const pre2 = try std.fmt.allocPrint(alloc, "{s}{s},", .{ pre, ctx_json });
+        const gs = gpuState(cfg);
+        var gpu_buf: [256]u8 = undefined;
+        const gpu_json = if (gs.error_name) |en| try std.fmt.bufPrint(&gpu_buf, ",\"gpu\":\"{s}\",\"gpu_error\":\"{s}\",\"degraded\":true", .{ gs.state, en }) else try std.fmt.bufPrint(&gpu_buf, ",\"gpu\":\"{s}\"", .{gs.state});
+        const pre2 = try std.fmt.allocPrint(alloc, "{s}{s}{s},", .{ pre, ctx_json, gpu_json });
         defer alloc.free(pre2);
         // while the experts move into RAM: "warming" (requests are served, slower) and progress
         const warm = try engine.warm.json(alloc);
         defer alloc.free(warm);
-        const state: []const u8 = if (warm.len > 0) "warming" else "ok";
+        const state: []const u8 = if (gs.degraded()) "degraded" else if (warm.len > 0) "warming" else "ok";
         const head = "{{\"status\":\"{s}\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},{s}{s}";
         // the slots' figures as of their last request: read without the model lock
         if (cfg.slots) |sl| {
@@ -2719,6 +2735,54 @@ test "health says warming, with progress, while the experts move into RAM" {
     const cv = try std.json.parseFromSlice(std.json.Value, alloc, c.body, .{});
     defer cv.deinit();
     try std.testing.expectEqualStrings("cgroup", cv.value.object.get("experts").?.string);
+}
+
+test "health and stats say gpu none, ok, and retired with the error" {
+    const alloc = std.testing.allocator;
+    const stats = @import("stats.zig");
+    const gpu = engine.Gpu;
+    var g: gpu = undefined;
+    @memset(std.mem.asBytes(&g), 0);
+    g.regions = .empty;
+    g.segs = .empty;
+    g.pend = .empty;
+    defer hal.resetForTest();
+    hal.resetForTest();
+    hal.retired.store(false, .release);
+    hal.retired_err.store(0, .release);
+    const none = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(none.body);
+    try std.testing.expectEqualStrings("200 OK", none.status);
+    try std.testing.expect(std.mem.indexOf(u8, none.body, "\"engine\":\"zinc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, none.body, "\"gpu\":\"none\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, none.body, "\"status\":\"ok\"") != null);
+    // a live Gpu with no failure: ok. (loaded_model's st.gpu is the read path.)
+    var session: engine.Session = undefined;
+    @memset(std.mem.asBytes(&session), 0);
+    session.st.gpu = &g;
+    const ok = try handleRequest(alloc, .{ .loaded_model = &session }, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(ok.body);
+    try std.testing.expectEqualStrings("200 OK", ok.status);
+    try std.testing.expect(std.mem.indexOf(u8, ok.body, "\"gpu\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok.body, "\"status\":\"ok\"") != null);
+    g.fail(error.GpuSyncFailed);
+    const dead = try handleRequest(alloc, .{ .loaded_model = &session }, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(dead.body);
+    try std.testing.expectEqualStrings("200 OK", dead.status);
+    try std.testing.expect(std.mem.indexOf(u8, dead.body, "\"engine\":\"zinc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dead.body, "\"gpu\":\"retired\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dead.body, "\"gpu_error\":\"GpuSyncFailed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dead.body, "\"degraded\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dead.body, "\"status\":\"degraded\"") != null);
+    const st = try stats.json(alloc, .{ .gpu_error = "GpuSyncFailed", .gpu_state = "retired", .loaded = true });
+    defer alloc.free(st);
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"gpu\":\"retired\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"gpu_error\":\"GpuSyncFailed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"degraded\":true") != null);
+    const ok_st = try stats.json(alloc, .{ .gpu_state = "ok", .loaded = true });
+    defer alloc.free(ok_st);
+    try std.testing.expect(std.mem.indexOf(u8, ok_st, "\"gpu\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok_st, "degraded") == null);
 }
 
 test "health is valid JSON with slots, the governor (before and after a reading) and warming" {

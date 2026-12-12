@@ -1097,6 +1097,7 @@ pub const Gpu = struct {
     pub fn fail(self: *Gpu, e: anyerror) void {
         self.segAbort();
         self.failed = true;
+        hal.noteRetired(e);
         if (e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead) {
             hal.ctx_dead = true;
         }

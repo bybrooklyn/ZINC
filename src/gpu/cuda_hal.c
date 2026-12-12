@@ -300,12 +300,17 @@ static double mono_s(void) {
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* ZINC_GPU_TIMEOUT_S (default 120; 0: none): the longest wait for queued GPU work */
+/* ZINC_GPU_TIMEOUT_S (default 30; 0: none): the longest wait for queued GPU work.
+   Every sync waits on work queued since the last get/put, and those bound one
+   segment: a decode step (80-120 launches, docs/11) ends in a get, and a
+   prefill chunk's gets land per layer or per routing, so no live segment holds
+   30 s of queued work; 120 s only priced a hung kernel. The expert streamer's
+   layer copy is ~15 ms (docs/22). Set a larger value for a slower card. */
 static double wait_limit_s(void) {
     static double limit = -1;
     if (limit < 0) {
         const char *v = getenv("ZINC_GPU_TIMEOUT_S");
-        limit = v ? atof(v) : 120.0;
+        limit = v ? atof(v) : 30.0;
         if (limit <= 0) limit = 1e18;
     }
     return limit;

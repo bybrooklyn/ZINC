@@ -80,9 +80,9 @@ static uint64_t host_align;
 static char driver[256];
 static int eager = 4; /* ZINC_VK_EAGER: commands before an early submit (0: none) */
 
-static double wait_limit_s(void) {
+static double wait_limit_s(void) { // default 30, as cuda_hal.c
     const char *v = getenv("ZINC_GPU_TIMEOUT_S");
-    double l = v ? atof(v) : 120.0;
+    double l = v ? atof(v) : 30.0;
     return l <= 0 ? 1e18 : l;
 }
 

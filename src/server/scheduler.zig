@@ -949,6 +949,7 @@ pub const Scheduler = struct {
     /// GPU (st.gpu) again. The slots' states go back to the host (forgetting the
     /// in-flight ones is the caller's job; here just the wiring).
     pub fn retireDevices(s: *Scheduler) void {
+        @import("../gpu/hal.zig").noteRetired(error.GpuSyncFailed); // /health says retired after the pointers go
         for (s.slots.sessions) |*x| if (x.*) |*ss| {
             ss.st.dev = null;
             ss.st.trunk = null;
