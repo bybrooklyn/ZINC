@@ -266,6 +266,8 @@ pub fn timedLoad(comptime Ctx: type, ctx: Ctx, comptime load: anytype, needs_jit
 pub const ledger = struct {
     var lock: std.atomic.Mutex = .unlocked;
     var map: std.AutoHashMapUnmanaged(DevPtr, Tag) = .empty;
+    /// Allocations and frees counted so far (tests: none a token).
+    pub var ops: std.atomic.Value(u64) = .init(0);
     pub const Tag = struct { acct: mem.Vram, bytes: u64 };
 
     fn take() void {
@@ -279,6 +281,7 @@ pub const ledger = struct {
         if (g.found_existing) mem.vram.getPtr(g.value_ptr.acct).give(g.value_ptr.bytes);
         g.value_ptr.* = .{ .acct = a, .bytes = bytes };
         mem.vram.getPtr(a).take(bytes);
+        _ = ops.fetchAdd(1, .monotonic);
     }
     pub fn drop(p: DevPtr) void {
         if (p == 0) return;
@@ -286,6 +289,7 @@ pub const ledger = struct {
         defer lock.unlock();
         const kv = map.fetchRemove(p) orelse return;
         mem.vram.getPtr(kv.value.acct).give(kv.value.bytes);
+        _ = ops.fetchAdd(1, .monotonic);
     }
     /// The context is gone: nothing is held.
     pub fn clear() void {

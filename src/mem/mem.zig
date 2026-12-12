@@ -58,7 +58,8 @@ pub fn vramReset() void {
 pub fn ramHeld(a: Ram) Held {
     if (probe.get(a)) |f| return f();
     return switch (a) {
-        .kv => .{ .bytes = @import("../kv/pages.zig").live_bytes.load(.monotonic) },
+        .kv => .{ .bytes = @import("../kv/pages.zig").live_bytes.load(.monotonic), .note = "conversations, snapshots, prefix entries: a shared page once" },
+        .states => .{ .bytes = ram.getPtrConst(a).get(), .note = "recurrent state, tails, rings; snapshot and prefix copies" },
         .staging => .{ .bytes = ram.getPtrConst(a).get(), .anon = false, .note = "pinned by the driver" },
         else => .{ .bytes = ram.getPtrConst(a).get() },
     };

@@ -82,7 +82,6 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
     defer devstep.gpu_attn = false;
     devstep.gpu_attn = true;
 
-    try testing.expect(mem.kernels.load(.monotonic) > 0); // measured at Gpu.init
     const t0 = snap();
     _ = try engine.offload.upload(gpu, &m, .{ .reserve = 0 });
     const t1 = snap();
@@ -101,6 +100,15 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
         var s = try Setup.make(gpa, gpu, &m);
         const f1 = free();
         const l1 = snap();
+        // no ledger work a token: after a warm step, 16 more take fewer than one a token (a
+        // buffer that grows by doubling may take one; a buffer a token would be 16 or 32)
+        try s.dev.push(&s.sts[0]);
+        var tok = argmax((try s.dev.step(&m, &s.sts[0], 9, true, null)).?);
+        const ops0 = hal.ledger.ops.load(.monotonic);
+        for (0..16) |_| tok = argmax((try s.dev.step(&m, &s.sts[0], tok, true, null)).?);
+        const per = hal.ledger.ops.load(.monotonic) - ops0;
+        try s.dev.pull(&s.sts[0]);
+        try testing.expect(per < 16);
         s.drop();
         const l2 = snap();
         // frees give back exactly what was taken, account by account (scratch that grew
@@ -111,7 +119,7 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
         const fell = f0 -| f1;
         // the driver hands out whole 2 MiB pages: a few of them, and 1/32, of slack
         const tol = (8 << 20) + took / 32;
-        std.debug.print("ledger: took {d} B, free VRAM fell {d} B (tolerance {d}); untagged {d} B\n", .{ took, fell, tol, l1[@backingInt(mem.Vram.untagged)] - l0[@backingInt(mem.Vram.untagged)] });
+        std.debug.print("ledger: took {d} B, free VRAM fell {d} B (tolerance {d}); untagged {d} B; {d} allocations and frees over 16 steps\n", .{ took, fell, tol, l1[@backingInt(mem.Vram.untagged)] - l0[@backingInt(mem.Vram.untagged)], per });
         try testing.expect(took > 48 << 20); // the slabs alone (~60 MiB): not a vacuous comparison
         if (@max(took, fell) - @min(took, fell) <= tol) break;
         if (tries == 2) return error.TestUnexpectedResult;

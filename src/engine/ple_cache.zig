@@ -144,7 +144,8 @@ pub const RowCache = struct {
 
 /// The live caches, for the ledger's `ple` row (mem.zig): what their pages hold in RAM.
 const Live = struct {
-    var caches: [16]?*RowCache = @splat(null);
+    var caches: [64]?*RowCache = @splat(null); // (one a PLE layer)
+    var lost: usize = 0; // past the table: not counted, and the row says so
     var lock: std.atomic.Mutex = .unlocked;
 
     fn take() void {
@@ -153,10 +154,12 @@ const Live = struct {
     fn add(c: *RowCache) void {
         take();
         defer lock.unlock();
-        for (&caches) |*x| if (x.* == null) {
-            x.* = c;
-            break;
-        };
+        for (&caches) |*x| {
+            if (x.* == null) {
+                x.* = c;
+                break;
+            }
+        } else lost += 1;
         mem.probe.set(.ple, held);
     }
     fn remove(c: *RowCache) void {
@@ -164,7 +167,9 @@ const Live = struct {
         defer lock.unlock();
         for (&caches) |*x| if (x.* == c) {
             x.* = null;
+            return;
         };
+        lost -|= 1;
     }
 };
 
@@ -178,7 +183,7 @@ pub fn held() mem.Held {
         n += resident(std.mem.sliceAsBytes(c.sets)) orelse c.sets.len * @sizeOf(Set);
         n += resident(c.data) orelse c.live.load(.monotonic) * c.sets.len * c.row_bytes;
     };
-    return .{ .bytes = n };
+    return .{ .bytes = n, .note = if (Live.lost > 0) "some caches past 64 not counted" else "" };
 }
 
 /// Resident bytes of a page-aligned mapping (Linux), else null.

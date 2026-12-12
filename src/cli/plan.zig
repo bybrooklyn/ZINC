@@ -229,6 +229,17 @@ test "plan: an unknown flag names the flag, shows usage, exits nonzero" {
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn plan ") != null);
 }
 
+test "zn plan prints the plan by ledger account" {
+    if (os.darwin) return error.SkipZigTest; // one pool there: placement_mac.zig
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "8G", "--ram-free", "12G" }, &out.writer));
+    const w = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, w, "\nmemory by account (serve's /zinc/stats shows what each holds):\npool  account   held      plan      note\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w, "\nvram  trunk     -         2.") != null); // the int8 trunk, ~2.2 GiB
+    try std.testing.expect(std.mem.indexOf(u8, w, "\nram   kv        -         ") != null);
+}
+
 test "the MTP head's draft vocabulary rows count in its VRAM (66 MiB for Qwen4's 32K)" {
     try std.testing.expectEqual(@as(u64, 32768 * 2112), draftRows(.{ .vocab_size = 248320, .hidden_size = 2048 }));
     try std.testing.expectEqual(@as(u64, 0), draftRows(.{ .vocab_size = 320, .hidden_size = 64 }));
