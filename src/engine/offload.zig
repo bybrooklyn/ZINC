@@ -26,7 +26,7 @@ pub const Options = struct {
     acct: @import("../mem/mem.zig").Vram = .trunk,
 };
 
-pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0, missing: u64 = 0, total: u64 = 0, group_failed: usize = 0 };
+pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, skipped_host: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0, missing: u64 = 0, total: u64 = 0, group_failed: usize = 0 };
 
 /// An upload that did not fit at start left matrices on the CPU (skipped_bytes > 0).
 /// Retry it later (serve's governor tick) once free VRAM covers the missing bytes
@@ -121,6 +121,7 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
         if (gpu.find(m) == null) { // else it went up in a group
             if (s.skipped_bytes > 0 or gpu.freeVram() < size + opts.reserve) {
                 s.skipped_bytes += size;
+                s.skipped_host += m.data.len; // as the CPU reads it (needed's measure)
                 continue;
             }
             if (opts.release_host and !cached(gpu, &.{m}, k)) m.willNeed();
@@ -139,7 +140,14 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
         if (k == .q6) s.q6_bytes += size;
         if (k == .raw) s.raw_bytes += size;
     }
+    if (opts.acct == .trunk) noteHost(s.skipped_host);
     return s;
+}
+
+/// The trunk's bytes the CPU runs, read from the mapped file: the ledger's RAM `trunk`
+/// (file pages, not anonymous). All of it on a CPU run; after an upload, what did not fit.
+pub fn noteHost(bytes: u64) void {
+    @import("../mem/mem.zig").ram.getPtr(.trunk).set(bytes);
 }
 
 const Kind = enum { raw, q8, fine, q6 };

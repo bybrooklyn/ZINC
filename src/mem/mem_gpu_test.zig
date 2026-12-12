@@ -82,8 +82,12 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
     defer devstep.gpu_attn = false;
     devstep.gpu_attn = true;
 
+    // no room asked: every trunk matrix stays on the CPU (the ledger's RAM trunk); then all fit
+    _ = try engine.offload.upload(gpu, &m, .{ .reserve = 1 << 50 });
+    try testing.expectEqual(engine.offload.needed(&m), mem.ram.getPtrConst(.trunk).get());
     const t0 = snap();
     _ = try engine.offload.upload(gpu, &m, .{ .reserve = 0 });
+    try testing.expectEqual(@as(u64, 0), mem.ram.getPtrConst(.trunk).get());
     const t1 = snap();
     try testing.expect(t1[@backingInt(mem.Vram.trunk)] > t0[@backingInt(mem.Vram.trunk)]);
     try testing.expectEqual(t0[@backingInt(mem.Vram.untagged)], t1[@backingInt(mem.Vram.untagged)]);

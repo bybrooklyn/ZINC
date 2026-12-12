@@ -34,6 +34,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     pending_gpu = null;
     pending_model = null;
     pending_out = null;
+    engine.offload.noteHost(engine.offload.needed(model)); // on the CPU until an upload says
     if (spec.mode == .off) {
         _ = try plan.startup(model, null, out);
         return null;
@@ -188,6 +189,26 @@ pub fn devstep(gpa: std.mem.Allocator, gpu: ?*engine.Gpu, model: *const engine.M
     return d;
 }
 
+test "ledger: --gpu off runs the whole trunk on the CPU, from file pages" {
+    const gpa = std.testing.allocator;
+    const tiny = @import("../engine/testdata.zig");
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try engine.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const saved = engine.placement.current;
+    defer engine.placement.current = saved;
+    const trunk = @import("../mem/mem.zig").ram.getPtr(.trunk);
+    defer trunk.set(0);
+    trunk.set(0);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try std.testing.expect(try setup(gpa, &model, .{ .mode = .off }, &aw.writer) == null);
+    try std.testing.expect(trunk.get() > 0);
+    try std.testing.expectEqual(engine.offload.needed(&model), trunk.get());
+}
+
 test "item 3: gpu_fallback text is printed when the GPU is unavailable" {
     // asks the hal for a GPU that does not exist on purpose; under ZINC_REQUIRE_GPU=1 the runner counts any
     // refused GPU as a failure (testkit.gpuRefused), so it runs in the steps without that flag
@@ -262,6 +283,8 @@ test "gpu auto: a failed weight upload falls back to the CPU; on mode stays fata
         std.debug.print("setup(auto) uploaded despite the injected fault:\n{s}\n", .{aw.written()});
     }
     try std.testing.expect(got == null);
+    // the ledger: the whole trunk on the CPU again, from the mapped file
+    try std.testing.expectEqual(engine.offload.needed(&model), @import("../mem/mem.zig").ram.getPtrConst(.trunk).get());
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "copying weights to the GPU failed") != null);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "running on the CPU") != null);
     try std.testing.expect(!engine.gpu_prec.trunk_q6);
