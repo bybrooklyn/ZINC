@@ -168,13 +168,32 @@ test "gen limit: steady progress past the wall cap ends the reply" {
     while (!cancelled(t)) : (steps += 1) {
         try testing.expect(steps < 10);
         _ = clock.fetchAdd(90, .monotonic);
-        try ping(t);
+        try give(t, &.{1});
         try polled(t);
     }
-    try testing.expect(steps >= 3); // not before 300 ns
+    try testing.expect(steps >= 3); // not before 300 ns after the first token
     end(t);
     th.join();
     try testing.expect(f.session.truncated and f.session.limit.cut == .wall);
+}
+
+test "gen limit: a long prefill past the wall cap is not cut (the wall counts from the first token)" {
+    const saved = useFakeClock();
+    defer gl.now = saved;
+    var f: Fake = .{};
+    const th, const t = try f.start(.{ .max_ns = 300, .idle_ns = 200 });
+    for (0..8) |_| { // 8 prefill chunks, 90 ns apart: 720 ns, past the wall, never idle
+        _ = clock.fetchAdd(90, .monotonic);
+        try ping(t);
+        try polled(t);
+        try testing.expect(!cancelled(t));
+    }
+    try give(t, &.{1});
+    try polled(t);
+    try testing.expect(!cancelled(t));
+    end(t);
+    th.join();
+    try testing.expect(f.session.limit.cut == null);
 }
 
 const Call = struct {
@@ -290,7 +309,9 @@ test "gen limit: serial serving cuts between tokens, past the wall cap" {
         const at = std.mem.indexOf(u8, out, "\"completion_tokens\":") orelse return error.NoUsage;
         var it = std.mem.tokenizeAny(u8, out[at + "\"completion_tokens\":".len ..], ",}");
         const n = try std.fmt.parseInt(usize, it.next().?, 10);
-        if (cap == 0) try testing.expectEqual(want, n) else try testing.expect(n >= 1 and n <= 3);
+        // on: the wall clock starts at the first token (two clock reads a token after it), so a
+        // 5 ns cap ends the reply a few tokens in, never at its 64
+        if (cap == 0) try testing.expectEqual(want, n) else try testing.expect(n >= 2 and n <= 5);
     }
 }
 

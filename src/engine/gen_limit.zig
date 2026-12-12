@@ -1,12 +1,12 @@
-//! A generation's time caps (zn serve --gen-timeout / --gen-idle): past `max_ns` in all, or
-//! `idle_ns` without progress (a token, a prefill chunk, or the model working for a request
+//! A generation's time caps (zn serve --gen-timeout / --gen-idle): past `max_ns` from its first
+//! generated token (prefill does not count: owner 12-12), or `idle_ns` without progress (a token, a prefill chunk, or the model working for a request
 //! this one waits behind), a reply ends as at max_tokens (finish "length"). 0: off.
 //! Checked between tokens and chunks, never inside one: a step that hangs ends after it.
 const std = @import("std");
 
 pub const Why = enum { wall, idle };
 
-/// serve's defaults, per generation (a tool loop's every step, prefill included). Wall: an
+/// serve's defaults, per generation (a tool loop's every step; the wall from its first token). Wall: an
 /// hour is 36K tokens at 10 tok/s, past Qwen's advised 32K reply; at 85 tok/s max_tokens
 /// (131072) ends a reply first. Idle: five minutes in which the model finishes no step
 /// for anyone is a stall, not a slow box.
@@ -24,6 +24,7 @@ pub const Limit = struct {
     max_ns: u64 = 0,
     idle_ns: u64 = 0,
     t0: ?u64 = null, // null: not begun, never over
+    t1: ?u64 = null, // the first generated token: the wall cap counts from here
     last: u64 = 0,
     cut: ?Why = null,
 
@@ -36,10 +37,19 @@ pub const Limit = struct {
         return l.max_ns > 0 or l.idle_ns > 0;
     }
 
-    /// A generation starts (Session.generateStream): both clocks from now.
+    /// A generation starts (Session.generateStream): the idle clock from now; the wall
+    /// clock waits for the first token.
     pub fn begin(l: *Limit) void {
         const t = now();
         l.* = .{ .max_ns = l.max_ns, .idle_ns = l.idle_ns, .t0 = t, .last = t };
+    }
+
+    /// A generated token: progress, and the first one starts the wall clock.
+    pub fn token(l: *Limit) void {
+        if (!l.on()) return;
+        const t = now();
+        if (l.t1 == null) l.t1 = t;
+        l.last = t;
     }
 
     /// Progress: the idle clock starts over.
@@ -53,7 +63,8 @@ pub const Limit = struct {
         const t0 = l.t0 orelse return false;
         if (!l.on()) return false;
         const t = now();
-        if (l.max_ns > 0 and t -| t0 >= l.max_ns) {
+        _ = t0;
+        if (l.max_ns > 0 and l.t1 != null and t -| l.t1.? >= l.max_ns) {
             l.cut = .wall;
         } else if (l.idle_ns > 0 and t -| l.last >= l.idle_ns) l.cut = .idle;
         return l.cut != null;
@@ -86,7 +97,7 @@ fn fakeNow() u64 {
     return fake;
 }
 
-test "the wall cap counts from begin, the idle cap from the last progress; 0 is off" {
+test "the wall cap counts from the first token, the idle cap from the last progress; 0 is off" {
     const saved = now;
     defer now = saved;
     now = fakeNow;
@@ -103,11 +114,16 @@ test "the wall cap counts from begin, the idle cap from the last progress; 0 is 
     try std.testing.expect(l.over() and l.cut == .idle);
     l.begin(); // a new generation forgets the cut
     try std.testing.expect(!l.over());
-    for (0..10) |_| {
+    for (0..10) |_| { // prefill progress only: the wall clock has not started
         fake += 9;
         l.touch();
     }
-    try std.testing.expect(l.over() and l.cut == .wall); // 90 ns of steady progress, past 50
+    try std.testing.expect(!l.over());
+    for (0..10) |_| {
+        fake += 9;
+        l.token();
+    }
+    try std.testing.expect(l.over() and l.cut == .wall); // 81 ns of tokens after the first, past 50
     var off: Limit = .{};
     off.begin();
     fake += 1 << 40;

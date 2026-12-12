@@ -690,7 +690,7 @@ pub const Session = struct {
             fn on(w: *@This(), id: u32) anyerror!void {
                 if (w.s.limit.over()) return error.StopSequence; // a clean end, marked below
                 try on_token(w.inner, id);
-                w.s.limit.touch();
+                w.s.limit.token();
             }
         };
         var w: W = .{ .s = self, .inner = ctx };

@@ -174,7 +174,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
         }
         // the time caps (Session.limit): a cut cancels, and the reply ends as at max_tokens
         const b = if (q.beat) |x| x.load(.monotonic) else beat;
-        if (pings > 0 or got.items.len > 0 or b != beat) s.limit.touch();
+        if (got.items.len > 0) s.limit.token() else if (pings > 0 or b != beat) s.limit.touch();
         beat = b;
         if (!done and failure == null and s.limit.over()) t.cancel.store(true, .release);
         got.clearRetainingCapacity();
