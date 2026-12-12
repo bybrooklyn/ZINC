@@ -98,17 +98,15 @@ pub fn next(s: *Scheduler, t: *const Ticket, want: usize) Next {
     return if (st.charge == 0) .{ .reach = r } else .{ .held = r };
 }
 
-/// A request admitted after t still runs (decodes or prefills): t may pause for it.
+/// A request admitted after t still holds its slot (decodes, prefills, or is paused
+/// itself): t may pause for it. Only the youngest is ever cut, so a paused younger one
+/// counts too: t stays paused, and the youngest goes on or is cut first.
 pub fn younger(s: *Scheduler, t: *const Ticket) bool {
     var after = false;
     for (s.active.items) |x| {
-        if (x == t) after = true else if (after and running(x)) return true;
+        if (x == t) after = true else if (after and !x.spec and !x.slot_released) return true;
     }
     return false;
-}
-
-fn running(t: *const Ticket) bool {
-    return !t.spec and !t.slot_released and !t.mem_paused;
 }
 
 fn anyPaused(s: *Scheduler) bool {

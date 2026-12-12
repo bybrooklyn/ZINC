@@ -264,6 +264,45 @@ test "kv share: a reply cut beside a peer runs on once the peer ends (review-b11
     try testing.expectEqual(@as(u64, 0), s.mem_waits);
 }
 
+test "kv share: on the GPU, three long replies over the share: the oldest is never cut, every reply is its reply alone or a prefix (review-b12)" {
+    // device slots change the timing: here the two younger replies can both be paused
+    // when the oldest's next window is held; younger() must count a paused one, or the
+    // oldest is cut (review-b12 F3: A 17 of 40 at share 116 in 3 of 4 passes before)
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    const env = Env.set(&rig.model, 100);
+    defer env.restore();
+    var pa: [30]u32 = undefined;
+    var pb: [16]u32 = undefined;
+    var pc: [16]u32 = undefined;
+    const prompts = [3][]const u32{ ids(&pa, 4), ids(&pb, 5), ids(&pc, 6) };
+    var n: usize = 84;
+    while (n <= 128) : (n += 4) {
+        share(env.per, n);
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        defer s.stop();
+        var cs = [_]Client{ greedy(prompts[0], 40), greedy(prompts[1], 40), greedy(prompts[2], 40) };
+        defer for (&cs) |*c| c.got.deinit(gpa);
+        try st.runAll(s, &rig.model, &cs);
+        for (&cs, 0..) |*c, i| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            const dead = @import("../gpu/hal.zig").ctxDead();
+            const want = try st.aloneOn(gpa, &rig.model, if (dead) null else rig.gpu, if (dead) null else rig.dev, c);
+            defer gpa.free(want);
+            if (i == 0) try testing.expectEqualSlices(u32, want, c.got.items); // the oldest: whole
+            try testing.expect(c.got.items.len <= want.len); // a pause changes no token
+            try testing.expectEqualSlices(u32, want[0..c.got.items.len], c.got.items);
+        }
+    }
+}
+
 test "kv share: a waiting request ends when its client leaves, or past the wait bound (MemoryBusy)" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
