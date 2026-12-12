@@ -539,9 +539,10 @@ pub fn failMode(fd: libc.fd_t, headers_sent: bool, e: anyerror, mode: @import("t
         },
         error.ContextTooLong => fe.tooLongText(mode),
         error.ShuttingDown => "the server is shutting down (Ctrl+C): retry in a moment, or start it again with `zn serve`",
+        error.MemoryBusy => "the model's memory is held by other requests; retry in a moment",
         else => "chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix",
     };
-    if (!headers_sent) return plain(fd, "500 Internal Server Error", shown);
+    if (!headers_sent) return plain(fd, if (e == error.MemoryBusy) "503 Service Unavailable" else "500 Internal Server Error", shown);
     var buf: [512]u8 = undefined;
     const ev = std.fmt.bufPrint(&buf, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{shown}) catch return;
     http.writeAll(fd, ev) catch {};

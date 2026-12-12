@@ -1474,6 +1474,11 @@ const ChatFailure = struct {
             error.UnsupportedN => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "n above 1 is not supported: one choice per request"),
             error.InvalidMaxTokens => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_tokens must be a positive integer"),
             error.ShuttingDown => shuttingDown(api),
+            // waited past the queue timeout for KV room other requests held (kv_share.zig)
+            error.MemoryBusy => if (api == .anthropic)
+                init(api, "529 Overloaded", "", "overloaded_error", "the model's memory is held by other requests; retry in a moment")
+            else
+                init(api, "503 Service Unavailable", "overloaded", "", "the model's memory is held by other requests; retry in a moment"),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix"),
         };
     }
@@ -1493,6 +1498,7 @@ pub fn reportChatFailureMode(fd: libc.fd_t, api: chat.Api, err: anyerror, stream
 
     const failure = ChatFailure.fromErrorMode(api, err, fit, mode);
     if (!streaming) {
+        if (err == error.MemoryBusy) return sendHttpWith(fd, failure.status, "application/json", "Retry-After: 10\r\n", failure.body);
         sendHttp(fd, failure.status, "application/json", failure.body);
         return;
     }
@@ -1525,6 +1531,21 @@ test "a failed Responses stream: response.error is {code, message}" {
     const e = v.value.object.get("response").?.object.get("error").?.object;
     try std.testing.expectEqualStrings("invalid_request_error", e.get("code").?.string);
     try std.testing.expect(e.get("message") != null and e.get("error") == null);
+}
+
+test "a request that waited past the bound for memory: 503, 529 to Anthropic, Retry-After" {
+    for ([_]chat.Api{ .openai, .anthropic }) |api| {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        reportChatFailure(fds[0], api, error.MemoryBusy, false, null);
+        _ = std.c.close(fds[0]);
+        var buf: [1024]u8 = undefined;
+        const got = buf[0..@intCast(std.c.read(fds[1], &buf, buf.len))];
+        try std.testing.expectStringStartsWith(got, if (api == .anthropic) "HTTP/1.1 529" else "HTTP/1.1 503");
+        try std.testing.expect(std.mem.indexOf(u8, got, "Retry-After: 10\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, got, "overloaded") != null);
+    }
 }
 
 test "item 4: suggestPort is never the same port, even for odd ports" {
