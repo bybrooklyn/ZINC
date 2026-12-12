@@ -116,6 +116,42 @@ test "the sm_61 PTX keeps nvcc's 16-byte loads and inlining in the matvecs and G
     try testing.expect(n > 100);
 }
 
+fn wide(ptx: []const u8, name: []const u8) ![3]usize {
+    var buf: [64]u8 = undefined;
+    const at = std.mem.indexOf(u8, ptx, try std.fmt.bufPrint(&buf, ".entry {s}(", .{name})) orelse return error.NoKernel;
+    const end = std.mem.indexOfPos(u8, ptx, at, "\n}") orelse return error.NoKernel;
+    var n: [3]usize = .{ 0, 0, 0 }; // v4 loads, v2 loads, calls
+    var lines = std.mem.tokenizeScalar(u8, ptx[at..end], '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const op = words.next() orelse continue;
+        if (std.mem.startsWith(u8, op, "ld.")) {
+            if (std.mem.indexOf(u8, op, ".v4.") != null) n[0] += 1;
+            if (std.mem.indexOf(u8, op, ".v2.") != null) n[1] += 1;
+        }
+        if (std.mem.startsWith(u8, op, "call.")) n[2] += 1;
+    }
+    return n;
+}
+
+test "the sm_61 PTX keeps nvcc's wide loads and inlining in the decode kernels" {
+    // k_xe_mv/k_xloop_mv (xeRows in xexact.cuh): clang read the BP3 tiles a word at a time
+    // (48 v2 loads) where nvcc takes int2 pairs (120); hoisting hr's branch (clang-only)
+    // gives 88. The rest of nvcc's v2 count is it re-loading BP3's middle word overlapped
+    // in both halves, not fewer bytes. k_route*/k_xroute/k_xloop_route called ad_route and
+    // k_attn_attend4 called ad_attend under clang (ZI inlines all three).
+    for ([_][]const u8{ "k_route", "k_route_n", "k_route_t", "k_route_rows", "k_xroute", "k_xloop_route", "k_attn_attend4", "k_attn_attend8" }) |k| {
+        const nv = try wide(@embedFile("../gpu/matvec.ptx"), k);
+        const got = try wide(@embedFile("../gpu/matvec_sm61.ptx"), k);
+        try testing.expect(got[0] + got[1] >= nv[0] + nv[1] or nv[0] + nv[1] == 0);
+        try testing.expect(got[2] <= nv[2]);
+    }
+    for ([_][]const u8{ "k_xe_mv", "k_xloop_mv" }) |k| {
+        const got = try wide(@embedFile("../gpu/matvec_sm61.ptx"), k);
+        try testing.expect(got[0] >= 60 and got[1] >= 88 and got[2] == 0);
+    }
+}
+
 /// y for every T and RW of a shape against the generic kernel: bit for bit at the default T.
 fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: usize, cols: usize) !void {
     const raw = try a.alloc(u16, rows * cols);

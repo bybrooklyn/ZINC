@@ -22,10 +22,12 @@ __device__ __forceinline__ int zdp4a(int a, int b, int c) {
 #if defined(__clang__) && !defined(ZINC_HIP)
 #define AL(p, n) __builtin_assume_aligned((p), (n))
 typedef unsigned zu4 __attribute__((ext_vector_type(4)));
+typedef unsigned zu2 __attribute__((ext_vector_type(2)));
 #define ZI __attribute__((always_inline))
 #else
 #define AL(p, n) (p)
 typedef uint4 zu4;
+typedef uint2 zu2;
 #define ZI
 #endif
 
@@ -1007,7 +1009,7 @@ extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, sign
 // inside by at most log(1-eps) on the logits (p_res >= (1-eps) p_weak), swap them in;
 // resident ties keep the lower expert, weakness ties drop the higher. Lane 0 only.
 // eps <= 0 or no map: nothing. Returns the swaps (at most k).
-__device__ unsigned ad_bias(const float *l, unsigned E, unsigned k, unsigned *sel, const unsigned *rmap, float eps) {
+__device__ ZI unsigned ad_bias(const float *l, unsigned E, unsigned k, unsigned *sel, const unsigned *rmap, float eps) {
     if (eps <= 0.f || !rmap) return 0;
     float thr = log1pf(-eps);
     unsigned n = 0;
@@ -1037,7 +1039,7 @@ __device__ unsigned ad_bias(const float *l, unsigned E, unsigned k, unsigned *se
 }
 
 __device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps);
-__device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps) {
+__device__ ZI void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps) {
     if (E > 256) return ad_route_old(l, E, k, norm, ids, w, rmap, eps, swaps);
     __shared__ unsigned sel[32];
     const unsigned full = 0xffffffffu, none = 0xffffffffu;
@@ -1095,7 +1097,7 @@ __device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, 
     if (lane < k) ids[lane] = sel[lane], w[lane] = v / d;
 }
 
-__device__ void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps) {
+__device__ ZI void ad_route_old(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w, const unsigned *rmap, float eps, unsigned *swaps) {
     __shared__ unsigned sel[32];
     unsigned lane = threadIdx.x;
     float mx = -INFINITY;
@@ -2491,7 +2493,7 @@ __device__ __forceinline__ float ad_i8_lane(const unsigned char *r, unsigned hd,
 }
 
 template <bool NV4, bool I8 = false>
-__device__ void ad_attend(const float *q, const void *K, const void *V, const unsigned *sel, const unsigned *meta,
+__device__ ZI void ad_attend(const float *q, const void *K, const void *V, const unsigned *sel, const unsigned *meta,
     float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale,
     unsigned rb) {
     __shared__ float sm[4], sl[4], sacc[4][256];
@@ -3149,6 +3151,8 @@ extern "C" __global__ void __launch_bounds__(256) k_tl_gu(const unsigned char *p
                                                           const unsigned *ids, unsigned nexp, unsigned rows, unsigned ng,
                                                           const signed char *aq, const int *asum, const float *asc,
                                                           volatile unsigned *go, unsigned want, float *out, volatile unsigned *done) {
+    // NOTE (not wired): clang reads the non-aligned __shared__ signed char saq[] (and tile[])
+    // as uint4/int below at that byte alignment, not 16/4: vector loads would need AL there.
     __shared__ signed char saq[TL_NG * 128];
     __shared__ int ssum[2 * TL_NG];
     __shared__ float ssc[2 * TL_NG];
