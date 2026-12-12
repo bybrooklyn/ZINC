@@ -92,7 +92,7 @@ pub const Round = struct {
 pub fn tick(s: *Scheduler) void {
     var all: [64]*Ticket = undefined;
     var n: usize = 0;
-    for (s.active.items) |t| if (t.fed == t.prompt.len and t.ended) {
+    for (s.active.items) |t| if (t.fed == t.prompt.len and t.ended and !t.mem_paused) {
         all[n] = t;
         n += 1;
     };

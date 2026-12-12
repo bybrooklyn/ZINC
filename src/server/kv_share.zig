@@ -64,12 +64,14 @@ pub fn settle(s: *Scheduler, slot: usize, own: ?*const Ticket, total: usize) boo
 }
 
 /// After room() admitted t on `slot`: whether its prompt and first reply window fit beside
-/// the others (go), or it waits for them (wait). Alone it always goes, as today.
+/// the others (go), or it waits for them (wait), as it does while a reply is paused for
+/// room (no one passes it). Alone it always goes, as today.
 pub fn admit(s: *Scheduler, t: *Ticket, slot: usize, grant: usize) enum { go, wait } {
     const st = &s.sessionOf(slot).st;
     defer st.charge = 0;
     const total = t.prompt.len +| @min(grant, kv_room.replyFloor());
-    if (settle(s, slot, t, total) or !othersActive(s, slot)) return .go;
+    const fits = settle(s, slot, t, total);
+    if (!othersActive(s, slot) or (fits and !anyPaused(s))) return .go;
     if (t.mem_since == 0 and !t.grow_mode and !builtin.is_test) {
         const b = engine.ram_budget.current.?;
         std.debug.print("zn serve: a request of {d} tokens waits for memory: other requests hold or reserve {d} MiB of the {d} MiB KV share; it starts when one ends\n", .{ total, st.charge >> 20, (b.kv +| b.sessions) >> 20 });
@@ -77,15 +79,41 @@ pub fn admit(s: *Scheduler, t: *Ticket, slot: usize, grant: usize) enum { go, wa
     return .wait;
 }
 
-/// The most tokens t's state may reach now (Scheduler.recheck cuts the reply there):
-/// today's count (kv_room.reach, alone) while its next window (`want` tokens in all) fits
-/// beside the others, idle holders freed first; else what fits beside them. A reply is
-/// only cut for others that hold its next window, not for what they might free later.
-pub fn reach(s: *Scheduler, t: *const Ticket, want: usize) usize {
+pub const Next = union(enum) {
+    /// the window is had: the most tokens the state may reach, today's count (alone)
+    reach: usize,
+    /// requests in flight hold it: the most it may reach beside them
+    held: usize,
+};
+
+/// t's next reply window (`want` tokens in all) beside the others, idle holders freed first
+/// (Scheduler.recheck). A reply is only ever short for others that hold its next window,
+/// never for its own prefix entries or what idle holders could free.
+pub fn next(s: *Scheduler, t: *const Ticket, want: usize) Next {
     const st = &s.sessionOf(t.slot).st;
     defer st.charge = 0;
+    const total = t.prompt.len +| t.budget;
     if (settle(s, t.slot, t, want)) st.charge = 0;
-    return kv_room.reach(s.model, st, t.prompt.len +| t.budget, .keep);
+    const r = kv_room.reach(s.model, st, total, .keep);
+    return if (st.charge == 0) .{ .reach = r } else .{ .held = r };
+}
+
+/// A request admitted after t still runs (decodes or prefills): t may pause for it.
+pub fn younger(s: *Scheduler, t: *const Ticket) bool {
+    var after = false;
+    for (s.active.items) |x| {
+        if (x == t) after = true else if (after and running(x)) return true;
+    }
+    return false;
+}
+
+fn running(t: *const Ticket) bool {
+    return !t.spec and !t.slot_released and !t.mem_paused;
+}
+
+fn anyPaused(s: *Scheduler) bool {
+    for (s.active.items) |t| if (t.mem_paused) return true;
+    return false;
 }
 
 pub const Freed = enum { saved, entry, idle };

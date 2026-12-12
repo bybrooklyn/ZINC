@@ -88,6 +88,7 @@ pub const Scheduler = struct {
     ended: u64 = 0, // requests retired: one waiting for memory tries again when it moves
     mem_waits: u64 = 0, // requests that waited for memory
     mem_timeouts: u64 = 0, // and gave up
+    mem_pauses: u64 = 0, // replies paused for a window younger requests held
     reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
     kv_high: usize = 0, // the most KV page bytes seen after a tick (pages.live_bytes)
     // serve's system prompt prefix (warm): pending (under `lock`), then the last result
@@ -324,6 +325,7 @@ pub const Scheduler = struct {
         if (s.preempt.swap(false, .acq_rel)) s.cancelSpecs();
         s.parkGrows();
         s.unparkGrows();
+        s.resumePaused();
         s.admit();
         if (s.realActive()) s.cancelSpecs(); // a real request got in during the draft's chunk
         var i: usize = 0;
@@ -337,7 +339,7 @@ pub const Scheduler = struct {
             if (t.parkedGrow()) continue; // slot released for the tool run (item 6)
             if (t.fed < t.prompt.len or (t.grow_mode and t.growPending())) {
                 if (pre == null) pre = t;
-            } else if (!t.grow_mode or t.ended) decoding += 1;
+            } else if ((!t.grow_mode or t.ended) and !t.mem_paused) decoding += 1;
         }
         const t0 = now(s.io);
         if (pre != null and (decoding == 0 or s.owed <= 0)) {
@@ -742,17 +744,82 @@ pub const Scheduler = struct {
     /// saved, as for a prompt; issue #73). At the first token, then every replyFloor()
     /// tokens; budget never drops below produced. The next window is the reply's KV
     /// reserved against the others (kv_share.charge); short of it, idle holders go first,
-    /// and a request alone is counted as today.
+    /// and a request alone is counted as today. When requests in flight hold it, the reply
+    /// pauses while a younger one runs (resumePaused), else (the youngest) it is cut where
+    /// it fits beside them.
     fn recheck(s: *Scheduler, t: *Ticket) void {
-        const floor = @max(1, engine.kv_room.replyFloor());
+        s.makeRoomFor(t);
+        switch (kv_share.next(s, t, s.windowEnd(t))) {
+            .reach => |r| s.setWindow(t, r),
+            .held => |r| if (kv_share.younger(s, t)) s.pauseFor(t) else s.setWindow(t, r),
+        }
+    }
+
+    /// The slots' own budget: idle conversations make room for t's next stretch (#73).
+    fn makeRoomFor(s: *Scheduler, t: *const Ticket) void {
         const sl = @import("slots.zig");
         const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
-        _ = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, floor) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
-        const fits = kv_share.reach(s, t, t.prompt.len +| @min(t.budget, t.produced +| floor)) -| t.prompt.len;
+        _ = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, @max(1, engine.kv_room.replyFloor())) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
+    }
+
+    /// Where t's next reply window ends (prompt and reply tokens).
+    fn windowEnd(_: *Scheduler, t: *const Ticket) usize {
+        return t.prompt.len +| @min(t.budget, t.produced +| @max(1, engine.kv_room.replyFloor()));
+    }
+
+    /// The reply may go on to `reach` tokens in all (never below what it produced), its next
+    /// check one window on.
+    fn setWindow(s: *Scheduler, t: *Ticket, reach: usize) void {
         const was = t.budget;
-        t.budget = @max(t.produced, @min(t.budget, fits));
+        t.mem_paused = false;
+        t.budget = @max(t.produced, @min(t.budget, reach -| t.prompt.len));
         if (t.budget < was) s.ended +%= 1; // its reservation shrank: a waiting request looks again
-        t.checked = t.produced +| floor;
+        t.checked = t.produced +| @max(1, engine.kv_room.replyFloor());
+    }
+
+    fn pauseFor(s: *Scheduler, t: *Ticket) void {
+        const at = now(s.io);
+        if (!t.mem_paused) s.mem_pauses += 1;
+        t.mem_paused = true;
+        t.mem_epoch = s.ended;
+        t.mem_tried = at;
+        t.mem_ping = at;
+    }
+
+    /// Paused replies (recheck), oldest first: on again once their window is had, or cut
+    /// where they fit when no younger request runs any more. Looked at when a request has
+    /// ended (or each second); their clients get keep-alives meanwhile.
+    fn resumePaused(s: *Scheduler) void {
+        var i: usize = 0;
+        while (i < s.active.items.len) {
+            if (!s.resumeOne(s.active.items[i])) i += 1; // else it ended: the next took its place
+        }
+    }
+
+    /// resumePaused for t; true when it ended (cut where it stopped).
+    fn resumeOne(s: *Scheduler, t: *Ticket) bool {
+        if (!t.mem_paused or t.cancel.load(.acquire)) return false; // tick finishes a cancelled one
+        const at = now(s.io);
+        if (at -| t.mem_ping >= s.opts.mem_ping_ms *| std.time.ns_per_ms) {
+            t.mem_ping = at;
+            t.take();
+            t.pings += 1;
+            t.lock.unlock();
+        }
+        if (t.mem_epoch == s.ended and at -| t.mem_tried < std.time.ns_per_s) return false;
+        t.mem_epoch = s.ended;
+        t.mem_tried = at;
+        s.makeRoomFor(t);
+        const reach = switch (kv_share.next(s, t, s.windowEnd(t))) {
+            .reach => |x| x,
+            .held => |x| if (kv_share.younger(s, t)) return false else x,
+        };
+        s.ended +%= 1; // a waiting request may pass again
+        s.setWindow(t, reach);
+        if (t.produced < t.budget) return false;
+        t.truncated = true;
+        s.finish(t);
+        return true;
     }
 
     /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
@@ -1160,7 +1227,7 @@ pub const Scheduler = struct {
         defer alloc.free(pc);
         const w = s.lastWarm();
         const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
-        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.reclaimed, pc });
+        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.reclaimed, pc });
     }
 };
 

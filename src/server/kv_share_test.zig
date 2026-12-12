@@ -107,9 +107,10 @@ test "kv share: two long prompts over the share: the second waits, then both run
     var cs = [_]Client{ greedy(ids(&pa, 1), 8), greedy(ids(&pb, 2), 8) };
     defer for (&cs) |*c| c.got.deinit(gpa);
     try st.runAll(s, &rig.model, &cs);
+    const high = s.kv_high; // before the alone runs: live_bytes is the process's
     try expectAlone(&rig, &cs);
     try testing.expectEqual(@as(u64, 1), s.mem_waits);
-    try testing.expect(s.kv_high - base <= fit * env.per); // never both at once
+    try testing.expect(high - base <= fit * env.per); // never both at once
 }
 
 test "kv share: one long conversation on a 16 GB-shaped share runs as alone; an idle side chat gives way" {
@@ -171,7 +172,8 @@ test "kv share: a subagent beside a long main turn runs or waits, never refused;
     var ps: [20]u32 = undefined;
     var pl: [40]u32 = undefined;
     // the main turn reserves its prompt and first window (58 of 100): a small subagent
-    // fits beside it (28), a larger one (48) waits for room
+    // fits beside it (28), a larger one (48) waits for room. The main reply (90 in all)
+    // does not fit beside the small one: it pauses while the small one runs, never cut
     var cs = [_]Client{ greedy(ids(&pm, 4), 40), greedy(ids(&ps, 5), 8), greedy(ids(&pl, 6), 8) };
     defer for (&cs) |*c| c.got.deinit(gpa);
     try st.runAll(s, &rig.model, &cs);
@@ -204,10 +206,11 @@ test "kv share: the mid-reply recheck counts no entry of its own; another conver
     var y = [_]Client{greedy(ids(&py, 9), 32)};
     defer y[0].got.deinit(gpa);
     try st.runAll(s, &rig.model, &y);
+    const high = s.kv_high; // before the alone run
     try expectAlone(&rig, &y); // rechecked every 8 tokens, never cut by its own entries
     try testing.expect(s.reclaimed >= 1);
     try testing.expect(s.cache.entries.items.len > 0); // its own
-    try testing.expect(s.kv_high - base <= fit * env.per);
+    try testing.expect(high - base <= fit * env.per);
 }
 
 test "kv share: beside a peer, a reply's own prefix entries never cut it at a recheck" {

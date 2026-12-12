@@ -87,6 +87,7 @@ pub const Ticket = struct {
     mem_epoch: u64 = 0, // Scheduler.ended at its last try
     mem_tried: u64 = 0, // when it last tried
     mem_ping: u64 = 0, // when its client last got a keep-alive
+    mem_paused: bool = false, // mid-reply, its next window held by younger requests: no rounds
 
     pub fn parkedGrow(t: *Ticket) bool {
         t.take();
