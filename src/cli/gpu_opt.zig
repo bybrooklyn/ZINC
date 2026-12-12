@@ -5,6 +5,13 @@ const hal = @import("../gpu/hal.zig");
 const plan = @import("plan.zig");
 const tc = engine.trunk_cache;
 
+/// Trunk matrices left on the CPU at start (offload.Pending): serve retries the upload
+/// on its governor tick when free VRAM rises. Set by setup, cleared when complete.
+pub var pending: engine.offload.Pending = .{ .opts = .{} };
+pub var pending_gpu: ?*engine.Gpu = null;
+pub var pending_model: ?*const engine.Model = null;
+pub var pending_out: ?*std.Io.Writer = null;
+
 /// `--gpu auto|off|N`. auto: GPU 0 if there is one, else the CPU (and it says so).
 pub const Spec = struct {
     mode: enum { auto, off, on } = .auto,
@@ -20,6 +27,10 @@ pub const Spec = struct {
 /// Copy the per-token weights to VRAM. Null means everything runs on the CPU.
 pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out: *std.Io.Writer) !?*engine.Gpu {
     defer tc.source = null; // a pointer to the caller's checkpoint: used once
+    pending = .{};
+    pending_gpu = null;
+    pending_model = null;
+    pending_out = null;
     if (spec.mode == .off) {
         _ = try plan.startup(model, null, out);
         return null;
@@ -44,7 +55,8 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         }
     }
     // the trunk's tier (ZINC_GPU_WEIGHTS=bf16|q8 overrides): tiered puts hyper and GDN bf16
-    const p = try plan.startup(model, gpu.freeVram(), out);
+    const free_at_start = gpu.freeVram();
+    const p = try plan.startup(model, free_at_start, out);
     const reserve: u64 = 512 << 20;
     const q8 = p.tier != .bf16;
     if (p.tier == .tiered) engine.gpu_prec.auto_exact = engine.gpu_prec.roomy_exact;
@@ -68,11 +80,41 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     if (s.q6_bytes > 0) try out.print(" ({d:.2} GiB of the int8 as q6)", .{@as(f64, @floatFromInt(s.q6_bytes)) / gib});
     if (s.skipped_bytes > 0) try out.print(", {d:.2} GiB did not fit and stays on the CPU", .{@as(f64, @floatFromInt(s.skipped_bytes)) / gib});
     try out.writeAll("\n");
+    if (s.skipped_bytes > 0) {
+        pending = .of(s, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6 });
+        pending_gpu = gpu;
+        pending_model = model;
+        pending_out = out;
+        try engine.offload.formatShortfall(out, free_at_start, s);
+    } else {
+        pending = .{};
+        pending_gpu = null;
+        pending_model = null;
+        pending_out = null;
+    }
     if (libc.getenv("ZINC_GPU_SIZES") != null) for (engine.offload.classSizes(model), 0..) |z, i| {
         try out.print("  {s:<10} int8 {d:.3}  int8/{d} {d:.3}  bf16 {d:.3} GiB\n", .{ @tagName(@as(engine.gpu_prec.Class, @fromBackingInt(@intCast(i)))), @as(f64, @floatFromInt(z.q8)) / gib, @as(u32, 1) << @intCast(engine.gpu_prec.fineGl()), @as(f64, @floatFromInt(z.fine)) / gib, @as(f64, @floatFromInt(z.bf16)) / gib });
     };
     try out.flush();
     return gpu;
+}
+
+/// Retry the trunk upload left on the CPU at start, when free VRAM covers it.
+/// Returns true once the whole trunk is resident (one loud log line then).
+pub fn retryPending() bool {
+    const g = pending_gpu orelse return true;
+    const m = pending_model orelse return true;
+    if (!pending.fits(g.freeVram())) return false;
+    const s = engine.offload.upload(g, m, pending.opts) catch return false;
+    if (s.skipped_bytes > 0) {
+        pending.missing = s.skipped_bytes;
+        return false;
+    }
+    pending = .{};
+    pending_gpu = null;
+    pending_model = null;
+    if (pending_out) |out| out.print("zn: trunk upload retried: the whole trunk is in VRAM now ({d:.2} GiB)\n", .{@as(f64, @floatFromInt(s.total)) / (1024.0 * 1024.0 * 1024.0)}) catch {};
+    return true;
 }
 
 /// The converted trunk on disk (trunk_cache.zig) for the checkpoint load.model opened:

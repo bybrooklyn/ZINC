@@ -299,6 +299,54 @@ test "decode on the GPU-resident trunk matches the CPU step" {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
+test "a start with little free VRAM: trunk stays on CPU, retry moves it, tokens identical" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const Session = @import("session.zig").Session;
+    const samplers = @import("../tok/sampler.zig");
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var cpu = try Session.init(gpa, &model, null);
+    defer cpu.deinit();
+    const want = try cpu.generate(gpa, &prompt, 16, null, .{});
+    defer gpa.free(want);
+    // no free VRAM at start: fake it (a constant fake never drops as the
+    // upload allocates, so any positive figure would still 'fit' tiny groups)
+    hal.fake_free = 0;
+    defer hal.fake_free = null;
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const s1 = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    try offload.formatShortfall(&w, 0, s1);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "WARNING") != null);
+    try std.testing.expect(s1.skipped_bytes > 0);
+    try std.testing.expect(gpu.find(model.lm_head) == null);
+    // VRAM frees: the retry (as serve's governor tick does) moves the whole trunk
+    hal.fake_free = 1 << 34;
+    const pend = offload.Pending.of(s1, .{ .reserve = 0 });
+    try std.testing.expect(pend.fits(gpu.freeVram()));
+    const s2 = try offload.upload(gpu, &model, pend.opts);
+    try std.testing.expectEqual(@as(u64, 0), s2.skipped_bytes);
+    try std.testing.expect(model_zig.devstep.allResident(gpu, &model));
+    // greedy tokens with the trunk resident are identical
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    st.gpu = gpu;
+    var got: [16]u32 = undefined;
+    var tok = samplers.argmax((try model.prefill(&st, &prompt, true, null)).?);
+    got[0] = tok;
+    for (got[1..]) |*nx| {
+        tok = samplers.argmax((try model.step(&st, tok, true)).?);
+        nx.* = tok;
+    }
+    try testing.expectEqualSlices(u32, want, &got);
+}
+
 test "plain greedy decode: GPU argmax gives the full-logits chain's 32 tokens" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();

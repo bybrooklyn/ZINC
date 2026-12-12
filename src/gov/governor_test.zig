@@ -215,6 +215,25 @@ const Tier = struct {
     }
 };
 
+test "governor: the trunk retry runs only between requests, under the gate" {
+    var g = gov.Governor.init(t.io, .{ .psi_trigger = false, .root = "/nonexistent" });
+    defer g.deinit();
+    const S = struct {
+        var calls: u32 = 0;
+        fn run() bool {
+            calls += 1;
+            return true;
+        }
+    };
+    g.enter(); // a request runs: the retry must not upload under it
+    try t.expect(!g.trunkTick(S.run));
+    try t.expectEqual(@as(u32, 0), S.calls);
+    g.leave();
+    try t.expect(g.trunkTick(S.run));
+    try t.expectEqual(@as(u32, 1), S.calls);
+    try t.expectEqual(@as(u32, 0), g.gate.load(.monotonic)); // gate handed back
+}
+
 test "governor: a rung shrinks the experts' tier to half and gives it back" {
     var f: Fake = .{ .tmp = undefined };
     try f.init();
