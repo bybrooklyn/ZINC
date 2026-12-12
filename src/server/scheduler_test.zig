@@ -894,6 +894,8 @@ fn checkSpec(on_gpu: bool, mtp_on: bool, lookup: usize) !void {
     set.lookup_depth = lookup;
     var slots = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
     defer slots.deinit();
+    const drafts = @import("../mem/mem.zig").ram.getPtrConst(.drafts);
+    const d0 = drafts.get();
     const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5, .mtp = if (mtp_on) &mtp.head else null });
     defer s.destroy();
     if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
@@ -925,6 +927,12 @@ fn checkSpec(on_gpu: bool, mtp_on: bool, lookup: usize) !void {
     try testing.expect(s.drafted > 0);
     try testing.expect(s.max_batch >= 2);
     if (on_gpu) try testing.expect(s.bd.?.steps > 0);
+    // the ledger: the slots' heads' drafter buffers and, past them, their tails are `drafts`
+    var bufs: u64 = 0;
+    for (s.drafts.slots) |x| if (x) |sl| {
+        bufs += 3 * sl.md.hidden.len * @sizeOf(f32);
+    };
+    if (mtp_on) try testing.expect(bufs > 0 and drafts.get() - d0 > bufs) else try testing.expectEqual(d0, drafts.get());
 }
 
 test "scheduler: drafts inside the batch keep greedy replies (host; MTP, MTP + lookup, lookup)" {

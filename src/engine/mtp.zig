@@ -12,6 +12,7 @@ const trunk_cache = @import("trunk_cache.zig");
 const mtp_x = @import("mtp_x.zig");
 const lowrank = @import("lowrank_head.zig");
 const predict_trace = @import("predict_trace.zig");
+const mem = @import("../mem/mem.zig");
 
 pub const Mtp = struct {
     decoder: engine.Model,
@@ -22,6 +23,10 @@ pub const Mtp = struct {
     hidden_norm: []const f32,
     // The open QSA group's sum after each entry, so truncation can put it back.
     tails: std.ArrayList(f32) = .empty,
+    /// The ledger's account for tails (a slot's head: drafts, server/drafts.zig; null: not
+    /// counted) and the capacity counted there.
+    tails_acct: ?mem.Ram = null,
+    tails_held: usize = 0,
     /// Its own device step on the GPU (useGpu, when every matrix fits), or null.
     dev: ?*engine.devstep.Dev = null,
     owned: std.ArrayList([]u8) = .empty, // quantizeExperts' rows
@@ -87,6 +92,21 @@ pub const Mtp = struct {
         };
     }
 
+    /// tails' capacity into its account (it only grows; freeTails gives it back).
+    fn noteTails(self: *Mtp) void {
+        const a = self.tails_acct orelse return;
+        const now = self.tails.capacity * @sizeOf(f32);
+        mem.ram.getPtr(a).resize(self.tails_held, now);
+        self.tails_held = now;
+    }
+
+    /// tails freed, and given back to their account.
+    pub fn freeTails(self: *Mtp) void {
+        if (self.tails_acct) |a| mem.ram.getPtr(a).resize(self.tails_held, 0);
+        self.tails_held = 0;
+        self.tails.deinit(self.state.allocator);
+    }
+
     pub fn deinit(self: *Mtp) void {
         if (self.dev) |d| d.deinit();
         if (self.state.gpu) |g| self.dropGpu(g);
@@ -96,7 +116,7 @@ pub const Mtp = struct {
         if (self.hold) |h| self.state.allocator.destroy(h);
         if (self.lr) |*l| l.deinit(self.state.allocator);
         self.state.allocator.free(self.lr_full);
-        self.tails.deinit(self.state.allocator);
+        self.freeTails();
         self.state.deinit();
         self.decoder.deinit();
     }
@@ -416,6 +436,7 @@ pub const Mtp = struct {
         }
         const d = c.idx_head_dim;
         try self.tails.ensureUnusedCapacity(st.allocator, n * d);
+        self.noteTails();
         const p0 = st.pos;
         const tail0 = try st.allocator.dupe(f32, st.layers[0].attn.?.tail);
         defer st.allocator.free(tail0);
@@ -455,6 +476,7 @@ pub const Mtp = struct {
         if (token >= c.vocab_size) return error.TokenOutOfRange;
 
         try self.tails.ensureUnusedCapacity(st.allocator, c.idx_head_dim);
+        self.noteTails();
         errdefer self.rewind(pos);
         const logits = if (self.dev) |d| try self.devAppend(d, state_hidden, token, want_logits, argmax_only) else blk: {
             self.fuse(state_hidden.?, token, st.streams);
