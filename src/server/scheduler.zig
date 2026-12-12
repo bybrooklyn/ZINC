@@ -566,6 +566,7 @@ pub const Scheduler = struct {
         t.restore_ns = ss.restore_ns;
         t.budget = grant;
         t.grant = grant;
+        t.mem_alone = grant;
         t.checked = 1; // recheck at the first token: the prompt's KV is in the slots then
         t.t0 = now(s.io);
         if (t.grow_mode) { // streaming prefill: own the prompt, stash the reused end state
@@ -731,8 +732,8 @@ pub const Scheduler = struct {
         t.produced += 1;
         s.sessionOf(t.slot).tokens_generated += 1;
         s.tokens += 1;
-        if (t.produced >= t.checked and t.produced < t.budget) s.recheck(t);
-        if (t.produced < t.budget) return true;
+        if (t.produced >= t.checked and t.produced < t.mem_alone) s.recheck(t);
+        if (t.produced < t.budget or t.mem_paused) return true;
         t.truncated = true;
         s.finish(t);
         return false;
@@ -749,32 +750,43 @@ pub const Scheduler = struct {
     /// it fits beside them.
     fn recheck(s: *Scheduler, t: *Ticket) void {
         s.makeRoomFor(t);
-        switch (kv_share.next(s, t, s.windowEnd(t))) {
-            .reach => |r| s.setWindow(t, r),
-            .held => |r| if (kv_share.younger(s, t)) s.pauseFor(t) else s.setWindow(t, r),
-        }
+        const n = kv_share.next(s, t, s.windowEnd(t));
+        if (n == .held and kv_share.younger(s, t)) return s.pauseFor(t);
+        s.setWindow(t, n);
     }
 
     /// The slots' own budget: idle conversations make room for t's next stretch (#73).
     fn makeRoomFor(s: *Scheduler, t: *const Ticket) void {
         const sl = @import("slots.zig");
         const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
-        _ = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, @max(1, engine.kv_room.replyFloor())) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
+        _ = s.slots.makeRoom(t.slot, @min(t.mem_alone -| t.produced, @max(1, engine.kv_room.replyFloor())) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
     }
 
-    /// Where t's next reply window ends (prompt and reply tokens).
+    /// Where t's next reply window ends (prompt and reply tokens), toward its budget alone.
     fn windowEnd(_: *Scheduler, t: *const Ticket) usize {
-        return t.prompt.len +| @min(t.budget, t.produced +| @max(1, engine.kv_room.replyFloor()));
+        return t.prompt.len +| @min(t.mem_alone, t.produced +| @max(1, engine.kv_room.replyFloor()));
     }
 
-    /// The reply may go on to `reach` tokens in all (never below what it produced), its next
-    /// check one window on.
-    fn setWindow(s: *Scheduler, t: *Ticket, reach: usize) void {
+    /// After a check. `.reach`, today's count (alone): the budget follows it, and a cut
+    /// beside others before is undone. `.held` (the youngest; requests in flight hold its
+    /// window): cut where it fits beside them for now, and checked again at that point, so it
+    /// runs on if room has come back by then (review-b11 F3). Never below what it produced.
+    fn setWindow(s: *Scheduler, t: *Ticket, n: kv_share.Next) void {
+        const floor = @max(1, engine.kv_room.replyFloor());
         const was = t.budget;
         t.mem_paused = false;
-        t.budget = @max(t.produced, @min(t.budget, reach -| t.prompt.len));
+        switch (n) {
+            .reach => |r| {
+                t.mem_alone = @max(t.produced, @min(t.mem_alone, r -| t.prompt.len));
+                t.budget = t.mem_alone;
+                t.checked = t.produced +| floor;
+            },
+            .held => |r| {
+                t.budget = @max(t.produced, @min(t.mem_alone, r -| t.prompt.len));
+                t.checked = @min(t.produced +| floor, t.budget);
+            },
+        }
         if (t.budget < was) s.ended +%= 1; // its reservation shrank: a waiting request looks again
-        t.checked = t.produced +| @max(1, engine.kv_room.replyFloor());
     }
 
     fn pauseFor(s: *Scheduler, t: *Ticket) void {
@@ -810,12 +822,10 @@ pub const Scheduler = struct {
         t.mem_epoch = s.ended;
         t.mem_tried = at;
         s.makeRoomFor(t);
-        const reach = switch (kv_share.next(s, t, s.windowEnd(t))) {
-            .reach => |x| x,
-            .held => |x| if (kv_share.younger(s, t)) return false else x,
-        };
+        const n = kv_share.next(s, t, s.windowEnd(t));
+        if (n == .held and kv_share.younger(s, t)) return false;
         s.ended +%= 1; // a waiting request may pass again
-        s.setWindow(t, reach);
+        s.setWindow(t, n);
         if (t.produced < t.budget) return false;
         t.truncated = true;
         s.finish(t);

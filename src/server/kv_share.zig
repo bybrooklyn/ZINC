@@ -92,7 +92,7 @@ pub const Next = union(enum) {
 pub fn next(s: *Scheduler, t: *const Ticket, want: usize) Next {
     const st = &s.sessionOf(t.slot).st;
     defer st.charge = 0;
-    const total = t.prompt.len +| t.budget;
+    const total = t.prompt.len +| t.mem_alone;
     if (settle(s, t.slot, t, want)) st.charge = 0;
     const r = kv_room.reach(s.model, st, total, .keep);
     return if (st.charge == 0) .{ .reach = r } else .{ .held = r };

@@ -88,6 +88,7 @@ pub const Ticket = struct {
     mem_tried: u64 = 0, // when it last tried
     mem_ping: u64 = 0, // when its client last got a keep-alive
     mem_paused: bool = false, // mid-reply, its next window held by younger requests: no rounds
+    mem_alone: usize = 0, // the reply's budget counted alone (today's); a cut beside others is `budget`'s only
 
     pub fn parkedGrow(t: *Ticket) bool {
         t.take();
