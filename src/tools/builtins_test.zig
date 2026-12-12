@@ -148,6 +148,53 @@ test "run_code: real code in the sandbox, files back as workspace links" {
     }
 }
 
+test "run_code: a long stdout keeps the exit code, stderr and its last lines within the cap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (builtins.sandbox.check(a, testing.io) != null) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    // pytest -v's shape: a long stdout, the failure on stderr, a non-zero exit
+    const r = try call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"import sys\\nprint('x' * 100000)\\nprint('2 failed')\\nsys.stderr.write('boom')\\nsys.exit(3)\"}");
+    try testing.expect(!r.ok);
+    try testing.expect(r.text.len <= env.max_result);
+    try testing.expect(std.mem.indexOf(u8, r.text, "\nexit code 3") != null); // before: cut off
+    try testing.expect(std.mem.indexOf(u8, r.text, "boom") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "2 failed\n") != null); // stdout's last line
+    // the streamed part (header + stdout's head) is still the text's prefix, byte for byte
+    const cap = env.max_result - "stdout:\n".len - @min(6144, env.max_result / 4);
+    try testing.expect(std.mem.startsWith(u8, r.text, "stdout:\n"));
+    for (r.text["stdout:\n".len..][0..cap]) |ch| try testing.expectEqual(@as(u8, 'x'), ch);
+    try testing.expect(std.mem.startsWith(u8, r.text["stdout:\n".len + cap ..], "\n[... stdout cut: "));
+}
+
+test "run result text: a small run as before; a long stderr keeps its end; within the cap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("stdout:\n42\n\nstderr:\n\nexit code 0", try builtins.runText(a, "42\n", "", "\nexit code 0", 32 * 1024));
+    const err = try a.alloc(u8, 40_000);
+    @memset(err, 'e');
+    @memcpy(err[err.len - 5 ..], "\nTAIL");
+    const t = try builtins.runText(a, "ok\n", err, "\nexit code 1", 32 * 1024);
+    try testing.expect(t.len <= 32 * 1024);
+    try testing.expect(std.mem.startsWith(u8, t, "stdout:\nok\n\nstderr:\n[...]\n"));
+    try testing.expect(std.mem.endsWith(u8, t, "\nTAIL\nexit code 1"));
+    const out = try a.alloc(u8, 50_000);
+    @memset(out, 'x');
+    for ([_]usize{ 4096, 32 * 1024 }) |max| {
+        const u = try builtins.runText(a, out, "boom", "\nexit code 2", max);
+        try testing.expect(u.len <= max);
+        try testing.expect(std.mem.endsWith(u8, u, "\nstderr:\nboom\nexit code 2"));
+    }
+}
+
 test "addMcp: a fake server's tools registered, called and restarted through the manager" {
     std.Io.Dir.cwd().access(testing.io, "/usr/bin/python3", .{}) catch return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
