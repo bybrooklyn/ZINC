@@ -181,8 +181,10 @@ const Call = struct {
     cfg: http.ServerConfig,
     req: []const u8,
     out: []u8 = &.{},
+    done: std.atomic.Value(bool) = .init(false),
     fn run(c: *Call) void {
         c.out = hf.exchange(testing.allocator, c.cfg, c.req) catch &.{};
+        c.done.store(true, .release);
     }
 };
 
@@ -320,4 +322,60 @@ test "gen limit: the tool loop's step is cut too, and the turn ends there" {
     try testing.expect(o.truncated);
     try testing.expectEqual(@as(usize, 1), o.gens.len); // no tool ran, no second step
     try testing.expect(o.gens[0].produced <= 3);
+}
+
+test "gen limit: a reply decoding on the scheduler is cut mid-way, and its stream ends cleanly" {
+    const saved = useFakeClock();
+    defer gl.now = saved;
+    const alloc = testing.allocator;
+    var tok = try @import("http_sched_test.zig").tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var ids: [318]u32 = undefined;
+    const out = try engine.RestrictedOutput.init(alloc, @import("kv_budget_sched_test.zig").noEnd(&ids));
+    defer alloc.free(out.logits);
+    var sl = try Slots.init(alloc, &model, .{ .max_context = 4096, .output = out }, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    const sched = try Scheduler.create(alloc, testing.io, &sl, .{ .chunk = 64 });
+    defer sched.destroy();
+    try sched.start();
+    sched.hold.store(true, .release); // stepped here
+    defer sched.hold.store(false, .release);
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &sl, .scheduler = sched, .tokenizer = &tok, .max_tokens = 200, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000, .gen_limit = .{ .max_ns = 1000 } };
+    var a = std.heap.ArenaAllocator.init(alloc);
+    defer a.deinit();
+    var call: Call = .{ .cfg = cfg, .req = try post(a.allocator(), "/v1/chat/completions", "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":200,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}") };
+    const th = try std.Thread.spawn(.{}, Call.run, .{&call});
+    try until(sched, struct {
+        fn ok(x: *Scheduler) bool {
+            return x.waiting() == 1;
+        }
+    }.ok);
+    var t: ?*lane.Ticket = null;
+    for (0..10_000) |_| { // a few tokens out, then the clock past the cap
+        sched.pause();
+        _ = sched.tick();
+        if (sched.active.items.len > 0) t = sched.active.items[0];
+        const made = if (t) |x| x.produced else 0;
+        sched.unpause();
+        if (made >= 5) break;
+    } else return error.Timeout;
+    _ = clock.fetchAdd(5000, .monotonic);
+    try until(t.?, cancelled);
+    while (!call.done.load(.acquire)) {
+        sched.pause();
+        _ = sched.tick();
+        sched.unpause();
+    }
+    th.join();
+    defer alloc.free(call.out);
+    try testing.expect(has(call.out, "\"finish_reason\":\"length\"") and has(call.out, "data: [DONE]"));
+    const at = std.mem.indexOf(u8, call.out, "\"completion_tokens\":") orelse return error.NoUsage;
+    var it = std.mem.tokenizeAny(u8, call.out[at + "\"completion_tokens\":".len ..], ",}");
+    const n = try std.fmt.parseInt(usize, it.next().?, 10);
+    try testing.expect(n >= 5 and n < 200);
 }
