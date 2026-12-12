@@ -905,8 +905,13 @@ fn askApproval(o: *Outcome, env: Env, conversation: []const u8, sink: Sink, id: 
         return .{ .blocked = step };
     }
     const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = name, .args = args, .description = step.description, .conversation = conversation }, .{});
-    try sink.send(.{ .zinc = ev });
-    const d = try approvals.wait(id, conversation, name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
+    // registered before it is announced: a decision sent the instant it arrives finds it
+    const pend = try approvals.register(id, conversation, name);
+    sink.send(.{ .zinc = ev }) catch |e| {
+        approvals.drop(id, pend);
+        return e;
+    };
+    const d = try approvals.waitOn(pend, id, env.approval_timeout_ms, .{ .ctx = sink.ctx, .tick = sink.tick, .cancel = sink.answer_now });
     if (d == .deny) {
         const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
         step.summary = if (now_asked) "Cancelled by the user" else if (gated_reason != null) "Blocked (tainted turn)" else "Denied";

@@ -685,6 +685,40 @@ test "manual mode: a denied call reaches the model as denied" {
     try testing.expect(std.mem.indexOf(u8, p1, "The user denied this tool call.") != null);
 }
 
+test "manual mode: a decision sent the instant tool_approval arrives finds its call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    var script: Script = .{ .tok = &tok, .replies = &.{ call_rf, "done" } };
+    // a scripted approver: allows the call from inside the send of its tool_approval
+    const Sync = struct {
+        log: Events,
+        found: bool = false,
+        fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            try Events.f(&d.log, ev);
+            if (ev != .zinc or std.mem.indexOf(u8, ev.zinc, "\"type\":\"tool_approval\"") == null) return;
+            const at = std.mem.indexOf(u8, ev.zinc, "\"id\":\"").?;
+            d.found = approvals.decide(std.mem.sliceTo(ev.zinc[at + 6 ..], '"'), "c10", .allow);
+        }
+    };
+    var sync: Sync = .{ .log = .{ .a = a } };
+    const t0 = @import("../sys/os.zig").monoNs();
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .mode = .manual, .approval_timeout_ms = 3000 }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .conversation = "c10" }, .{ .ctx = &sync, .f = Sync.f });
+    defer o.deinit();
+    const ms = (@import("../sys/os.zig").monoNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(sync.found); // before: 404, "no such call is waiting"
+    try testing.expect(ms < 1000); // before: the wait ran to its timeout, then denied
+    try testing.expect(o.steps.len == 1 and o.steps[0].ok);
+    try testing.expect(std.mem.indexOf(u8, sync.log.log.items, "\"type\":\"tool_start\"") != null);
+}
+
 test "auto mode: an MCP tool runs without asking until untrusted content taints the turn" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
