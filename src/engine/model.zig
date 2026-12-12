@@ -56,6 +56,7 @@ pub const placement = @import("placement.zig");
 pub const ram_budget = @import("ram_budget.zig");
 pub const placement_mac = @import("placement_mac.zig");
 pub const kv_room = @import("kv_room.zig");
+pub const gen_limit = @import("gen_limit.zig");
 pub const qmat = @import("qmat.zig");
 pub const quantize = @import("quantize.zig");
 pub const xfile = @import("xfile.zig");
@@ -543,6 +544,7 @@ pub const Model = struct {
 };
 
 test {
+    _ = @import("gen_limit.zig");
     _ = @import("ktune.zig");
     _ = @import("xtier.zig");
     _ = @import("xtier_plan.zig");

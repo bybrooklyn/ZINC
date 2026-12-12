@@ -22,6 +22,7 @@ const spec_sel = @import("spec_sel.zig");
 const think_budget = @import("think_budget.zig");
 const predict_trace = @import("predict_trace.zig");
 const repeat_guard = @import("../tok/repeat_guard.zig");
+const gen_limit = @import("gen_limit.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -143,6 +144,9 @@ pub const Session = struct {
     guard: ?*repeat_guard.Guard = null,
     guard_owned: ?repeat_guard.Guard = null,
     looping: bool = false,
+    /// Time caps on each generation (serve's --gen-timeout / --gen-idle), set by the caller;
+    /// off by default. A cut ends the reply as at max_tokens, `limit.cut` saying why.
+    limit: gen_limit.Limit = .{},
     /// The prompt continues a reply (think_budget): the end-of-prompt snapshot stays put.
     mid_reply: bool = false,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
@@ -621,6 +625,7 @@ pub const Session = struct {
         ctx: anytype,
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
+        self.limit.begin(); // one clock for both of think_budget's legs
         if (self.think) |b| return think_budget.run(self, b, alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
         return self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
     }
@@ -678,7 +683,23 @@ pub const Session = struct {
             self.counts = null;
             fresh.deinit(self.gpa);
         };
-        return try self.streamGenerate(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
+        // the time caps, checked before each token (one instantiation: always wrapped)
+        const W = struct {
+            s: *Session,
+            inner: @TypeOf(ctx),
+            fn on(w: *@This(), id: u32) anyerror!void {
+                if (w.s.limit.over()) return error.StopSequence; // a clean end, marked below
+                try on_token(w.inner, id);
+                w.s.limit.touch();
+            }
+        };
+        var w: W = .{ .s = self, .inner = ctx };
+        const n = try self.streamGenerate(alloc, prompt, max_tokens, stop_id, params, &w, W.on);
+        if (self.limit.cut != null) {
+            self.truncated = true;
+            self.limit.note(n);
+        }
+        return n;
     }
 
     fn streamGenerate(
@@ -753,6 +774,7 @@ pub const Session = struct {
             return e;
         }).?;
         if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
+        self.limit.touch(); // a long prefill is progress: the idle cap counts from its end
         if (std.c.getenv("ZINC_LOGITS_OUT")) |p| dumpLogits(p, logits);
         const snap_start = ttft.now();
         try self.endPrompt(prompt, start);
