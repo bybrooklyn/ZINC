@@ -183,6 +183,83 @@ pub fn growFails(site: []const u8) struct { n: u64, last_bytes: u64 } {
     }
     return .{ .n = 0, .last_bytes = 0 };
 }
+/// First-start JIT message (docs audit wf-1211): loading PTX makes the
+/// driver JIT-compile it (seconds for the multi-MB kernel sets) unless its
+/// cache already holds the cubin (ms).
+/// `timedLoad` warns only when such a load is still running after ~1 s, so
+/// a cache hit prints nothing.
+pub const jit_msg_ns: u64 = std.time.ns_per_s;
+/// Tests: lower the wait so a 200 ms injected load crosses it.
+pub var jit_warn_after_ns: u64 = jit_msg_ns;
+pub const jit_msg = "zn: compiling GPU kernels for this card (first start only, can take a minute)\n";
+/// Tests: capture the JIT line here instead of stderr.
+pub var jit_sink: ?*std.Io.Writer = null;
+var jit_announced: std.atomic.Value(bool) = .init(false);
+
+/// The cc in PTX's `.target sm_NN` directive, or null if there is none.
+pub fn ptxTargetCc(src: []const u8) ?u32 {
+    const at = std.mem.indexOf(u8, src, ".target sm_") orelse return null;
+    var cc: u32 = 0;
+    var digits: usize = 0;
+    for (src[at + ".target sm_".len ..]) |ch| {
+        if (ch < '0' or ch > '9') break;
+        cc = cc * 10 + (ch - '0');
+        digits += 1;
+    }
+    return if (digits != 0) cc else null;
+}
+
+/// True when `src` is a PTX module (has `.target sm_NN`). cuModuleLoadData
+/// JIT-compiles PTX on the device — a matching `.target` too: our PTX ships
+/// no SASS, so even cc-matching PTX pays the JIT once per new module/driver
+/// (the driver's cubin cache then serves it in ms). No `.target`: false.
+pub fn isPtx(src: []const u8) bool {
+    return ptxTargetCc(src) != null;
+}
+
+fn sleepNs(ns: u64) void {
+    const pc = @import("../sys/pc.zig").c; // std.c on POSIX, shim on Windows
+    var ts: pc.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    _ = pc.nanosleep(&ts, &ts);
+}
+
+fn writeJitMsg() void {
+    if (jit_sink) |w| {
+        w.writeAll(jit_msg) catch {};
+    } else std.debug.print(jit_msg, .{});
+}
+
+const JitWatch = struct {
+    done: std.atomic.Value(bool) = .init(false),
+    wait_ns: u64,
+    fn run(self: *JitWatch) void {
+        var waited: u64 = 0;
+        while (!self.done.load(.acquire)) {
+            sleepNs(5 * std.time.ns_per_ms);
+            waited += 5 * std.time.ns_per_ms;
+            if (waited >= self.wait_ns and !self.done.load(.acquire)) {
+                if (!jit_announced.swap(true, .acq_rel)) writeJitMsg();
+                return;
+            }
+        }
+    }
+};
+
+/// Run `load(ctx)`; while it runs (needs_jit), warn once if it passes
+/// `jit_warn_after_ns` (a watcher thread, so the line lands during the
+/// compile, not after it). A load that finishes sooner — a driver cache
+/// hit — prints nothing. Once per process (jit_announced).
+pub fn timedLoad(comptime Ctx: type, ctx: Ctx, comptime load: anytype, needs_jit: bool) !Module {
+    if (!needs_jit or jit_announced.load(.acquire)) return load(ctx);
+    var jw = JitWatch{ .wait_ns = jit_warn_after_ns };
+    const th = std.Thread.spawn(.{}, JitWatch.run, .{&jw}) catch return load(ctx);
+    defer {
+        jw.done.store(true, .release);
+        th.join();
+    }
+    return load(ctx);
+}
+
 /// Apple GPUs run the Metal HAL (metal.zig); elsewhere CUDA or Vulkan, picked at init.
 pub const metal = @import("builtin").os.tag.isDarwin();
 pub const Backend = if (metal) @import("metal.zig").Backend else Dispatch;
@@ -551,6 +628,7 @@ const Cuda = struct {
         c("host_ring_free")(ring);
     }
     /// HIP: compile (or fetch from the cache) kernel source with its headers.
+    /// First compile is slow like a JIT, so it gets the same one-line warning.
     pub fn loadSource(src: [*:0]const u8, headers: []const Header) !Module {
         var names: [8][*:0]const u8 = undefined;
         var texts: [8][*:0]const u8 = undefined;
@@ -558,7 +636,13 @@ const Cuda = struct {
             names[i] = h.name;
             texts[i] = h.text;
         }
-        return zinc_hip_load_source(src, @intCast(headers.len), &names, &texts) orelse error.PtxLoadFailed;
+        const Ctx = struct { src: [*:0]const u8, names: *[8][*:0]const u8, texts: *[8][*:0]const u8, n: c_int };
+        const ctx = Ctx{ .src = src, .names = &names, .texts = &texts, .n = @intCast(headers.len) };
+        return timedLoad(Ctx, ctx, struct {
+            fn load(k: Ctx) !Module {
+                return zinc_hip_load_source(k.src, k.n, k.names, k.texts) orelse error.PtxLoadFailed;
+            }
+        }.load, true);
     }
     /// Why the HIP HAL refused (empty if it did not).
     pub fn hipStatus() []const u8 {
@@ -569,7 +653,11 @@ const Cuda = struct {
         return std.mem.span(zinc_hip_arch());
     }
     pub fn loadPtx(ptx: [*:0]const u8) !Module {
-        return c("load_ptx")(ptx) orelse error.PtxLoadFailed;
+        return timedLoad([*:0]const u8, ptx, struct {
+            fn load(p: [*:0]const u8) !Module {
+                return c("load_ptx")(p) orelse error.PtxLoadFailed;
+            }
+        }.load, !hip and isPtx(std.mem.span(ptx)));
     }
     pub fn unloadModule(m: Module) void {
         c("unload_module")(m);
@@ -722,6 +810,57 @@ test "a thread's first GPU call can be a device copy" {
     const th = try std.Thread.spawn(.{}, T.run, .{ p, &ok });
     th.join();
     try std.testing.expect(ok);
+}
+
+test "a slow first PTX load warns, a cache hit does not" {
+    // The message logic, with an injected slow load (no GPU needed).
+    var buf: [256]u8 = undefined;
+    var aw: std.Io.Writer = .fixed(&buf);
+    const saved = jit_sink;
+    const saved_wait = jit_warn_after_ns;
+    const saved_announced = jit_announced.swap(false, .acq_rel);
+    defer jit_sink = saved;
+    defer jit_warn_after_ns = saved_wait;
+    defer _ = jit_announced.swap(saved_announced, .acq_rel);
+    jit_sink = &aw;
+    jit_warn_after_ns = 50 * std.time.ns_per_ms;
+    const Ctx = struct { sleep_ns: u64 = 0, ran: bool = false };
+    const load = struct {
+        fn f(ctx: *Ctx) !Module {
+            ctx.ran = true;
+            if (ctx.sleep_ns != 0) sleepNs(ctx.sleep_ns);
+            return @ptrFromInt(1);
+        }
+    }.f;
+    // Slow load that needs JIT: the line appears (during the load).
+    var slow = Ctx{ .sleep_ns = 200 * std.time.ns_per_ms };
+    _ = try timedLoad(*Ctx, &slow, load, true);
+    try std.testing.expect(slow.ran);
+    try std.testing.expectEqualStrings(jit_msg, aw.buffered());
+    // Fast load (driver cache hit): silent.
+    aw = .fixed(&buf);
+    var fast = Ctx{};
+    _ = try timedLoad(*Ctx, &fast, load, true);
+    try std.testing.expect(fast.ran);
+    try std.testing.expectEqual(@as(usize, 0), aw.buffered().len);
+    // Slow load, no JIT needed (matching SASS): silent.
+    var sass = Ctx{ .sleep_ns = 200 * std.time.ns_per_ms };
+    _ = try timedLoad(*Ctx, &sass, load, false);
+    try std.testing.expect(sass.ran);
+    try std.testing.expectEqual(@as(usize, 0), aw.buffered().len);
+}
+
+test "ptxTargetCc and isPtx" {
+    try std.testing.expectEqual(@as(?u32, 61), ptxTargetCc(".target sm_61\n"));
+    try std.testing.expectEqual(@as(?u32, 75), ptxTargetCc("x.target sm_75 "));
+    try std.testing.expectEqual(@as(?u32, null), ptxTargetCc(".target"));
+    try std.testing.expectEqual(@as(?u32, null), ptxTargetCc(".target sm_x"));
+    // PTX ships no SASS: the driver JIT-compiles it even when .target
+    // matches the card (e.g. sm_61 PTX on a cc 6.1 GTX 1080).
+    try std.testing.expect(isPtx(".target sm_61"));
+    try std.testing.expect(isPtx(".target sm_86"));
+    try std.testing.expect(!isPtx("no target here"));
+    try std.testing.expect(!isPtx(".target sm_x"));
 }
 
 test {
