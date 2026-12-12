@@ -311,7 +311,16 @@ pub fn newId() u64 {
     const t = @import("../sys/os.zig").realNs();
     const sec = t / std.time.ns_per_s;
     const nsec = t % std.time.ns_per_s;
-    return (sec << 32) | ((nsec >> 10) & 0xffff0000) | S.n.fetchAdd(1, .monotonic) & 0xffff;
+    // & and | share one precedence level in Zig: unparenthesized, the mask took the whole
+    // value, leaving a 16-bit counter (ids repeated after a restart, created_at was 0)
+    return (sec << 32) | ((nsec >> 10) & 0xffff0000) | (S.n.fetchAdd(1, .monotonic) & 0xffff);
+}
+
+test "newId carries the time above its counter" {
+    const a = newId();
+    const b = newId();
+    try std.testing.expect(a != b);
+    try std.testing.expect(a >> 32 > 0); // Responses created_at, and unique across restarts
 }
 
 /// The whole reply as one Responses object (no streaming).
