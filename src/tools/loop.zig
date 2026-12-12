@@ -464,6 +464,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         var cut: ?Cut = if (o.stopped) .stop else if (last) .limit else if (finishing) .answer_now else null;
         const t_decode = nowNs();
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
+        // per built-in call: a repeat of an earlier one in a cut reply (run once; each
+        // repeat still gets a tool turn, so the ids answer every call they hold)
+        var repeat: std.ArrayList(bool) = .empty;
         var client: std.ArrayList(Call) = .empty;
         // Argument typing sees the registry's current tail too (a deferred tool
         // loaded by tool_search in an earlier step has its real schema there).
@@ -486,6 +489,11 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                     dup = true;
                     break;
                 };
+                if (dup) {
+                    try builtin.append(a, p);
+                    try repeat.append(a, true);
+                    continue;
+                }
                 for (client.items) |q| if (std.mem.eql(u8, q.name, p.name) and std.mem.eql(u8, q.arguments, p.arguments)) {
                     dup = true;
                     break;
@@ -493,10 +501,13 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 if (dup) continue;
             }
             // only built-ins this turn offered: without the grammar a page could name any
-            // only built-ins this turn offered: without the grammar a page could name any
             // (the step limit's calls all stay here, as steps that did not run)
-            if (cut == .limit or cut == .stop or (env.reg.find(p.name) != null and offered(offered_tools, p.name))) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
+            if (cut == .limit or cut == .stop or (env.reg.find(p.name) != null and offered(offered_tools, p.name))) {
+                try builtin.append(a, p);
+                try repeat.append(a, false);
+            } else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }
+        const any_repeat = std.mem.indexOfScalar(bool, repeat.items, true) != null;
         {
             const d = nowNs() - t_decode;
             o.round.decode_ns += d;
@@ -515,17 +526,26 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         // still streams while its tool runs). Serial rounds run through
         // callOneFlag with the stream context, and each call's .step event
         // and doom check fire right after that call (API event order).
-        const serial = !env.parallel or builtin.items.len <= 1;
+        const serial = !env.parallel or builtin.items.len <= 1 or any_repeat;
         var pending: ?*Streamer = null;
         defer freeStreamers(&pending);
         // Once one call in a step does not stream, stop streaming for the
         // step: later calls would re-base on [] and evict the session cache.
-        var streamable = env.prefill != null and serial and cut == null;
+        var streamable = env.prefill != null and serial and cut == null and !any_repeat;
         const called = if (serial) try a.alloc(Called, builtin.items.len) else try runRound(o, env, turn.conversation, builtin.items, sink, cut);
         // a stop inside a parallel round cancelled its calls there: the round ends the turn
         if (!serial and cut == null and sink.isStopped()) cut = .stop;
+        var doomed = false;
         for (builtin.items, 0..) |p, ci| {
             if (serial and cut == null and sink.isStopped()) cut = .stop; // this call and the rest are not run
+            if (repeat.items[ci]) {
+                // a repeat of an earlier call in this cut reply: not run and no card, but a
+                // tool turn, so the ids answer every call they hold
+                try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                try segs.append(a, .{ .text = Cut.repeat.text(), .special = false });
+                try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                continue;
+            }
             const s = if (serial) blk: {
                 const c = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, cut, if (streamable) .{ .history = history, .pending = &pending } else null);
                 if (pending) |cur| {
@@ -558,21 +578,46 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             }
             if (env.doom_guard and doom_streak >= 3 and !doom_warned) {
                 doom_warned = true;
-                // roll back any half-fed stream before returning (sampling+stream)
+                // roll back any half-fed stream (sampling+stream): the turn ends here
                 if (pending) |_| if (env.prefill) |pf| pf.rollback(pf.ctx);
                 freeStreamers(&pending);
                 try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"doom_loop\",\"name\":\"{s}\"}}", .{p.name}) });
-                try tee.content.appendSlice(a, repeat_guard.doom_note);
-                try out.send(.{ .content = repeat_guard.doom_note });
-                o.ids = history;
-                o.content = tee.content.items;
-                o.reasoning = tee.reasoning.items;
-                o.steps = steps.items;
-                o.gens = gens.items;
-                return;
+                doomed = true;
             }
             try segs.append(a, .{ .text = s.text, .special = false });
             try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+            if (doomed) {
+                // the rest of the round keeps its tool turns too: a parallel round's calls ran,
+                // a serial round's are not run
+                for (builtin.items[ci + 1 ..], repeat.items[ci + 1 ..], ci + 1..) |q, rep, cj| {
+                    if (rep) {
+                        try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                        try segs.append(a, .{ .text = Cut.repeat.text(), .special = false });
+                        try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                        continue;
+                    }
+                    const c = if (serial) try cancelledStep(o, sink, null, q.name, q.arguments, .doom) else called[cj];
+                    var st = c.step;
+                    st.round = n;
+                    try steps.append(a, st);
+                    try sink.send(.{ .step = st });
+                    try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs.append(a, .{ .text = c.text, .special = false });
+                    try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                }
+                break;
+            }
+        }
+        if (doomed) {
+            // the same clean end as a stop: every call answered, an empty answer, then the note
+            try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
+            const tail = try env.tok.encodeSegments(a, segs.items);
+            o.ids_steps = true;
+            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..beforeOpenCall(env.tok, r)], tail }));
+            // through the tee: content, this round's part (what a stored conversation keeps) and out
+            try sink.send(.{ .content = repeat_guard.doom_note });
+            o.ids = try std.mem.concat(a, u32, &.{ o.ids, try env.tok.encode(a, repeat_guard.doom_note) });
+            break;
         }
         {
             const d = nowNs() - t_execute;
@@ -1175,11 +1220,15 @@ const Cut = enum {
     answer_now,
     limit,
     stop,
+    repeat,
+    doom,
     fn summary(c: Cut) []const u8 {
         return switch (c) {
             .answer_now => "Cancelled by the user",
             .limit => "Not run (step limit)",
             .stop => "Stopped by the user",
+            .repeat => "Not run (repeated call)",
+            .doom => "Not run (repeated failure)",
         };
     }
     fn text(c: Cut) []const u8 {
@@ -1187,6 +1236,8 @@ const Cut = enum {
             .answer_now => "Cancelled by the user (answer now): the call was not run. Answer with what you have.",
             .limit => "Not run: the step limit was reached before this call ran.",
             .stop => "Stopped by the user: the call was not run.",
+            .repeat => "Not run: the same call came earlier in this reply; its result is above.",
+            .doom => "Not run: the same call failed three times in a row, so the turn stopped.",
         };
     }
 };

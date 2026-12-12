@@ -62,6 +62,7 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
 const Tap = struct {
     t: *ct.Turn,
     saved_ms: i64 = 0,
+    saved_len: usize = 0, // the text's length at the last clocked save
     round: usize = 0,
 
     fn sink(p: *Tap) tools.loop.Sink {
@@ -123,10 +124,16 @@ const Tap = struct {
             },
             .client_call, .answer_now => {}, // conversations send no client tools
         }
+        // the store only appends, and every snapshot holds all the steps so far (up to 32
+        // KiB each): text is saved on a clock that slows with them (2 s a step), and only
+        // when it grew, so a turn appends about linearly in its time, not steps x time
         const now = cs.nowMs();
-        if (t.progress) |cb| if (now_save or now - p.saved_ms >= 2000) {
+        const every: i64 = 2000 * @as(i64, @intCast(@max(1, t.tools.items.len)));
+        const grown = t.content.items.len + t.reasoning.items.len;
+        if (t.progress) |cb| if (now_save or (now - p.saved_ms >= every and grown != p.saved_len)) {
             if (now_save or p.saved_ms != 0) cb(t);
             p.saved_ms = now;
+            p.saved_len = grown;
         };
     }
     fn tick(ctx: *anyopaque) anyerror!void {
@@ -315,6 +322,21 @@ test "conversation tools: each step joins the reply's tools and is saved at once
     try std.testing.expectEqual(@as(usize, 1), P.steps);
     try std.testing.expect(P.tainted);
     try std.testing.expectEqualStrings("zebras", cs.str(t.tools.items[0].object, "text").?);
+    // nothing is saved on the clock while the text does not grow (a long tool's events)
+    tap.saved_ms = cs.nowMs() - 2500;
+    try Tap.f(&tap, .{ .zinc = "{}" });
+    try std.testing.expectEqual(@as(usize, 1), P.saves);
+    try Tap.f(&tap, .{ .content = " More." });
+    try std.testing.expectEqual(@as(usize, 2), P.saves);
+    // two steps held: text waits 2 s a step
+    try Tap.f(&tap, .{ .step = step });
+    try std.testing.expectEqual(@as(usize, 3), P.saves); // the step's own save
+    tap.saved_ms = cs.nowMs() - 3000;
+    try Tap.f(&tap, .{ .content = " Again." });
+    try std.testing.expectEqual(@as(usize, 3), P.saves);
+    tap.saved_ms = cs.nowMs() - 4500;
+    try Tap.f(&tap, .{ .content = "!" });
+    try std.testing.expectEqual(@as(usize, 4), P.saves);
 }
 
 test "toolProgress: a hostile line is JSON-escaped and carries the call id" {

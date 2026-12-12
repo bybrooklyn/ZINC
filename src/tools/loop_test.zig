@@ -1528,3 +1528,53 @@ test "stop: an approval wait ends at once, the call stopped, not denied" {
     try testing.expectEqualStrings("Stopped by the user", o.steps[0].summary);
     try testing.expectEqualStrings(call_rf ++ "<|im_end|>\n<|im_start|>tool\nStopped by the user: the call was not run.\n<|im_end|>\n<|im_start|>assistant\n<think></think>", try tok.decode(a, o.ids[prompt.len..]));
 }
+
+test "a cut reply's repeated calls and a doom stop: the ids answer every call they hold" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    {
+        // one call written three times by a looping reply cut by a cap: run once, one card,
+        // but each repeat gets a tool turn (before: 3 calls, 1 result)
+        var reg: tool.Registry = .{ .gpa = testing.allocator };
+        defer reg.deinit();
+        try setup(&reg);
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf ++ call_rf ++ call_rf}, .truncated = true };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .parallel = true }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), o.steps.len);
+        const ids = try tok.decode(a, o.ids[prompt.len..]);
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<tool_call>"));
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<|im_start|>tool\n"));
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, ids, "the same call came earlier in this reply"));
+    }
+    {
+        // the doom guard's stop: the third failure's result is in the ids, then the note
+        // (before: the ids ended in that call, unanswered, and the note was not in them)
+        const Fail = struct {
+            fn call(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+                return .{ .ok = false, .text = try c.arena.dupe(u8, "nope"), .summary = "failed" };
+            }
+        };
+        var reg: tool.Registry = .{ .gpa = testing.allocator };
+        defer reg.deinit();
+        try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Fail.call });
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf} };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 6, .doom_guard = true }, .{ .prompt = prompt, .thinking = true }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 3), o.steps.len);
+        try testing.expect(o.ids_steps);
+        const ids = try tok.decode(a, o.ids[prompt.len..]);
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<tool_call>"));
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<|im_start|>tool\n"));
+        try testing.expect(std.mem.endsWith(u8, ids, "<|im_start|>assistant\n<think></think>\n\n[Stopped: the same tool call kept failing in a loop. Try a different approach.]"));
+        // the note rides the last reply's part too (a stored conversation renders from it)
+        try testing.expect(std.mem.endsWith(u8, o.content_parts[o.content_parts.len - 1], "Try a different approach.]"));
+    }
+}
