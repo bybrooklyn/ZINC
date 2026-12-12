@@ -352,6 +352,13 @@ pub const Slots = struct {
         return n;
     }
 
+    /// Room for `extra` more bytes on slot `keep` (a reply growing): idle conversations go
+    /// first, as for a prompt (pick). The bytes left under the budget after.
+    pub fn makeRoom(self: *Slots, keep: usize, extra: usize) usize {
+        self.enforce(keep, extra);
+        return self.budget -| self.usedBytes();
+    }
+
     /// Evict least recently used slots other than `keep` while they and `extra` bytes to
     /// come are over budget. One exception, for side requests (title, summary, classifier
     /// between an agent's turns): while the serving slot is short, short idle slots go

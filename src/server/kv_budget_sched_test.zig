@@ -1,0 +1,159 @@
+//! A long reply against the slots' budget (issue #73): the conversations idle beside it make
+//! room as it grows, and under a --ram plan concurrent replies share it. Stepped by hand.
+const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
+const testing = std.testing;
+const http = @import("http.zig");
+const hf = @import("http_fuzz.zig");
+const engine = @import("../engine/model.zig");
+const slots_mod = @import("slots.zig");
+const Slots = slots_mod.Slots;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const kv_room = engine.kv_room;
+const rb = engine.ram_budget;
+
+fn ample() ?u64 {
+    return std.math.maxInt(u64) - 1;
+}
+
+fn chat(comptime content: []const u8, comptime max: []const u8) []const u8 {
+    return "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"max_tokens\":" ++ max ++ ",\"messages\":[{\"role\":\"user\",\"content\":\"" ++ content ++ "\"}]}";
+}
+
+const Call = struct {
+    cfg: http.ServerConfig,
+    req: []const u8,
+    out: []u8 = &.{},
+    done: std.atomic.Value(bool) = .init(false),
+    fn run(c: *Call) void {
+        c.out = hf.exchange(testing.allocator, c.cfg, c.req) catch &.{};
+        c.done.store(true, .release);
+    }
+    fn tokens(c: *const Call) !usize {
+        const k = "\"completion_tokens\":";
+        const at = std.mem.indexOf(u8, c.out, k) orelse return error.NoUsage;
+        var it = std.mem.tokenizeAny(u8, c.out[at + k.len ..], ",}");
+        return std.fmt.parseInt(usize, it.next().?, 10);
+    }
+};
+
+/// The tiny model's ids but EOS (7) and <|im_end|> (300): a reply runs to max_tokens.
+pub fn noEnd(ids: *[318]u32) []const u32 {
+    var n: usize = 0;
+    for (0..320) |i| if (i != 7 and i != 300) {
+        ids[n] = @intCast(i);
+        n += 1;
+    };
+    return ids;
+}
+
+const Env = struct {
+    ckpt: engine.Checkpoint,
+    model: engine.Model,
+    tok: @import("../tok/bpe.zig").Tokenizer,
+    saved: struct { @TypeOf(kv_room.avail), usize, ?rb.Budget },
+    ids: [318]u32 = undefined, // noEnd's
+    out: engine.RestrictedOutput = undefined,
+
+    fn init(e: *Env) !void {
+        e.out = try engine.RestrictedOutput.init(testing.allocator, noEnd(&e.ids));
+        e.ckpt = engine.Checkpoint.init(testing.allocator);
+        try e.ckpt.addSafetensors(engine.testdata.model);
+        e.model = try engine.Model.init(testing.allocator, &e.ckpt, engine.testdata.config);
+        e.tok = try @import("http_sched_test.zig").tokenizer(testing.allocator);
+        e.saved = .{ kv_room.avail, kv_room.reply_horizon, rb.current };
+        kv_room.avail = ample;
+        kv_room.reply_horizon = 32; // re-checked every 4 reply tokens
+        try http.ignoreSigpipe(null);
+    }
+    fn deinit(e: *Env) void {
+        kv_room.avail, kv_room.reply_horizon, rb.current = e.saved;
+        e.tok.deinit();
+        e.model.deinit();
+        e.ckpt.deinit();
+        testing.allocator.free(e.out.logits);
+    }
+    /// KV bytes a 256-token page holds over every attention layer.
+    fn page(e: *const Env) usize {
+        return 256 * kv_room.tokenBytes(&e.model, .bf16);
+    }
+};
+
+/// Tick `s` by hand until every call is answered; the most the slots held at once, counting
+/// only ticks after which `idle` (null: any) still held an idle conversation.
+fn stepped(s: *Scheduler, sl: *Slots, calls: []Call, idle: ?usize) !usize {
+    var ts: [4]std.Thread = undefined;
+    for (calls, 0..) |*c, i| ts[i] = try std.Thread.spawn(.{}, Call.run, .{c});
+    var worst: usize = 0;
+    while (true) {
+        var all = true;
+        for (calls) |*c| all = all and c.done.load(.acquire);
+        if (all) break;
+        s.pause();
+        _ = s.tick();
+        const counts = if (idle) |i| sl.sessions[i] != null and !sl.busy[i] else true;
+        if (counts) worst = @max(worst, sl.usedBytes());
+        s.unpause();
+    }
+    for (ts[0..calls.len]) |t| t.join();
+    return worst;
+}
+
+test "kv budget: a long reply evicts the idle conversation as it grows, not past the slots' budget" {
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    rb.current = null; // no plan: free RAM is ample, the slots' budget alone binds
+    var sl = try Slots.init(testing.allocator, &e.model, .{ .output = e.out }, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    const s = try Scheduler.create(testing.allocator, testing.io, &sl, .{ .chunk = 64 });
+    defer s.destroy();
+    try s.start();
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &sl, .scheduler = s, .tokenizer = &e.tok, .max_tokens = 4, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+    const first = try hf.exchange(testing.allocator, cfg, chat("abcdefgh", "4"));
+    testing.allocator.free(first);
+    s.hold.store(true, .release);
+    s.pause();
+    const used0 = sl.usedBytes(); // slot 0, idle from here
+    s.unpause();
+    try testing.expect(sl.sessions[0] != null and used0 > 0);
+    // the second conversation's prompt fits beside the first; its reply does not
+    sl.budget = used0 + slots_mod.perConversation(&e.model, 0) + e.page();
+    var calls = [_]Call{.{ .cfg = cfg, .req = chat("zyxwvuts", "1500") }};
+    const worst = try stepped(s, &sl, &calls, 0);
+    s.hold.store(false, .release);
+    defer testing.allocator.free(calls[0].out);
+    errdefer std.debug.print("worst {d} budget {d} page {d} used0 {d} tokens {d}\n", .{ worst, sl.budget, e.page(), used0, calls[0].tokens() catch 0 });
+    try testing.expect(sl.evictions >= 1);
+    try testing.expect(try calls[0].tokens() > 1000); // no plan: the reply itself is not cut
+    try testing.expect(worst <= sl.budget + 2 * e.page()); // pages come 256 tokens at a time
+}
+
+test "kv budget: under a --ram plan two long replies share it, cut where it is full" {
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    const cap = slots_mod.perConversation(&e.model, 1200);
+    // a plan whose KV + sessions shares hold one 1200-token conversation; serve gives the
+    // slots that much (serve.zig: planned)
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = cap, .sessions = 0 };
+    var sl = try Slots.init(testing.allocator, &e.model, .{ .output = e.out }, 2, cap);
+    defer sl.deinit();
+    const s = try Scheduler.create(testing.allocator, testing.io, &sl, .{ .chunk = 64 });
+    defer s.destroy();
+    try s.start();
+    s.hold.store(true, .release);
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &sl, .scheduler = s, .tokenizer = &e.tok, .max_tokens = 4, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+    var calls = [_]Call{ .{ .cfg = cfg, .req = chat("abcdefgh", "1100") }, .{ .cfg = cfg, .req = chat("zyxwvuts", "1100") } };
+    const worst = try stepped(s, &sl, &calls, null);
+    s.hold.store(false, .release);
+    defer for (&calls) |*c| testing.allocator.free(c.out);
+    var sum: usize = 0;
+    errdefer std.debug.print("worst {d} cap {d} page {d} sum {d}\n{s}\n", .{ worst, cap, e.page(), sum, calls[0].out });
+    for (&calls) |*c| {
+        try testing.expect(std.mem.indexOf(u8, c.out, "\"finish_reason\":\"length\"") != null);
+        sum += try c.tokens();
+    }
+    try testing.expect(sum < 1500); // not 2 x 1100: the plan holds about 1200 tokens in all
+    try testing.expect(worst <= cap + 2 * 2 * e.page());
+}

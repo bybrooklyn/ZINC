@@ -455,7 +455,7 @@ pub const Scheduler = struct {
         t.restore_ns = ss.restore_ns;
         t.budget = grant;
         t.grant = grant;
-        t.checked = @min(grant, engine.kv_room.replyFloor());
+        t.checked = 1; // recheck at the first token: the prompt's KV is in the slots then
         t.t0 = now(s.io);
         if (t.grow_mode) { // streaming prefill: own the prompt, stash the reused end state
             try t.owned.appendSlice(s.gpa, t.prompt);
@@ -629,12 +629,19 @@ pub const Scheduler = struct {
 
     /// The reply passed what was last checked: free RAM moves while it grows, so check
     /// again and cut it where its KV no longer fits (finish "length"), never past RAM or
-    /// the --ram share. Every replyFloor() tokens; budget never drops below produced.
+    /// the --ram share. Idle conversations make room for its next stretch (saved, as for a
+    /// prompt); under a --ram plan all of them together stay in it (issue #73). At the
+    /// first token, then every replyFloor() tokens; budget never drops below produced.
     fn recheck(s: *Scheduler, t: *Ticket) void {
         const ss = s.sessionOf(t.slot);
-        const fits = engine.kv_room.reach(s.model, &ss.st, t.prompt.len +| t.budget, .keep) -| t.prompt.len;
+        var fits = engine.kv_room.reach(s.model, &ss.st, t.prompt.len +| t.budget, .keep) -| t.prompt.len;
+        const floor = @max(1, engine.kv_room.replyFloor());
+        const sl = @import("slots.zig");
+        const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
+        const left = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, floor) * per);
+        if (engine.ram_budget.current != null) fits = @min(fits, t.produced +| left / per);
         t.budget = @max(t.produced, @min(t.budget, fits));
-        t.checked = t.produced +| @max(1, engine.kv_room.replyFloor());
+        t.checked = t.produced +| floor;
     }
 
     /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
@@ -1054,4 +1061,5 @@ test {
     _ = @import("disk_sched_test.zig");
     _ = @import("draft_test.zig");
     _ = @import("vram_own_test.zig");
+    _ = @import("kv_budget_sched_test.zig");
 }
