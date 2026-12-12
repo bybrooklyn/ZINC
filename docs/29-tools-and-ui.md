@@ -33,7 +33,7 @@ parallel against this file; change it only together.
   calls yet; its stored key goes out on every request (`getAuthHeaders`).
 - Bodies: at most 16 MiB, JSON nested at most 256 deep and holding at most 262144 values
   (2097152 for `/zinc/conversations/import`: exports keep token ids), else 400 or 413; uploads
-  are bytes.
+  are bytes. At most 64 connections, the last 16 for loopback only (503).
 - `--host IP` (IPv4; config.json `host`, default 127.0.0.1). config `tailscale: true` (asked by
   `zn setup` when a Tailscale address exists) adds a second listener on the tailscale0 address;
   127.0.0.1 stays (zn chat/status/stop use it).
@@ -519,6 +519,7 @@ over the neutral base).
   a host not of this machine, a context past 1048576, an experts path that is not an experts
   file (a regular file with a Q4ZX/Q4ZB header, as the loader checks), `mtp:on` without the head,
   and (403) a change of `host` or `tailscale` unless it comes from loopback with the key.
+  config.json, settings.json and mcp.json are 0600 in a 0700 data dir.
   `POST /zinc/admin/restart` → 202, then the graceful stop (turns stored, conversations saved) and
   an exec without the flags the page owns.
 - `GET/PUT /zinc/mcp` `{servers:[{name, command|url, args?, env?, headers?, enabled?}]}`

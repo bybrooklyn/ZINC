@@ -2263,9 +2263,15 @@ fn listenOn(host: [4]u8, port: u16) !libc.fd_t {
 const max_connections = 64;
 var open_connections: std.atomic.Value(usize) = .init(0);
 
-/// Answer `cfd` on its own thread, or 503 and close it when max_connections are open.
+/// Of those, the last 16 only loopback may take: idle remote connections cannot keep this
+/// machine's own clients (zn status, the UI on localhost) out.
+const loopback_reserve = 16;
+
+/// Answer `cfd` on its own thread, or 503 and close it when max_connections are open
+/// (for a peer other than loopback, max_connections - loopback_reserve).
 fn dispatch(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) void {
-    if (open_connections.fetchAdd(1, .acq_rel) >= max_connections) {
+    const cap: usize = if (peerOf(cfg, cfd) == .loopback) max_connections else max_connections - loopback_reserve;
+    if (open_connections.fetchAdd(1, .acq_rel) >= cap) {
         _ = open_connections.fetchSub(1, .acq_rel);
         sendHttp(cfd, "503 Service Unavailable", "application/json", "{\"error\":{\"type\":\"overloaded\",\"message\":\"too many connections\"}}");
         _ = libc.close(cfd);
@@ -3287,6 +3293,31 @@ test "connections past max_connections get 503, not a thread" {
         if (m <= 0) break;
     }
     while (open_connections.load(.acquire) != 0) std.Thread.yield() catch {};
+}
+
+test "idle remote connections leave loopback 16 slots (its /health still answers)" {
+    open_connections.store(max_connections - 16, .monotonic);
+    defer open_connections.store(0, .monotonic);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    dispatch(std.testing.allocator, .{ .test_peer = .other }, fds[0]); // closes fds[0]
+    var buf: [64]u8 = undefined;
+    const n = libc.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 503");
+    // loopback gets a thread
+    var fds2: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds2));
+    defer _ = libc.close(fds2[1]);
+    try writeAll(fds2[1], "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    dispatch(std.testing.allocator, .{}, fds2[0]);
+    var reply: [16]u8 = undefined;
+    const m = libc.read(fds2[1], &reply, reply.len);
+    try std.testing.expect(m > 0);
+    try std.testing.expectStringStartsWith(reply[0..@intCast(m)], "HTTP/1.1 200");
+    while (libc.read(fds2[1], &reply, reply.len) > 0) {}
+    while (open_connections.load(.acquire) != max_connections - 16) std.Thread.yield() catch {};
 }
 
 fn fixtureTokenizer(alloc: std.mem.Allocator) !bpe.Tokenizer {

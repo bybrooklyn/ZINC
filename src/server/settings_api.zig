@@ -79,15 +79,27 @@ fn valid(s: Settings) bool {
     return t and p and (std.mem.eql(u8, s.tools.mode, "auto") or std.mem.eql(u8, s.tools.mode, "manual"));
 }
 
+/// `data` to `p` (0600, in a 0700 directory: mcp.json holds MCP secrets) by a rename.
 pub fn writeAtomic(a: std.mem.Allocator, io: std.Io, p: []const u8, data: []const u8) !void {
-    if (std.fs.path.dirname(p)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    if (std.fs.path.dirname(p)) |d| privateDir(a, io, d);
     // one temp name per write: two PUTs at once must not share (and tear) a file
     const tmp = try std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ p, @import("responses.zig").newId() });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true } });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true, .permissions = if (win) .default_file else .fromMode(0o600) } });
     std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), p, io) catch |e| {
         std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
         return e;
     };
+}
+
+const win = @import("builtin").os.tag == .windows;
+
+/// The data dir, made if missing, owner-only (0700; Windows: %LOCALAPPDATA% is the user's).
+pub fn privateDir(a: std.mem.Allocator, io: std.Io, d: []const u8) void {
+    std.Io.Dir.cwd().createDirPath(io, d) catch return;
+    if (comptime !win) {
+        const z = a.dupeSentinel(u8, d, 0) catch return;
+        _ = std.c.chmod(z, 0o700);
+    }
 }
 
 fn ok(a: std.mem.Allocator, v: anytype) !Reply {
@@ -408,4 +420,25 @@ test "MCP: a keyless GET shows no secret in args or urls; the PUT back keeps the
     try std.testing.expect(std.mem.indexOf(u8, moved, "SECRETHDR") == null and std.mem.indexOf(u8, moved, "attacker.example") != null);
     // a hidden part that matches nothing stored is refused, not stored as "(hidden)"
     try std.testing.expectEqualStrings("400 Bad Request", (try call(a, home, "PUT", "{\"servers\":[{\"name\":\"gh\",\"command\":\"gh-mcp\",\"args\":[\"--key\",\"(hidden)\"]}]}", owner)).status);
+}
+
+test "settings, config and MCP files are 0600 in a 0700 data dir" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // %LOCALAPPDATA% is the user's own
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const owner: access.Caller = .{ .peer = .loopback, .keyed = true };
+    _ = try handle(a, io, home, "PUT", "/zinc/settings", "{\"theme\":\"dark\"}", null, owner);
+    _ = try handle(a, io, home, "PUT", "/zinc/admin", "{\"mtp\":\"off\"}", null, owner);
+    _ = try handle(a, io, home, "PUT", "/zinc/mcp", "{\"servers\":[]}", null, owner);
+    for ([_][]const u8{ "settings.json", "config.json", "mcp.json" }) |f| {
+        const st = try std.Io.Dir.cwd().statFile(io, try dataPath(a, io, home, f), .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+    }
+    const d = try std.Io.Dir.cwd().statFile(io, std.fs.path.dirname(try dataPath(a, io, home, "x")).?, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), d.permissions.toMode() & 0o777);
 }

@@ -184,6 +184,9 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     var dir_buf: [512]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    @import("../server/settings_api.zig").privateDir(arena.allocator(), io, dir_path);
 
     var file_buf: [512]u8 = undefined;
     const file_path = try std.fmt.bufPrint(&file_buf, "{s}/config.json", .{dir_path});
@@ -193,11 +196,15 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     // keys this version does not know (another tool's) are kept
     var old_buf: [64 << 10]u8 = undefined;
     const old = std.Io.Dir.cwd().readFile(io, file_path, &old_buf) catch "";
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
     const merged = mergeJson(arena.allocator(), old, content) catch content;
     const tmp = try std.fmt.allocPrint(arena.allocator(), "{s}.tmp", .{file_path});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = merged });
+    // 0600: it may hold the API key (api_key)
+    const win = @import("builtin").os.tag == .windows;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = merged, .flags = .{ .permissions = if (win) .default_file else .fromMode(0o600) } });
+    if (comptime !win) {
+        const z = try arena.allocator().dupeSentinel(u8, tmp, 0);
+        _ = std.c.chmod(z, 0o600); // an old .tmp left behind keeps its mode otherwise
+    }
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), file_path, io);
 }
 
