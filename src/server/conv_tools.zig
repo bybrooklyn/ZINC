@@ -41,7 +41,7 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
         t.after_end_think = !o.thinking;
         t.ids_steps = o.ids_steps;
     }
-    var s: ct.Stats = .{ .stopped = tap.stopped, .truncated = o.truncated and !tap.stopped };
+    var s: ct.Stats = .{ .stopped = o.stopped, .truncated = o.truncated and !o.stopped };
     for (o.gens, 0..) |g, i| {
         if (i == 0) s.cache_n = g.reused;
         s.prompt_n += g.prompt -| g.reused;
@@ -55,16 +55,20 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     @import("stats.zig").recordRound(.{ .decode_ms = o.round.decode_ms, .execute_ms = o.round.execute_ms, .prefill_ms = o.round.prefill_ms, .next_token_ms = o.round.next_token_ms });
 }
 
-/// The loop's events into the turn's stream; /stop or a server stop ends the generation
-/// at the next token (a normal end: what came stays).
+/// The loop's events into the turn's stream. /stop or a server stop is the loop's to see
+/// (Sink.stopped): the generation ends at the next token, an approval wait ends, calls not
+/// run yet are cancelled, and the turn ends with what came (a normal end, no error).
 const Tap = struct {
     t: *ct.Turn,
-    stopped: bool = false,
     saved_ms: i64 = 0,
     round: usize = 0,
 
     fn sink(p: *Tap) tools.loop.Sink {
-        return .{ .ctx = p, .f = f, .tick = tick, .answer_now = p.t.answer_now };
+        return .{ .ctx = p, .f = f, .tick = tick, .answer_now = p.t.answer_now, .stopped = stopped };
+    }
+    fn stopped(ctx: *anyopaque) bool {
+        const p: *Tap = @ptrCast(@alignCast(ctx));
+        return p.t.stop.load(.acquire) or shutdown.requested();
     }
     fn ensureRound(t: *ct.Turn, k: usize) !void {
         while (t.content_parts.items.len <= k) {
@@ -113,10 +117,6 @@ const Tap = struct {
             if (p.saved_ms != 0) cb(t);
             p.saved_ms = now;
         };
-        if (t.stop.load(.acquire) or shutdown.requested()) {
-            p.stopped = true;
-            return error.StopSequence;
-        }
     }
     fn tick(ctx: *anyopaque) anyerror!void {
         const p: *Tap = @ptrCast(@alignCast(ctx));

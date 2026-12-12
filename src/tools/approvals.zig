@@ -61,11 +61,13 @@ pub fn allowAlways(conversation: []const u8, name: []const u8) !void {
 }
 
 /// What a wait polls besides the decision: `tick` about every 250 ms (an error ends the
-/// wait: the client left); `cancel` (answer now) ends it as a deny.
+/// wait: the client left); `cancel` (answer now) and `stop` (the user stopped the turn,
+/// on `ctx`) end it as a deny.
 pub const Checks = struct {
     ctx: *anyopaque = undefined,
     tick: ?*const fn (*anyopaque) anyerror!void = null,
     cancel: ?*const std.atomic.Value(bool) = null,
+    stop: ?*const fn (*anyopaque) bool = null,
 };
 
 /// Put `id` up for a decision before it is announced, so a decision posted the instant
@@ -94,6 +96,7 @@ pub fn waitOn(p: *Pending, id: []const u8, timeout_ms: u64, c: Checks) !Decision
     var waited: u64 = 0;
     while (true) : (waited += 50) {
         if (c.cancel) |f| if (f.load(.acquire)) return .deny;
+        if (c.stop) |f| if (f(c.ctx)) return .deny;
         take();
         const d = p.decision;
         lock.unlock();
@@ -151,6 +154,13 @@ test "a waiting call gets its decision; always is remembered" {
     // answer now ends a wait as a deny at the next tick
     var flag = std.atomic.Value(bool).init(true);
     try std.testing.expectEqual(Decision.deny, try wait("ty", "c", "n", 5000, .{ .cancel = &flag }));
+    // so does a stop
+    const S = struct {
+        fn yes(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    try std.testing.expectEqual(Decision.deny, try wait("tz", "c", "n", 5000, .{ .stop = S.yes }));
     // a call registered first takes a decision before its wait
     const p = try register("tw", "c", "n");
     try std.testing.expect(decide("tw", "c", .allow));

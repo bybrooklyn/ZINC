@@ -41,9 +41,17 @@ pub const Sink = struct {
     answer_now: ?*const std.atomic.Value(bool) = null,
     /// The client sees tool_approval events (a stream): else calls that need one are denied.
     can_ask: bool = true,
+    /// The user stopped the turn (on `ctx`): the generation ends at the next token, calls
+    /// not run yet are cancelled, an approval wait ends, and nothing more is generated.
+    stopped: ?*const fn (ctx: *anyopaque) bool = null,
 
     pub fn send(s: Sink, ev: Event) !void {
         return s.f(s.ctx, ev);
+    }
+
+    pub fn isStopped(s: Sink) bool {
+        const f = s.stopped orelse return false;
+        return f(s.ctx);
     }
 };
 
@@ -242,6 +250,8 @@ pub const Outcome = struct {
     context_full: bool = false,
     /// `ids` past the first prompt hold tool turns (a stored reply's ids_span "steps").
     ids_steps: bool = false,
+    /// The user stopped the turn (Sink.stopped): what ran is kept, the rest cancelled.
+    stopped: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
     /// The turn's sources: one number per page (n, title, url, domain, date).
@@ -342,8 +352,13 @@ const Tee = struct {
         if (t.out.tick) |k| try k(t.out.ctx);
     }
 
+    fn stopped(ctx: *anyopaque) bool {
+        const t: *Tee = @ptrCast(@alignCast(ctx));
+        return t.out.isStopped();
+    }
+
     fn sink(t: *Tee) Sink {
-        return .{ .ctx = t, .f = f, .tick = tick, .can_ask = t.out.can_ask, .answer_now = t.out.answer_now };
+        return .{ .ctx = t, .f = f, .tick = tick, .can_ask = t.out.can_ask, .answer_now = t.out.answer_now, .stopped = if (t.out.stopped != null) &stopped else null };
     }
 };
 
@@ -390,7 +405,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     var ids: []const u32 = turn.prompt;
     var n: usize = 0;
     var finishing = false; // answer now: one last `none` step, then the turn ends
-    while (true) : (n += 1) {
+    // stopped already (while pasted URLs were fetched): nothing is generated
+    o.stopped = sink.isStopped();
+    while (!o.stopped) : (n += 1) {
         try sink.send(.{ .round_start = n });
         const last = finishing or n + 1 >= env.max_steps;
         const choice: Choice = if (last) .none else if (n == 0) .request else .auto;
@@ -423,13 +440,15 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         o.truncated = r.truncated;
         o.stop = r.stop;
         if (r.answered_now) o.answered_now = true; // its thinking was closed: an answer, not a tool round
+        // a stop in the generation ended it at a token: its calls are cancelled below
+        if (sink.isStopped()) o.stopped = true;
         if (r.calls.len == 0) {
             // the turn ends on this reply with no call to run: one it left open (a cut) or that
             // the generator dropped (a stop string, a server stop) is not in its ids, which end
             // before it, so no call is replayed without a result
             o.ids = try std.mem.concat(a, u32, &.{ ids, r.ids[0..beforeCalls(env.tok, r)] });
-            // cut in its thinking (a cap, max_tokens): closed, so the ids are what the stored
-            // reasoning renders as
+            // cut in its thinking (a stop, a cap, max_tokens): closed, so the ids are what the
+            // stored reasoning renders as
             if (r.reasoning >= r.ids.len) o.ids = try closeThink(a, env.tok, turn.thinking, o.ids);
             break;
         }
@@ -439,9 +458,10 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         // below), never run; the answer follows with no tools.
         const now_flag = out.answer_now != null and out.answer_now.?.load(.acquire);
         if (now_flag) finishing = true;
-        // calls not run: the last step's (never dropped silently: each says it did not run,
-        // and the turn ends with a note, finish "length"), or answer now's (an answer follows)
-        const cut: ?Cut = if (last) .limit else if (finishing) .answer_now else null;
+        // calls not run: a stop's (the turn ends here), the last step's (never dropped
+        // silently: each says it did not run, and the turn ends with a note, finish "length"),
+        // or answer now's (an answer follows)
+        var cut: ?Cut = if (o.stopped) .stop else if (last) .limit else if (finishing) .answer_now else null;
         const t_decode = nowNs();
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
         var client: std.ArrayList(Call) = .empty;
@@ -458,7 +478,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         } else |_| {}
         for (r.calls) |raw| {
             // (the last step was not asked for calls: one it wrote anyway may not parse)
-            const p = tool_call.parse(a, raw, offered_tools) catch |e| if (cut == .limit) tool_call.Parsed{ .name = "unknown_tool", .arguments = try a.dupe(u8, "{}") } else return e;
+            const p = tool_call.parse(a, raw, offered_tools) catch |e| if (cut == .limit or cut == .stop) tool_call.Parsed{ .name = "unknown_tool", .arguments = try a.dupe(u8, "{}") } else return e;
             // truncated: a looping generation repeats one call; run each distinct (name+args) once
             if (r.truncated) {
                 var dup = false;
@@ -475,7 +495,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             // only built-ins this turn offered: without the grammar a page could name any
             // only built-ins this turn offered: without the grammar a page could name any
             // (the step limit's calls all stay here, as steps that did not run)
-            if (cut == .limit or (env.reg.find(p.name) != null and offered(offered_tools, p.name))) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
+            if (cut == .limit or cut == .stop or (env.reg.find(p.name) != null and offered(offered_tools, p.name))) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }
         {
             const d = nowNs() - t_decode;
@@ -502,7 +522,10 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         // step: later calls would re-base on [] and evict the session cache.
         var streamable = env.prefill != null and serial and cut == null;
         const called = if (serial) try a.alloc(Called, builtin.items.len) else try runRound(o, env, turn.conversation, builtin.items, sink, cut);
+        // a stop inside a parallel round cancelled its calls there: the round ends the turn
+        if (!serial and cut == null and sink.isStopped()) cut = .stop;
         for (builtin.items, 0..) |p, ci| {
+            if (serial and cut == null and sink.isStopped()) cut = .stop; // this call and the rest are not run
             const s = if (serial) blk: {
                 const c = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, cut, if (streamable) .{ .history = history, .pending = &pending } else null);
                 if (pending) |cur| {
@@ -561,9 +584,10 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         const tail = try env.tok.encodeSegments(a, segs.items);
         ids = try std.mem.concat(a, u32, &.{ history, tail });
         o.ids_steps = true;
-        if (r.truncated or cut == .limit) {
-            // the calls ran (or did not, at the step limit) and nothing answers them: the ids
-            // get their tool turns and an empty answer; a call the cut left open is not in them
+        if (sink.isStopped()) o.stopped = true;
+        if (o.stopped or r.truncated or cut == .limit) {
+            // the calls ran (or did not: a stop, the step limit) and nothing answers them: the
+            // ids get their tool turns and an empty answer; a call the cut left open is not in them
             o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..beforeOpenCall(env.tok, r)], tail }));
             if (cut == .limit) {
                 o.truncated = true;
@@ -936,12 +960,12 @@ fn askApproval(o: *Outcome, env: Env, conversation: []const u8, sink: Sink, id: 
         approvals.drop(id, pend);
         return e;
     };
-    const d = try approvals.waitOn(pend, id, env.approval_timeout_ms, .{ .ctx = sink.ctx, .tick = sink.tick, .cancel = sink.answer_now });
+    const d = try approvals.waitOn(pend, id, env.approval_timeout_ms, .{ .ctx = sink.ctx, .tick = sink.tick, .cancel = sink.answer_now, .stop = sink.stopped });
     if (d == .deny) {
-        const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
-        step.summary = if (now_asked) "Cancelled by the user" else if (gated_reason != null) "Blocked (tainted turn)" else "Denied";
+        const why: ?Cut = if (sink.isStopped()) .stop else if (sink.answer_now != null and sink.answer_now.?.load(.acquire)) .answer_now else null;
+        step.summary = if (why) |w| w.summary() else if (gated_reason != null) "Blocked (tainted turn)" else "Denied";
         try sendEnd(a, sink, step);
-        step.text = if (now_asked) "Cancelled by the user (answer now): the call was not run. Answer with what you have." else if (gated_reason) |r| r else "The user denied this tool call.";
+        step.text = if (why) |w| w.text() else if (gated_reason) |r| r else "The user denied this tool call.";
         return .{ .blocked = step };
     }
     if (d == .always and gated_reason == null) try approvals.allowAlways(conversation, name);
@@ -953,12 +977,16 @@ fn askApproval(o: *Outcome, env: Env, conversation: []const u8, sink: Sink, id: 
 /// then run together, at most parallel_max at a time, except the serial ones (run_code,
 /// MCP) which run alone in order. Results are merged into the turn in call order, so
 /// source numbers and the model-facing text are exactly as if run one by one.
-fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool_call.Parsed, sink: Sink, cut: ?Cut) ![]Called {
+fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool_call.Parsed, sink: Sink, cut_in: ?Cut) ![]Called {
     const a = o.arena.allocator();
+    var cut = cut_in;
     // Fast path: serial, exactly as before (also /v1, which never sets parallel).
     if (!env.parallel or calls.len <= 1) {
         const out = try a.alloc(Called, calls.len);
-        for (calls, out) |p, *c| c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, cut, null);
+        for (calls, out) |p, *c| {
+            if (cut == null and sink.isStopped()) cut = .stop;
+            c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, cut, null);
+        }
         return out;
     }
     // Phase 1 (this thread): ids, args, approvals one by one, tool_start each.
@@ -971,6 +999,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     const guard: *SinkGuard = try a.create(SinkGuard);
     guard.* = .{ .sink = sink };
     for (calls, exs, skip, approved, 0..) |p, *e, *sk, *ap, i| {
+        if (cut == null and sink.isStopped()) cut = .stop;
         if (cut) |why| {
             sk.* = try cancelledStep(o, sink, null, p.name, p.arguments, why);
             continue;
@@ -1027,6 +1056,14 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     const cap = @max(1, @min(env.parallel_max, 4));
     var i: usize = 0;
     while (i < exs.len) {
+        if (sink.isStopped()) {
+            // a stop: what has not run yet is cancelled (its tool_start went out: same id)
+            for (exs[i..], skip[i..], approved[i..], calls[i..]) |*e, *sk, ap, p| if (sk.* == null and ap) {
+                sk.* = try cancelledStep(o, sink, e.id, p.name, p.arguments, .stop);
+                e.arena.deinit();
+            };
+            break;
+        }
         if (skip[i] != null or exs[i].dup_of != null) {
             i += 1;
             continue;
@@ -1132,20 +1169,24 @@ fn beforeOpenCall(tok: *const bpe.Tokenizer, r: StepOut) usize {
     return at orelse r.ids.len;
 }
 
-/// Why a call is not run: answer now (an answer follows) or the step limit (the turn ends).
+/// Why a call is not run: answer now (an answer follows), the step limit or a stop (the
+/// turn ends).
 const Cut = enum {
     answer_now,
     limit,
+    stop,
     fn summary(c: Cut) []const u8 {
         return switch (c) {
             .answer_now => "Cancelled by the user",
             .limit => "Not run (step limit)",
+            .stop => "Stopped by the user",
         };
     }
     fn text(c: Cut) []const u8 {
         return switch (c) {
             .answer_now => "Cancelled by the user (answer now): the call was not run. Answer with what you have.",
             .limit => "Not run: the step limit was reached before this call ran.",
+            .stop => "Stopped by the user: the call was not run.",
         };
     }
 };

@@ -138,3 +138,222 @@ test "conversation turns: settings.project_instructions starts the turn tainted"
         try testing.expectEqual(flag, tainted);
     }
 }
+
+const live = @import("conv_live.zig");
+const Slots = @import("slots.zig").Slots;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const approvals = @import("../tools/approvals.zig");
+
+/// A conversation with tools on the tiny model (conversation turns are harness turns).
+const Conv = struct {
+    arena: std.heap.ArenaAllocator,
+    tok: @import("../tok/bpe.zig").Tokenizer,
+    ckpt: engine.Checkpoint,
+    model: engine.Model,
+    session: engine.Session,
+    rt: tools.Runtime,
+    tmp: std.testing.TmpDir,
+    store: cs.Store,
+    cfg: http.ServerConfig,
+    id: []const u8,
+    path: []const u8,
+
+    fn init(c: *Conv, max_steps: usize) !void {
+        const gpa = testing.allocator;
+        try http.ignoreSigpipe(null);
+        c.arena = .init(gpa);
+        const a = c.arena.allocator();
+        c.tok = try fixture.tokenizer(gpa);
+        c.ckpt = engine.Checkpoint.init(gpa);
+        try c.ckpt.addSafetensors(engine.testdata.model);
+        c.model = try engine.Model.init(gpa, &c.ckpt, engine.testdata.config);
+        c.session = try engine.Session.init(gpa, &c.model, null);
+        c.session.max_context = 8192;
+        c.rt = .{ .reg = .{ .gpa = gpa }, .max_steps = max_steps };
+        c.tmp = testing.tmpDir(.{});
+        const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{c.tmp.sub_path});
+        c.store = .{ .io = testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
+        c.cfg = .{ .io = testing.io, .loaded_model = &c.session, .tokenizer = &c.tok, .max_tokens = 400, .read_timeout_ms = 60000, .conv_store = &c.store, .home = home, .tools = &c.rt };
+        c.id = try c.store.create(a, "t");
+        c.path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{c.id});
+    }
+    fn deinit(c: *Conv) void {
+        c.rt.reg.deinit();
+        c.session.deinit();
+        c.model.deinit();
+        c.ckpt.deinit();
+        c.tok.deinit();
+        c.tmp.cleanup();
+        c.arena.deinit();
+    }
+    /// The last stored message (the reply).
+    fn reply(c: *Conv) !std.json.ObjectMap {
+        const cv = try c.store.load(c.arena.allocator(), c.id);
+        return cv.msgs.items[cv.msgs.items.len - 1].object;
+    }
+};
+
+const first_turn = "{\"content\":\"hi\",\"settings\":{\"thinking\":\"off\",\"seed\":3,\"temperature\":0,\"tool_choice\":\"required\"}}";
+const calc_schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"x\"]}";
+
+/// Every call in the session's tokens has its result after it, and none is left open
+/// (past the system prompt, whose tools block shows the call format).
+fn answered(c: *Conv) !void {
+    const all = try c.tok.decode(c.arena.allocator(), c.session.history.items);
+    const shown = all[std.mem.indexOf(u8, all, "<|im_start|>user").?..];
+    const calls = std.mem.count(u8, shown, "<tool_call>");
+    try testing.expect(calls > 0);
+    try testing.expectEqual(calls, std.mem.count(u8, shown, "</tool_call>"));
+    try testing.expectEqual(calls, std.mem.count(u8, shown, "<|im_start|>tool\n"));
+}
+
+const StopTool = struct {
+    fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+        _ = live.stop(c.conversation); // the user presses Stop while the tool runs
+        return .{ .text = try c.arena.dupe(u8, "4"), .summary = "Added" };
+    }
+};
+
+test "conversation tools turn: Stop while a tool runs keeps its step, ends cleanly, and the next turn answers the call" {
+    var c: Conv = undefined;
+    try c.init(4);
+    defer c.deinit();
+    const a = c.arena.allocator();
+    try c.rt.reg.add(.{ .name = "calc", .description = "Add", .schema = calc_schema, .verb = "Adding", .subject = "x", .call = StopTool.call });
+    const r = try post(a, c.cfg, c.path, first_turn);
+    try testing.expect(std.mem.indexOf(u8, r, "\"tool_start\"") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "data: {\"error\"") == null); // before: {"error":{"message":"StopSequence"}}
+    try testing.expect(std.mem.endsWith(u8, r, "data: [DONE]\n\n"));
+    const m = try c.reply();
+    const st = m.get("stats").?.object;
+    try testing.expect(st.get("error") == null);
+    try testing.expect(st.get("stopped").?.bool);
+    try testing.expectEqual(@as(usize, 1), m.get("tools").?.array.items.len); // the step that ran
+    try testing.expectEqualStrings("calc", cs.str(m.get("tools").?.array.items[0].object, "name").?);
+    try testing.expectEqualStrings("steps", cs.str(m, "ids_span").?); // its ids hold the tool turn
+    // the next turn: 200, and its prompt has the call followed by its result
+    const r2 = try post(a, c.cfg, c.path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"off\",\"tool_choice\":\"none\",\"max_tokens\":4}}");
+    try testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200"));
+    try answered(&c);
+}
+
+test "conversation tools turn: Stop during an approval wait ends it at once; the next message is not refused" {
+    var c: Conv = undefined;
+    try c.init(4);
+    defer c.deinit();
+    const a = c.arena.allocator();
+    const saved = tools.settings.source;
+    defer tools.settings.source = saved;
+    tools.settings.source = struct {
+        fn f() tools.settings.Settings {
+            return .{ .mode = .manual };
+        }
+    }.f;
+    try c.rt.reg.add(.{ .name = "calc", .description = "Add", .schema = calc_schema, .verb = "Adding", .subject = "x", .call = Calc.call });
+    // a reader on the live stream presses Stop when the approval is asked
+    const Reader = struct {
+        conv: []const u8,
+        buf: std.ArrayList(u8) = .empty,
+        stopped_ns: std.atomic.Value(u64) = .init(0),
+        fn w(r: *@This(), d: []const u8) bool {
+            r.buf.appendSlice(testing.allocator, d) catch return false;
+            if (r.stopped_ns.load(.acquire) == 0 and std.mem.indexOf(u8, r.buf.items, "\"type\":\"tool_approval\"") != null) {
+                r.stopped_ns.store(@import("../sys/os.zig").monoNs(), .release);
+                _ = live.stop(r.conv);
+            }
+            return true;
+        }
+        fn run(r: *@This(), over: *const std.atomic.Value(bool)) void {
+            while (!live.follow(r.conv, r, w)) {
+                if (over.load(.acquire)) return;
+                approvals.sleepMs(1);
+            }
+        }
+    };
+    var rd: Reader = .{ .conv = c.id };
+    defer rd.buf.deinit(testing.allocator);
+    var done: std.atomic.Value(bool) = .init(false);
+    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &rd, &done });
+    const Post = struct {
+        fn run(cc: *Conv, out: *[]const u8, fin: *std.atomic.Value(bool)) void {
+            out.* = post(cc.arena.allocator(), cc.cfg, cc.path, first_turn) catch "";
+            fin.store(true, .release);
+        }
+    };
+    var resp: []const u8 = "";
+    const turn = try std.Thread.spawn(.{}, Post.run, .{ &c, &resp, &done });
+    // the turn ends within a second of the stop (before: the wait ran to its 10 minutes;
+    // the test then denies the call itself so it can end)
+    var waited: usize = 0;
+    while (!done.load(.acquire) and waited < 30_000) : (waited += 5) {
+        approvals.sleepMs(5);
+        const t0 = rd.stopped_ns.load(.acquire);
+        if (t0 != 0 and @import("../sys/os.zig").monoNs() - t0 > 1500 * std.time.ns_per_ms) break;
+    }
+    const in_time = done.load(.acquire);
+    if (!in_time) if (std.mem.indexOf(u8, rd.buf.items, "\"type\":\"tool_approval\",\"id\":\"")) |at| {
+        _ = approvals.decide(std.mem.sliceTo(rd.buf.items[at + "\"type\":\"tool_approval\",\"id\":\"".len ..], '"'), c.id, .deny);
+    };
+    turn.join();
+    reader.join();
+    try testing.expect(rd.stopped_ns.load(.acquire) != 0);
+    try testing.expect(in_time);
+    try testing.expect(std.mem.indexOf(u8, resp, "data: {\"error\"") == null);
+    const m = try c.reply();
+    try testing.expect(m.get("stats").?.object.get("stopped").?.bool);
+    const step = m.get("tools").?.array.items[0].object;
+    try testing.expectEqualStrings("Stopped by the user", cs.str(step, "summary").?);
+    // the conversation takes its next message (before: 409 for as long as the wait ran)
+    const r2 = try post(a, c.cfg, c.path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"off\",\"tool_choice\":\"none\",\"max_tokens\":4}}");
+    try testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200"));
+    try answered(&c);
+}
+
+test "conversation tools turn: Stop while the reply is written (scheduler) ends it at a token, no error" {
+    var c: Conv = undefined;
+    try c.init(4);
+    defer c.deinit();
+    try c.rt.reg.add(.{ .name = "calc", .description = "Add", .schema = calc_schema, .verb = "Adding", .subject = "x", .call = Calc.call });
+    const gpa = testing.allocator;
+    var sl = try Slots.init(gpa, &c.model, .{ .max_context = 1 << 20 }, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    const sched = try Scheduler.create(gpa, testing.io, &sl, .{ .chunk = 64 });
+    defer sched.destroy();
+    try sched.start();
+    var cfg = c.cfg;
+    cfg.loaded_model = null;
+    cfg.slots = &sl;
+    cfg.scheduler = sched;
+    cfg.max_tokens = 100_000;
+    // held: this thread steps the scheduler, so the reply cannot end before the stop
+    sched.hold.store(true, .release);
+    const Post = struct {
+        fn run(cc: *Conv, cf: http.ServerConfig, out: *[]const u8) void {
+            out.* = post(cc.arena.allocator(), cf, cc.path, "{\"content\":\"tell me everything\",\"settings\":{\"thinking\":\"off\",\"seed\":1,\"tool_choice\":\"none\"}}") catch "";
+        }
+    };
+    var resp: []const u8 = "";
+    const turn = try std.Thread.spawn(.{}, Post.run, .{ &c, cfg, &resp });
+    // step the reply to 3 tokens (at most 60 s: the tools prompt is long on a debug build)
+    var made: usize = 0;
+    const until = @import("../sys/os.zig").monoNs() + 60 * std.time.ns_per_s;
+    while (made < 3 and @import("../sys/os.zig").monoNs() < until) {
+        sched.pause();
+        _ = sched.tick();
+        if (sched.active.items.len > 0) made = sched.active.items[0].produced;
+        sched.unpause();
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    const stopped = live.stop(c.id); // the reply is being written: Stop
+    sched.hold.store(false, .release);
+    turn.join(); // before any check: the turn uses this test's state
+    try testing.expect(made >= 3 and stopped);
+    try testing.expect(std.mem.indexOf(u8, resp, "data: {\"error\"") == null); // before: "StopSequence"
+    try testing.expect(std.mem.endsWith(u8, resp, "data: [DONE]\n\n"));
+    const m = try c.reply();
+    const st = m.get("stats").?.object;
+    try testing.expect(st.get("error") == null);
+    try testing.expect(st.get("stopped").?.bool);
+    try testing.expect(st.get("predicted_n").?.integer < 1000); // ended at a token, not at max_tokens
+    try testing.expect(m.get("ids") != null); // the next turn keeps the prefix
+}

@@ -648,6 +648,7 @@ const Live = struct {
             l.stopped = true;
             return error.StopSequence;
         }
+        if (l.sink.isStopped()) return error.StopSequence; // /stop: the loop cancels what follows
         if (l.fd) |f| try http.checkConnection(f);
     }
 

@@ -201,8 +201,10 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   `"zinc_conversation": id` picks the workspace; else each request gets a fresh one. The JSON
   (non-stream) reply adds `"zinc_tools": [steps]`.
 - `tool_approval` also carries `"conversation"`. Tool ids are `t` + 128 random bits in hex, so the
-  approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock), sends
-  keep-alives, ends when the client leaves, and is denied after 10 minutes. "always" holds for that tool in
+  approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock) and sends
+  keep-alives. A /v1 turn's wait ends when the client leaves; a conversation turn outlives
+  its client, and its wait ends on /stop (the call is "Stopped by the user" and the turn
+  ends), answer-now, or a decision. Either is denied after 10 minutes. "always" holds for that tool in
   that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
   until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
   over); it never skips the injection gate.
@@ -355,8 +357,13 @@ files when stale. Code: `src/server/conv_*.zig`.
   message; docs/research/openui-2026-12.md). 409 while a turn runs in that conversation.
 - A turn runs through the tool loop when serve has tools and the settings have them on. The
   client leaving does not stop it (reload and reattach); `POST …/stop` or a server stop ends it at
-  the next token, the reply so far stored with `stopped:true`. The reply is stored as
-  `streaming:true` at the start and every 2 s, then replaced.
+  the next token, the reply so far stored with `stopped:true` (no `error`). In a tool turn the
+  steps that ran are kept, a call not yet run (or waiting for approval) is stored as "Stopped by
+  the user" with that as its result, a running call finishes first (run_code: its own time
+  limit), and nothing more is generated. A turn cut by a time cap, the step limit or a full
+  context ends the same way: its `ids` answer every call they hold (an empty answer follows
+  the last results; a call cut mid-way, or one the step limit left, is not in them). The reply
+  is stored as `streaming:true` at the start and every 2 s, then replaced.
 - `GET /zinc/conversations/:id/stream`: the running reply's events from its start, then on to the
   end; 404 when none runs. `POST …/stop` → `{stopped}`. `POST …/answer-now` → `{answer_now}`:
   the running turn stops thinking/tool use at the next safe point (the thinking budget's bridge
