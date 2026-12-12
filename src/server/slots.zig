@@ -353,9 +353,10 @@ pub const Slots = struct {
     }
 
     /// Room for `extra` more bytes on slot `keep` (a reply growing): idle conversations go
-    /// first, as for a prompt (pick). The bytes left under the budget after.
-    pub fn makeRoom(self: *Slots, keep: usize, extra: usize) usize {
-        self.enforce(keep, extra);
+    /// first, as for a prompt (pick), with enforce's side-request exception (`keep_tokens`:
+    /// the slot's history now, as release() judges it). The bytes left under the budget after.
+    pub fn makeRoom(self: *Slots, keep: usize, extra: usize, keep_tokens: ?usize) usize {
+        self.enforce(keep, extra, keep_tokens);
         return self.budget -| self.usedBytes();
     }
 

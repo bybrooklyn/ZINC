@@ -640,7 +640,8 @@ pub const Scheduler = struct {
         const floor = @max(1, kr.replyFloor());
         const sl = @import("slots.zig");
         const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
-        _ = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, floor) * per);
+        const want = @min(t.budget -| t.produced, floor);
+        _ = s.slots.makeRoom(t.slot, want * per, t.prompt.len +| t.produced); // its history now, as release() judges it
         if (engine.ram_budget.current) |b| {
             var others: u64 = 0;
             for (s.active.items) |x| if (x != t and !x.spec and !x.slot_released) {
