@@ -72,6 +72,16 @@ pub const CudaProbe = extern struct {
     vram_used_bytes: u64,
     pcie_h2d_gbs: f64,
     vram_d2d_gbs: f64,
+    dev_count: c_int = 0,
+    devs: [16]Dev = @splat(.{}),
+
+    pub const Dev = extern struct {
+        name: [128]u8 = @splat(0),
+        cc_major: c_int = 0,
+        cc_minor: c_int = 0,
+        vram_total_bytes: u64 = 0,
+        vram_free_bytes: u64 = 0,
+    };
 };
 
 const CpuFlags = extern struct {

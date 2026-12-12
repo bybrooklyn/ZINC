@@ -157,6 +157,46 @@ int zinc_vk_device_count(void) {
     return n;
 }
 
+/* Per-device facts for one enumerated device (zn doctor + auto-pick): the
+ * largest device-local heap and its budget, the type class (0 discrete,
+ * 1 integrated, 2 other), API version. No logical device is created. */
+typedef struct {
+    char name[128];
+    uint64_t vram_total, vram_free;
+    int cc_major, cc_minor, rank;
+    bool usable;
+} VkDevInfo;
+
+bool zinc_vk_device_info(int ordinal, VkDevInfo *o) {
+    lock(&mu);
+    bool ok = false;
+    if (open_instance() && o && ordinal >= 0 && ordinal < npd) {
+        memset(o, 0, sizeof *o);
+        VkPhysicalDeviceProperties2 p;
+        dev_props(pds[ordinal], &p);
+        snprintf(o->name, sizeof o->name, "%s", p.properties.deviceName);
+        o->cc_major = (int)(p.properties.apiVersion >> 22);
+        o->cc_minor = (int)(p.properties.apiVersion >> 12 & 0x3ff);
+        uint32_t t = p.properties.deviceType;
+        o->rank = t == DEVICE_DISCRETE ? 0 : t == DEVICE_INTEGRATED ? 1 : 2;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT b = { ST_MEMORY_BUDGET_PROPERTIES, NULL, {0}, {0} };
+        bool budget = has_ext(pds[ordinal], "VK_EXT_memory_budget");
+        VkPhysicalDeviceMemoryProperties2 m = { ST_MEMORY_PROPERTIES_2, budget ? &b : NULL, {0} };
+        vkGetPhysicalDeviceMemoryProperties2(pds[ordinal], &m);
+        for (uint32_t i = 0; i < m.memoryProperties.memoryHeapCount; i++) {
+            if (!(m.memoryProperties.memoryHeaps[i].flags & HEAP_DEVICE_LOCAL)) continue;
+            uint64_t sz = m.memoryProperties.memoryHeaps[i].size;
+            if (sz <= o->vram_total) continue;
+            o->vram_total = sz;
+            o->vram_free = budget && b.heapBudget[i] > b.heapUsage[i] ? b.heapBudget[i] - b.heapUsage[i] : sz;
+        }
+        o->usable = p.properties.apiVersion >= VK_API(1, 2);
+        ok = true;
+    }
+    unlock(&mu);
+    return ok;
+}
+
 static uint32_t pick_type(uint32_t bits, uint32_t want, uint32_t prefer) {
     VkPhysicalDeviceMemoryProperties *m = &memp.memoryProperties;
     for (int pass = 0; pass < 2; pass++)

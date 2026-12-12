@@ -83,6 +83,12 @@ pub const GpuDevice = struct {
     vram_total: u64,
     vram_free: u64,
     nv_gen: NvidiaGen = .legacy,
+    cc: c_int = 0,
+
+    /// A CUDA card zn can run kernels on (compute 6.1+); other vendors: true.
+    pub fn usable(self: *const GpuDevice) bool {
+        return self.vendor != .nvidia_cuda or self.cc >= hal.min_cc;
+    }
 
     pub fn nameSlice(self: *const GpuDevice) []const u8 {
         return std.mem.sliceTo(&self.name, 0);
@@ -101,23 +107,23 @@ pub fn discoverAll(alloc: std.mem.Allocator) ![]GpuDevice {
     var list: std.ArrayList(GpuDevice) = .empty;
     errdefer list.deinit(alloc);
 
-    // 1. NVIDIA CUDA devices (0..15)
-    var ord: c_int = 0;
-    while (ord < 16 and !hal.metal) : (ord += 1) {
-        if (!hal.Backend.init(ord)) break;
-        if (hal.Backend.info()) |d| {
+    // 1. NVIDIA CUDA devices: enumerate without a context per card (hal).
+    if (!hal.metal and !hal.vulkan()) {
+        var buf: [16]hal.Cand = undefined;
+        const cs = hal.Backend.candidates(&buf);
+        for (cs) |c| {
             var name: [128]u8 = @splat(0);
-            @memcpy(&name, &d.name);
+            @memcpy(&name, &c.name);
             try list.append(alloc, .{
                 .vendor = .nvidia_cuda,
-                .ordinal = @intCast(ord),
+                .ordinal = @intCast(c.ordinal),
                 .name = name,
-                .vram_total = d.vram_total,
-                .vram_free = d.vram_free,
-                .nv_gen = NvidiaGen.fromComputeCap(d.cc_major, d.cc_minor),
+                .vram_total = c.vram_total,
+                .vram_free = c.vram_free,
+                .nv_gen = NvidiaGen.fromComputeCap(@divTrunc(c.cc, 10), @mod(c.cc, 10)),
+                .cc = c.cc,
             });
         }
-        hal.Backend.shutdown();
     }
 
     // 2. AMD ROCm HIP devices

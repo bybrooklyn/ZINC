@@ -37,6 +37,18 @@ extern "c" fn zinc_vk_shutdown() void;
 extern "c" fn zinc_vk_dev_info(out: *hal.DevInfo) bool;
 extern "c" fn zinc_vk_mem_info(free: *u64, total: *u64) bool;
 extern "c" fn zinc_vk_describe(out: [*]u8, n: usize) void;
+
+/// zinc_vk_device_info's per-device facts (vulkan_hal.c VkDevInfo)
+pub const VkDevInfo = extern struct {
+    name: [128]u8,
+    vram_total: u64,
+    vram_free: u64,
+    cc_major: c_int,
+    cc_minor: c_int,
+    rank: c_int,
+    usable: bool,
+};
+extern "c" fn zinc_vk_device_info(ordinal: c_int, out: *VkDevInfo) bool;
 extern "c" fn zinc_vk_buf_alloc(bytes: usize) DevPtr;
 extern "c" fn zinc_vk_buf_free(p: DevPtr) void;
 extern "c" fn zinc_vk_buf_upload(dst: DevPtr, src: *const anyopaque, n: usize, s: Stream) bool;
@@ -70,6 +82,21 @@ pub const Backend = struct {
     }
     pub fn deviceCount() c_int {
         return watch.run(.vulkan, zinc_vk_device_count, .{});
+    }
+    /// Facts for enumerated device `ordinal` (no logical device created).
+    pub fn deviceInfo(ordinal: c_int) ?VkDevInfo {
+        var d: VkDevInfo = undefined;
+        return if (zinc_vk_device_info(ordinal, &d)) d else null;
+    }
+    pub fn candidatesInto(buf: []hal.Cand) []hal.Cand {
+        var k: usize = 0;
+        for (buf, 0..) |*c, i| {
+            const d = deviceInfo(@intCast(i)) orelse continue;
+            c.* = .{ .ordinal = @intCast(i), .vram_total = d.vram_total, .vram_free = d.vram_free, .cc = d.cc_major * 10 + d.cc_minor, .usable = d.usable, .rank = d.rank };
+            @memcpy(&c.name, &d.name);
+            k += 1;
+        }
+        return buf[0..k];
     }
     pub fn setDevice(ordinal: c_int) bool {
         return watch.run(.vulkan, zinc_vk_set_device, .{ordinal});

@@ -192,6 +192,35 @@ fn gpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *preflight.Result, cu: 
         },
     });
     if (k != .none and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
+    // every CUDA card: capability and whether zn can use it (auto --gpu picks
+    // the capable one with most VRAM; an explicit --gpu N pins its card)
+    if (pf.cuda.dev_count > 1) {
+        var j: c_int = 1;
+        while (j < pf.cuda.dev_count and j < 16) : (j += 1) {
+            const d = &pf.cuda.devs[@intCast(j)];
+            const dcc = d.cc_major * 10 + d.cc_minor;
+            const dk = chk.gpuKernels(dcc, pf.cuda.driver_version);
+            const nm = std.mem.sliceTo(&d.name, 0);
+            try r.line(if (dk == .none) .warn else .info, "GPU", "card {d}: {s} (sm_{d}), {d:.1} of {d:.1} GiB VRAM free: {s}", .{ j, nm, dcc, gib(d.vram_free_bytes), gib(d.vram_total_bytes), if (dk == .none) "zn cannot use it (need compute 6.1+)" else "zn can use it" });
+        }
+        // say which one auto would pick, when it cannot be ordinal 0
+        var pick: ?c_int = null;
+        var best_total: u64 = 0;
+        var best_free: u64 = 0;
+        var m: c_int = 0;
+        while (m < pf.cuda.dev_count and m < 16) : (m += 1) {
+            const d = &pf.cuda.devs[@intCast(m)];
+            if (chk.gpuKernels(d.cc_major * 10 + d.cc_minor, pf.cuda.driver_version) == .none) continue;
+            if (pick == null or d.vram_total_bytes > best_total or (d.vram_total_bytes == best_total and d.vram_free_bytes > best_free)) {
+                pick = m;
+                best_total = d.vram_total_bytes;
+                best_free = d.vram_free_bytes;
+            }
+        }
+        if (pick) |pk| {
+            if (pk != 0) try r.line(.info, "GPU", "auto --gpu picks card {d} (most VRAM of the capable cards)", .{pk});
+        } else try r.line(.warn, "GPU", "no CUDA card zn can use (need compute 6.1+): --gpu falls back to the CPU", .{});
+    }
     // who else holds VRAM (the owner's startup: Discord's GPU process had ~1.1 GiB and
     // the expert cache planned 0 slots): name them, with a tip
     {
@@ -219,11 +248,24 @@ fn stuck(r: *Report, cuda: bool, s: u32, hints: bool) !void {
 /// The first Vulkan GPU, as the Vulkan backend saw it (doctor_gpu.zig); false if none.
 fn vulkan(r: *Report, p: ?*const dg.Probe, cuda: bool) !bool {
     const v = p orelse return false;
-    if (!v.vk) return false;
+    if (!v.vk and v.vk_count == 0) return false;
     const used = if (std.c.getenv("ZINC_GPU")) |e| std.mem.eql(u8, std.mem.span(e), "vulkan") else !cuda;
-    try r.line(.ok, "Vulkan", "{s}; {d:.1} of {d:.1} GiB free{s}", .{ std.mem.sliceTo(&v.vk_desc, 0), gib(v.vk_free), gib(v.vk_total), if (used) " (in use)" else " (ZINC_GPU=vulkan uses it)" });
-    if (v.vk_info and !v.vk_int8) try r.line(.warn, "Vulkan", "no int8 dot product: the int8 kernels take the slower path", .{});
-    return true;
+    if (v.vk) {
+        try r.line(.ok, "Vulkan", "{s}; {d:.1} of {d:.1} GiB free{s}", .{ std.mem.sliceTo(&v.vk_desc, 0), gib(v.vk_free), gib(v.vk_total), if (used) " (in use)" else " (ZINC_GPU=vulkan uses it)" });
+        if (v.vk_info and !v.vk_int8) try r.line(.warn, "Vulkan", "no int8 dot product: the int8 kernels take the slower path", .{});
+    }
+    // every Vulkan device: type, VRAM, whether zn can use it
+    if (v.vk_count > 1) {
+        const kinds = [_][]const u8{ "discrete", "integrated", "other" };
+        var j: c_int = 0;
+        while (j < v.vk_count and j < 16) : (j += 1) {
+            const d = &v.vk_devs[@intCast(j)];
+            const nm = std.mem.sliceTo(&d.name, 0);
+            const kind = kinds[@intCast(@min(@max(d.rank, 0), 2))];
+            try r.line(if (d.usable) .info else .warn, "Vulkan", "device {d}: {s} ({s}, Vulkan {d}.{d}), {d:.1} of {d:.1} GiB VRAM free: {s}", .{ j, nm, kind, d.cc_major, d.cc_minor, gib(d.vram_free), gib(d.vram_total), if (d.usable) "zn can use it" else "zn cannot use it (need Vulkan 1.2+)" });
+        }
+    }
+    return v.vk;
 }
 
 fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8, ram_total: u64) !void {

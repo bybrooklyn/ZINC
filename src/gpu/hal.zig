@@ -23,6 +23,84 @@ pub const DevInfo = extern struct {
     }
 };
 
+/// Ordinal that means "pick for me" (auto `--gpu`): a capable card, most VRAM.
+pub const auto_ordinal: c_int = -1;
+/// Lowest CUDA compute capability zn's kernels run on (sm_61, Pascal).
+pub const min_cc: c_int = 61;
+
+pub fn ccOf(d: *const DevInfo) c_int {
+    return d.cc_major * 10 + d.cc_minor;
+}
+/// A CUDA card zn can load kernels on: compute 6.1+.
+pub fn cudaUsable(d: *const DevInfo) bool {
+    return ccOf(d) >= min_cc;
+}
+
+/// One enumerated card, for picking (and zn doctor). Pure data: tests drive
+/// pickDevice directly with fake lists.
+pub const Cand = struct {
+    ordinal: c_int,
+    name: [128]u8 = @splat(0),
+    vram_total: u64 = 0,
+    vram_free: u64 = 0,
+    cc: c_int = 0, // CUDA: cc*10; Vulkan: API version*10 (informational)
+    usable: bool = false,
+    rank: i32 = 0, // Vulkan device-type class: discrete 0 < integrated 1 < other 2
+
+    pub fn nameSlice(self: *const Cand) []const u8 {
+        return std.mem.sliceTo(&self.name, 0);
+    }
+};
+
+pub const Pick = struct { idx: ?usize, why: []const u8 };
+
+/// CUDA rule: skip cards below compute 6.1; among the rest take the most VRAM
+/// (total, then free; ties keep the lower ordinal). No capable card: null.
+pub fn pickCuda(cands: []const Cand) Pick {
+    var best: ?usize = null;
+    for (cands, 0..) |cand, i| {
+        if (!cand.usable) continue;
+        const b = best orelse {
+            best = i;
+            continue;
+        };
+        const bb = cands[b];
+        if (cand.vram_total > bb.vram_total or (cand.vram_total == bb.vram_total and cand.vram_free > bb.vram_free)) best = i;
+    }
+    const i = best orelse return .{ .idx = null, .why = "no CUDA card with compute 6.1+" };
+    // ordinal 0 is only "first" when it is itself capable and won outright
+    const why = if (cands[0].usable and i == 0) "first capable card" else "most VRAM of the capable cards";
+    return .{ .idx = i, .why = why };
+}
+
+/// Vulkan rule: keep the type order (discrete, integrated, other -- the C list
+/// is already so ordered), most VRAM within the best type present.
+pub fn pickVulkan(cands: []const Cand) Pick {
+    var best: ?usize = null;
+    for (cands, 0..) |cand, i| {
+        if (!cand.usable) continue;
+        const b = best orelse {
+            best = i;
+            continue;
+        };
+        const bb = cands[b];
+        if (cand.rank < bb.rank or (cand.rank == bb.rank and (cand.vram_total > bb.vram_total or (cand.vram_total == bb.vram_total and cand.vram_free > bb.vram_free)))) best = i;
+    }
+    const i = best orelse return .{ .idx = null, .why = "no usable Vulkan device" };
+    return .{ .idx = i, .why = if (i == 0) "best device type" else "most VRAM in its device type" };
+}
+
+/// Stable-sort Vulkan candidates by (rank, ordinal); used with the C list.
+pub fn sortVulkan(cands: []Cand) void {
+    var i: usize = 1;
+    while (i < cands.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and (cands[j - 1].rank > cands[j].rank or (cands[j - 1].rank == cands[j].rank and cands[j - 1].ordinal > cands[j].ordinal))) : (j -= 1) {
+            std.mem.swap(Cand, &cands[j - 1], &cands[j]);
+        }
+    }
+}
+
 /// Zero-copy mapped host ring for 4 KB layer-boundary activations (docs/11 §4, docs/17 §6).
 pub const HostRing = extern struct {
     host_ptr: ?*anyopaque = null,
@@ -39,6 +117,7 @@ extern "c" fn zinc_cuda_device_count() c_int;
 extern "c" fn zinc_cuda_set_device(device_ordinal: c_int) bool;
 extern "c" fn zinc_cuda_shutdown() void;
 extern "c" fn zinc_cuda_dev_info(out: *DevInfo) bool;
+extern "c" fn zinc_cuda_dev_info_at(ordinal: c_int, out: *DevInfo) bool;
 extern "c" fn zinc_cuda_mem_info(out_free: *u64, out_total: *u64) bool;
 extern "c" fn zinc_cuda_buf_alloc(bytes: usize) DevPtr;
 extern "c" fn zinc_cuda_buf_free(ptr: DevPtr) void;
@@ -386,11 +465,67 @@ fn choose(ordinal: c_int) void {
 
 /// Each call goes to the HAL `api` names.
 const Dispatch = struct {
+    /// The card auto-pick chose (set by init on the auto path; -1 = none yet).
+    pub var picked_ordinal: c_int = auto_ordinal;
+    pub var picked_why: []const u8 = "";
+
+    /// Every enumerated card on the chosen backend (CUDA: name/CC/VRAM per
+    /// ordinal, Vulkan: per-device info) into `buf`. Empty when none answer.
+    pub fn candidates(buf: []Cand) []Cand {
+        if (!chosen) choose(0);
+        if (api == .vulkan) return Vk.candidatesInto(buf);
+        if (api == .cuda) return Cuda.candidatesInto(buf);
+        return buf[0..0];
+    }
+
+    fn notePick(cand: *const Cand, why: []const u8) void {
+        picked_ordinal = cand.ordinal;
+        picked_why = why;
+        std.debug.print("zn: GPU {d} picked: {s} ({d:.1} GiB, {s}); {s}\n", .{ cand.ordinal, cand.nameSlice(), @as(f64, @floatFromInt(cand.vram_total)) / (1 << 30), if (api == .cuda) "capable" else @tagName(backend_kind(cand)), why });
+    }
+    fn backend_kind(cand: *const Cand) enum { discrete, integrated, other } {
+        return switch (cand.rank) {
+            0 => .discrete,
+            1 => .integrated,
+            else => .other,
+        };
+    }
+
     pub fn init(ordinal: c_int) bool {
         const kit = @import("../testkit.zig"); // tests: as Cuda.init, the tier may hide the GPU
         const t = @import("builtin").is_test;
         if (t and !kit.gpuAllowed()) return false;
         if (!chosen) choose(ordinal);
+        if (api == .cuda and ordinal == auto_ordinal) {
+            const n = Cuda.deviceCount();
+            if (n > 0) {
+                var buf: [16]Cand = undefined;
+                const m: usize = @intCast(@min(@max(n, 0), 16));
+                const cs = Cuda.candidatesInto(buf[0..m]);
+                const p = pickCuda(cs);
+                if (p.idx) |i| {
+                    notePick(&cs[i], p.why);
+                    return Cuda.init(cs[i].ordinal);
+                }
+                std.debug.print("zn: no capable CUDA card (need compute 6.1+); --gpu off runs on the CPU\n", .{});
+                return false;
+            }
+        }
+        if (api == .vulkan and ordinal == auto_ordinal) {
+            const n = Vk.deviceCount();
+            if (n > 0) {
+                var buf: [16]Cand = undefined;
+                const m: usize = @intCast(@min(@max(n, 0), 16));
+                const cs = Vk.candidatesInto(buf[0..m]);
+                const p = pickVulkan(cs);
+                if (p.idx) |i| {
+                    notePick(&cs[i], p.why);
+                    return Vk.init(cs[i].ordinal);
+                }
+                std.debug.print("zn: no usable Vulkan device; --gpu off runs on the CPU\n", .{});
+                return false;
+            }
+        }
         return switch (api) {
             .none => false,
             .cuda => Cuda.init(ordinal),
@@ -614,6 +749,17 @@ const Cuda = struct {
     }
     pub fn deviceCount() c_int {
         return watch.run(.cuda, c("device_count"), .{});
+    }
+    pub fn candidatesInto(buf: []Cand) []Cand {
+        var k: usize = 0;
+        for (buf, 0..) |*cand, i| {
+            var d: DevInfo = undefined;
+            if (!zinc_cuda_dev_info_at(@intCast(i), &d)) continue;
+            cand.* = .{ .ordinal = @intCast(i), .vram_total = d.vram_total, .vram_free = d.vram_free, .cc = ccOf(&d), .usable = cudaUsable(&d) };
+            @memcpy(&cand.name, &d.name);
+            k += 1;
+        }
+        return buf[0..k];
     }
     pub fn setDevice(ordinal: c_int) bool {
         return watch.run(.cuda, c("set_device"), .{ordinal});
@@ -900,6 +1046,63 @@ test "another thread can use the GPU (serve answers on connection threads)" {
     const th = try std.Thread.spawn(.{}, T.run, .{&ok});
     th.join();
     try std.testing.expect(ok);
+}
+
+fn fakeCand(ord: c_int, cc: c_int, total_gib: u64) Cand {
+    var cand: Cand = .{ .ordinal = ord, .cc = cc, .vram_total = total_gib << 30, .vram_free = total_gib << 30 };
+    cand.usable = cc >= min_cc;
+    return cand;
+}
+
+test "pickCuda: K2200 (5.0) first, GTX 1080 (6.1) second picks the 1080" {
+    const cs = [_]Cand{ fakeCand(0, 50, 4), fakeCand(1, 61, 8) };
+    const p = pickCuda(&cs);
+    try std.testing.expectEqual(@as(?usize, 1), p.idx);
+    try std.testing.expectEqual(@as(c_int, 1), cs[p.idx.?].ordinal);
+}
+
+test "pickCuda: 1080 first, K2200 second picks the 1080" {
+    const cs = [_]Cand{ fakeCand(0, 61, 8), fakeCand(1, 50, 4) };
+    try std.testing.expectEqual(@as(?usize, 0), pickCuda(&cs).idx);
+}
+
+test "pickCuda: most VRAM among capable cards; equal cards keep the first" {
+    const big = [_]Cand{ fakeCand(0, 61, 8), fakeCand(1, 86, 24) };
+    try std.testing.expectEqual(@as(?usize, 1), pickCuda(&big).idx);
+    const eq = [_]Cand{ fakeCand(0, 86, 8), fakeCand(1, 86, 8) };
+    try std.testing.expectEqual(@as(?usize, 0), pickCuda(&eq).idx);
+}
+
+test "pickCuda: no capable card (only a K2200) picks nothing" {
+    const cs = [_]Cand{fakeCand(0, 50, 4)};
+    try std.testing.expectEqual(@as(?usize, null), pickCuda(&cs).idx);
+    try std.testing.expectEqual(@as(?usize, null), pickCuda(&.{}).idx);
+}
+
+test "cudaUsable: 5.0 out, 6.1 in" {
+    var d: DevInfo = std.mem.zeroes(DevInfo);
+    d.cc_major = 5;
+    d.cc_minor = 0;
+    try std.testing.expect(!cudaUsable(&d));
+    d.cc_major = 6;
+    d.cc_minor = 1;
+    try std.testing.expect(cudaUsable(&d));
+}
+
+test "pickVulkan: most VRAM within the best type; a bigger integrated loses" {
+    var small: Cand = fakeCand(0, 13, 4);
+    small.rank = 0;
+    small.usable = true;
+    var big: Cand = fakeCand(1, 13, 16);
+    big.rank = 0;
+    big.usable = true;
+    var igpu: Cand = fakeCand(2, 13, 32);
+    igpu.rank = 1;
+    igpu.usable = true;
+    const cs = [_]Cand{ small, big, igpu };
+    try std.testing.expectEqual(@as(?usize, 1), pickVulkan(&cs).idx);
+    const none = [_]Cand{fakeCand(0, 11, 8)}; // usable=false: API < 1.2
+    try std.testing.expectEqual(@as(?usize, null), pickVulkan(&none).idx);
 }
 
 test "a thread's first GPU call can be a device copy" {

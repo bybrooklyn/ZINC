@@ -152,7 +152,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var spec_n: ?usize = null;
     var mtp_path: ?[]const u8 = if (saved.mtp == .on) try std.fmt.allocPrint(arena, "{s}/{s}/models/mtp.safetensors", .{ home, config.dataDirName(io, home) }) else null;
     var host = saved.host;
-    var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
+    var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else if (saved.n_ordinals > 0) .{ .mode = .on, .ordinal = saved.gpu_ordinal } else .{};
     var ascii_output = false;
     var grammar = true;
     var tools_on = true; // zn's own tools (docs/29); --no-tools: none anywhere

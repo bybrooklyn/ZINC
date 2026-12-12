@@ -45,14 +45,21 @@ extern "c" fn zinc_mtl_param_sizes(f: Func, sizes: *[24]u8) c_int;
 extern "c" fn zinc_mtl_launch(f: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
 
 pub const Backend = struct {
+    /// Auto-pick bookkeeping, same shape as the Dispatch Backend (hal.zig);
+    /// Metal has one device, so auto always means ordinal 0 there.
+    pub var picked_ordinal: c_int = hal.auto_ordinal;
+    pub var picked_why: []const u8 = "";
     pub fn init(ordinal: c_int) bool {
-        return zinc_mtl_init(ordinal);
+        return zinc_mtl_init(if (ordinal == hal.auto_ordinal) 0 else ordinal);
+    }
+    pub fn candidatesInto(buf: []hal.Cand) []hal.Cand {
+        return buf[0..0];
     }
     pub fn deviceCount() c_int {
         return zinc_mtl_device_count();
     }
     pub fn setDevice(ordinal: c_int) bool {
-        return zinc_mtl_set_device(ordinal);
+        return zinc_mtl_set_device(if (ordinal == hal.auto_ordinal) 0 else ordinal);
     }
     /// HIP is not on Apple; gpu.zig names this in a branch Metal never takes.
     pub fn hipStatus() []const u8 {

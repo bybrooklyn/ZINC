@@ -12,7 +12,8 @@ pub var pending_gpu: ?*engine.Gpu = null;
 pub var pending_model: ?*const engine.Model = null;
 pub var pending_out: ?*std.Io.Writer = null;
 
-/// `--gpu auto|off|N`. auto: GPU 0 if there is one, else the CPU (and it says so).
+/// `--gpu auto|off|N`. auto: the capable card with most VRAM (see
+/// hal.pickCuda/pickVulkan), else the CPU (and it says so). `on` pins N.
 pub const Spec = struct {
     mode: enum { auto, off, on } = .auto,
     ordinal: c_int = 0,
@@ -35,7 +36,8 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         _ = try plan.startup(model, null, out);
         return null;
     }
-    const gpu = engine.Gpu.init(gpa, spec.ordinal) catch |e| {
+    const want: c_int = if (spec.mode == .auto) hal.auto_ordinal else spec.ordinal;
+    const gpu = engine.Gpu.init(gpa, want) catch |e| {
         try out.print("zn: no GPU ({s}{s}): {s}\n", .{ engine.diag.last, if (spec.mode == .auto) "" else "; --gpu asked for one, so this is fatal", @import("../server/friendly_err.zig").gpu_fallback });
         try out.flush();
         if (spec.mode == .auto) _ = try plan.startup(model, null, out);
@@ -60,7 +62,8 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     const reserve: u64 = 512 << 20;
     const q8 = p.tier != .bf16;
     if (p.tier == .tiered) engine.gpu_prec.auto_exact = engine.gpu_prec.roomy_exact;
-    try out.print("zn: copying weights to GPU {d}...\n", .{spec.ordinal});
+    const shown: c_int = if (spec.mode == .auto and hal.Backend.picked_ordinal >= 0) hal.Backend.picked_ordinal else spec.ordinal;
+    try out.print("zn: copying weights to GPU {d}...\n", .{shown});
     try out.flush();
     engine.startup.mark("plan");
     gpu.cache = openCache(gpa, model);
@@ -183,8 +186,9 @@ test "item 3: gpu_fallback text is printed when the GPU is unavailable" {
     defer model.deinit();
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    // ordinal 999: no such GPU; auto mode falls back to CPU (null) and prints
-    const gpu = setup(gpa, &model, .{ .mode = .auto, .ordinal = 999 }, &aw.writer) catch null;
+    // pin ordinal 999: no such GPU; the fallback text prints (auto would now
+    // pick a real card in the GPU tier, which is not what this tests)
+    const gpu = setup(gpa, &model, .{ .mode = .on, .ordinal = 999 }, &aw.writer) catch null;
     if (gpu) |g| g.deinit();
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), @import("../server/friendly_err.zig").gpu_fallback) != null);
 }

@@ -237,6 +237,39 @@ bool zinc_cuda_dev_info(ZincDevInfo *out) {
     return true;
 }
 
+/* The same for any ordinal: name, compute capability and VRAM, with a
+ * throwaway context on that card (zn doctor + auto-pick, like the hw probe).
+ * The cached context's current device is restored afterwards. */
+bool zinc_cuda_dev_info_at(int ordinal, ZincDevInfo *out) {
+    bind();
+    if (!out || ordinal < 0) return false;
+    if (!G.ready && !zinc_cuda_init(0)) return false;
+    if (ordinal >= G.dev_count) return false;
+    memset(out, 0, sizeof(*out));
+    CUdevice dev = G.devs[ordinal];
+    if (G.cuDeviceGetName) G.cuDeviceGetName(out->name, (int)sizeof(out->name), dev);
+    if (G.cuDeviceGetAttribute) {
+        G.cuDeviceGetAttribute(&out->warp_size, 10, dev);
+        G.cuDeviceGetAttribute(&out->sm_count, 16, dev);
+        G.cuDeviceGetAttribute(&out->cc_major, 75, dev);
+        G.cuDeviceGetAttribute(&out->cc_minor, 76, dev);
+    }
+    out->has_int8_dot = (out->cc_major > 6) || (out->cc_major == 6 && out->cc_minor >= 1);
+    out->has_fp16_mma = (out->cc_major >= 7);
+    int cur = G.cur_dev;
+    CUcontext ctx = G.ctxs[ordinal];
+    bool mine = false;
+    if (!ctx && G.cuCtxCreate) {
+        if (G.cuCtxCreate(&ctx, 0x08 /* CU_CTX_MAP_HOST */, dev) != 0) return false;
+        mine = true;
+    }
+    if (G.cuCtxSetCurrent && G.cuCtxSetCurrent(ctx) == 0) tl_ctx = ctx;
+    zinc_cuda_mem_info(&out->vram_free, &out->vram_total);
+    if (mine && G.cuCtxDestroy) G.cuCtxDestroy(ctx);
+    if (G.ctx && G.cuCtxSetCurrent && G.cuCtxSetCurrent(G.ctxs[cur]) == 0) tl_ctx = G.ctxs[cur];
+    return true;
+}
+
 ZincDevPtr zinc_cuda_buf_alloc(size_t bytes) {
     bind();
     if (!G.ready || !G.cuMemAlloc || bytes == 0) return 0;

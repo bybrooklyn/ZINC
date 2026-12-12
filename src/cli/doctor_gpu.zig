@@ -22,6 +22,18 @@ pub const Probe = extern struct {
     vk_free: u64 = 0,
     vk_total: u64 = 0,
     vk_desc: [640]u8 = @splat(0),
+    vk_count: c_int = 0,
+    vk_devs: [16]VkDev = @splat(.{}),
+
+    pub const VkDev = extern struct {
+        name: [128]u8 = @splat(0),
+        vram_total: u64 = 0,
+        vram_free: u64 = 0,
+        cc_major: c_int = 0,
+        cc_minor: c_int = 0,
+        rank: c_int = 0,
+        usable: bool = false,
+    };
 };
 const magic: u32 = 0x5a475055;
 
@@ -34,6 +46,15 @@ pub fn ask(kind: Kind) Probe {
         .cuda => preflight.probeCuda(&p.cuda, false),
         .vulkan => if (comptime !builtin.os.tag.isDarwin()) {
             const V = @import("../gpu/vulkan.zig").Backend;
+            const n = V.deviceCount();
+            p.vk_count = n;
+            var i: c_int = 0;
+            while (i < n and i < 16) : (i += 1) {
+                const d = V.deviceInfo(i) orelse continue;
+                var e: Probe.VkDev = .{ .vram_total = d.vram_total, .vram_free = d.vram_free, .cc_major = d.cc_major, .cc_minor = d.cc_minor, .rank = d.rank, .usable = d.usable };
+                @memcpy(&e.name, &d.name);
+                p.vk_devs[@intCast(i)] = e;
+            }
             if (!V.init(0)) return p;
             const m = V.memInfo() orelse return p;
             p.vk = true;

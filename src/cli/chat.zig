@@ -106,7 +106,7 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     const saved = wizard.loadDeviceConfig(io, home);
     var o: Opts = .{ .threads = @import("../sys/os.zig").defaultThreads(), .ascii_only = saved.ascii_only };
     if (saved.ctx > 0) o.ctx = saved.ctx;
-    if (saved.cpu_only) o.gpu = .{ .mode = .off } else o.gpu.ordinal = saved.gpu_ordinal;
+    if (saved.cpu_only) o.gpu = .{ .mode = .off } else if (saved.n_ordinals > 0) o.gpu = .{ .mode = .on, .ordinal = saved.gpu_ordinal };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
