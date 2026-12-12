@@ -3844,6 +3844,7 @@ test {
     _ = @import("conv_store.zig");
     _ = @import("conv_io.zig");
     _ = @import("settings_api.zig");
+    _ = @import("mcp_secrets.zig");
     _ = @import("idle_api_test.zig");
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");

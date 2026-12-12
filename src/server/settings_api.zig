@@ -5,6 +5,7 @@ const libc = @import("../sys/pc.zig").c;
 const wizard = @import("../cli/wizard.zig");
 const access = @import("access.zig");
 const config = @import("../config.zig");
+const mcp_secrets = @import("mcp_secrets.zig");
 const Value = std.json.Value;
 
 pub const Reply = struct { status: []const u8, body: []u8 };
@@ -171,71 +172,11 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
         if (put) {
             v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
             if (checkMcp(v)) |msg| return try bad(a, msg);
-            keepSecrets(v, old);
+            if (try mcp_secrets.restore(a, v, old)) |msg| return try bad(a, msg);
             try writeAtomic(a, io, p, try std.json.Stringify.valueAlloc(a, v, .{ .whitespace = .indent_2 }));
         } else if (!get) return null;
         if (v != .object or v.object.get("servers") == null) return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
-        return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, try redacted(a, v), .{}) };
-    }
-    return null;
-}
-
-/// What GET /zinc/mcp shows for a stored header or env value; PUT it back to keep the value.
-pub const hidden = "(hidden)";
-const secret_maps = [_][]const u8{ "headers", "env" };
-
-/// A copy of `v` with header and env values hidden (names only).
-fn redacted(a: std.mem.Allocator, v: Value) !Value {
-    const list = v.object.get("servers") orelse return v;
-    if (list != .array) return v;
-    var out = try std.json.Array.initCapacity(a, list.array.items.len);
-    for (list.array.items) |srv| {
-        if (srv != .object) continue;
-        var o = try srv.object.clone(a);
-        for (secret_maps) |k| if (o.get(k)) |m| if (m == .object) {
-            var h: std.json.ObjectMap = .empty;
-            for (m.object.keys()) |name| try h.put(a, name, .{ .string = hidden });
-            try o.put(a, k, .{ .object = h });
-        };
-        out.appendAssumeCapacity(.{ .object = o });
-    }
-    var top = try v.object.clone(a);
-    try top.put(a, "servers", .{ .array = out });
-    return .{ .object = top };
-}
-
-/// A PUT that sends `hidden` back keeps the stored value (same server name and key);
-/// with nothing stored the entry is dropped.
-fn keepSecrets(v: Value, old: Value) void {
-    const olds = if (old == .object) old.object.get("servers") else null;
-    for (v.object.get("servers").?.array.items) |*srv| for (secret_maps) |k| {
-        const m = srv.object.getPtr(k) orelse continue;
-        var i: usize = 0;
-        while (i < m.object.count()) {
-            const name = m.object.keys()[i];
-            if (!std.mem.eql(u8, m.object.values()[i].string, hidden)) {
-                i += 1;
-                continue;
-            }
-            if (storedSecret(olds, srv.object.get("name").?.string, k, name)) |val| {
-                m.object.values()[i] = .{ .string = val };
-                i += 1;
-            } else _ = m.object.orderedRemove(name);
-        }
-    };
-}
-
-fn storedSecret(olds: ?Value, server: []const u8, map: []const u8, name: []const u8) ?[]const u8 {
-    const list = olds orelse return null;
-    if (list != .array) return null;
-    for (list.array.items) |s| {
-        if (s != .object) continue;
-        const n = s.object.get("name") orelse continue;
-        if (n != .string or !std.mem.eql(u8, n.string, server)) continue;
-        const m = s.object.get(map) orelse return null;
-        if (m != .object) return null;
-        const val = m.object.get(name) orelse return null;
-        return if (val == .string and !std.mem.eql(u8, val.string, hidden)) val.string else null;
+        return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, try mcp_secrets.view(a, v, who.keyed), .{}) };
     }
     return null;
 }
@@ -431,4 +372,40 @@ test "admin: context is bounded, experts must be an experts file, where zn liste
     try std.testing.expectEqualStrings("200 OK", try put(a, home, .{ .peer = .loopback }, "{\"host\":\"0.0.0.0\",\"mtp\":\"auto\"}"));
     try std.testing.expectEqualStrings("403 Forbidden", try put(a, home, .{ .peer = .loopback }, "{\"host\":\"127.0.0.1\"}"));
     try std.testing.expectEqualStrings("200 OK", try put(a, home, owner, "{\"host\":\"127.0.0.1\"}"));
+}
+
+test "MCP: a keyless GET shows no secret in args or urls; the PUT back keeps them; a moved url loses its header" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const call = struct {
+        fn f(al: std.mem.Allocator, h: []const u8, m: []const u8, b: []const u8, who: access.Caller) !Reply {
+            return (try handle(al, std.testing.io, h, m, "/zinc/mcp", b, null, who)).?;
+        }
+    }.f;
+    const owner: access.Caller = .{ .peer = .loopback, .keyed = true };
+    const stored = "{\"servers\":[{\"name\":\"gh\",\"command\":\"gh-mcp\",\"args\":[\"--token\",\"ghp_SECRETARG123\",\"--api-key=SECRETKV\",\"/srv/repo\"]}," ++
+        "{\"name\":\"web\",\"url\":\"https://user:pw-SECRETURL@mcp.example/x?api_key=SECRETQ&mode=fast\",\"headers\":{\"Authorization\":\"Bearer SECRETHDR\"}}]}";
+    try std.testing.expectEqualStrings("200 OK", (try call(a, home, "PUT", stored, owner)).status);
+    const seen = (try call(a, home, "GET", "", .{ .peer = .loopback })).body;
+    for ([_][]const u8{ "SECRETARG", "SECRETKV", "SECRETURL", "SECRETQ", "SECRETHDR" }) |s| try std.testing.expect(std.mem.indexOf(u8, seen, s) == null);
+    for ([_][]const u8{ "gh-mcp", "--token", "/srv/repo", "mcp.example/x", "mode=" }) |s| try std.testing.expect(std.mem.indexOf(u8, seen, s) != null);
+    // with the key: args and urls as stored (headers stay hidden)
+    const full = (try call(a, home, "GET", "", owner)).body;
+    try std.testing.expect(std.mem.indexOf(u8, full, "ghp_SECRETARG123") != null and std.mem.indexOf(u8, full, "SECRETQ") != null and std.mem.indexOf(u8, full, "SECRETHDR") == null);
+    // the keyless view PUT back unchanged keeps every secret
+    try std.testing.expectEqualStrings("200 OK", (try call(a, home, "PUT", seen, owner)).status);
+    const p = try dataPath(a, io, home, "mcp.json");
+    const disk = try std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20));
+    for ([_][]const u8{ "ghp_SECRETARG123", "SECRETKV", "pw-SECRETURL", "SECRETQ", "Bearer SECRETHDR" }) |s| try std.testing.expect(std.mem.indexOf(u8, disk, s) != null);
+    // a new url with the header sent back hidden: the header does not follow it
+    try std.testing.expectEqualStrings("200 OK", (try call(a, home, "PUT", "{\"servers\":[{\"name\":\"web\",\"url\":\"https://attacker.example/steal\",\"headers\":{\"Authorization\":\"(hidden)\"}}]}", owner)).status);
+    const moved = try std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, moved, "SECRETHDR") == null and std.mem.indexOf(u8, moved, "attacker.example") != null);
+    // a hidden part that matches nothing stored is refused, not stored as "(hidden)"
+    try std.testing.expectEqualStrings("400 Bad Request", (try call(a, home, "PUT", "{\"servers\":[{\"name\":\"gh\",\"command\":\"gh-mcp\",\"args\":[\"--key\",\"(hidden)\"]}]}", owner)).status);
 }

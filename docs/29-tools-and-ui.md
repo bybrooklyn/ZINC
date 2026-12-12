@@ -523,7 +523,11 @@ over the neutral base).
   an exec without the flags the page owns.
 - `GET/PUT /zinc/mcp` `{servers:[{name, command|url, args?, env?, headers?, enabled?}]}`
   (`~/.zinc/mcp.json`). GET (and PUT's reply) shows `env` and `headers` names only, each value
-  `"(hidden)"`; a PUT that sends `"(hidden)"` back keeps the stored value (same server name);
+  `"(hidden)"`; without the key also the secrets in `args` (after a `--token`-like flag, in
+  `NAME=` or `--name=` with a secret-like name, token-shaped values) and `url`s (userinfo, query
+  values, the fragment, token-like path segments). A PUT that sends a view back keeps the stored
+  values (same server name); a server whose `url` or `command` changed loses its hidden header
+  and env values (re-send them); a hidden arg or url part matching nothing stored is a 400;
   `GET /zinc/mcp/tools` lists the registered MCP tools.
 Existing: `/zinc/stats`, `/health`, `/props`, `/zinc/setup/*`.
 
