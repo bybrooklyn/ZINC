@@ -157,4 +157,5 @@ test {
     _ = @import("cli/startup_ui.zig");
     _ = @import("server/reqlog.zig");
     _ = @import("cli/quant_gptq.zig"); // reached from root only through quant.zig's run
+    _ = @import("cli/conv_setup.zig"); // variant's tests
 }
