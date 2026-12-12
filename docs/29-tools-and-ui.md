@@ -6,11 +6,11 @@ parallel against this file; change it only together.
 
 ## Access
 - Allowed without a key: loopback, admin included. Tailscale addresses (100.64.0.0/10,
-  fd7a:115c:a1e4::/48) chat without a key and need it for the rest (owner decision 2026-12-11):
+  fd7a:115c:a1e0::/48) chat without a key and need it for the rest (owner decision 2026-12-11):
   keyless they get the /v1 chat routes (`/v1/chat/completions`, `/v1/messages`,
-  `/v1/responses`), `/v1/models`, `/health` and GET/HEAD of the UI's files (the page then asks
-  for the key); settings, admin, MCP, files, conversations, the system prompt, setup, `/props`
-  and approvals need it. On /v1 Zinc's own tools (`"zinc_tools": true`, `X-Zinc-Tools`) and
+  `/v1/responses`), `/v1/models`, `/health`, `/props` (the web UI chats; it shows them only the
+  model folder's name) and GET/HEAD of the UI's files; settings, admin, MCP, files,
+  conversations, the system prompt, setup and approvals need it. On /v1 Zinc's own tools (`"zinc_tools": true`, `X-Zinc-Tools`) and
   harness mode (`X-Zinc-Mode: harness`) need it from them too; a web_search/web_fetch
   server-tool entry does not. Every other peer needs the API key (Bearer or `x-api-key`): 401
   without it, 403 when no key is set (`no_api_key` for a Tailscale peer). Decided by the

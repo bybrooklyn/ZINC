@@ -1242,14 +1242,14 @@ fn hasVision(cfg: ServerConfig) bool {
     return cfg.vision != null or cfg.vision_lazy != null;
 }
 
-fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
+fn props(alloc: std.mem.Allocator, cfg: ServerConfig, full_path: bool) !Response {
     const ready = hasModel(cfg) and cfg.tokenizer != null;
     // report the sampling a request that sends none would get: default_sample over
     // the thinking-on, no-tools mode defaults (generation_config already folded in)
     const real = sampler.effective(cfg.default_sample, true, false);
     return jsonResponse(alloc, .{
         .role = "model",
-        .model_path = cfg.model_path orelse "",
+        .model_path = if (full_path) cfg.model_path orelse "" else std.fs.path.basename(cfg.model_path orelse ""),
         .commit = @import("build_info").commit, // zn eval keys its history on these two
         .grammar = cfg.grammar,
         .total_slots = if (cfg.slots) |sl| sl.sessions.len else @as(usize, @intFromBool(cfg.loaded_model != null)),
@@ -1514,8 +1514,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     const req_line = req[0..line_end];
 
     if (try idleRoute(alloc, cfg, req_line)) |r| return r;
-    if (try zincRoutes(alloc, cfg, req, access.caller(cfg.api_key, peerOf(cfg, fd), req))) |r| return r;
-    if (getRoute(req_line, "/props")) return props(alloc, cfg);
+    const who = access.caller(cfg.api_key, peerOf(cfg, fd), req);
+    if (try zincRoutes(alloc, cfg, req, who)) |r| return r;
+    // a keyless remote caller (a tailnet browser) gets the model folder's name, not the host path
+    if (getRoute(req_line, "/props")) return props(alloc, cfg, who.peer == .loopback or who.keyed);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
     if (getRoute(req_line, "/zinc/stats")) return .{ .status = "200 OK", .content_type = "application/json", .body = try zstats.json(alloc, engineStats(cfg)) };
     if (getRoute(req_line, "/zinc/setup/status")) return .{ .status = "200 OK", .content_type = "application/json", .body = try setup_web.status(alloc, hasModel(cfg)) };

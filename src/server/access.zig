@@ -21,7 +21,7 @@ pub fn classify6(a: [16]u8) Peer {
     const lo: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     if (std.mem.eql(u8, &a, &lo)) return .loopback;
     if (std.mem.eql(u8, a[0..12], &[12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) return classify4(a[12..16].*);
-    if (std.mem.eql(u8, a[0..6], &[6]u8{ 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe4 })) return .tailscale; // fd7a:115c:a1e4::/48
+    if (std.mem.eql(u8, a[0..6], &[6]u8{ 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0 })) return .tailscale; // fd7a:115c:a1e0::/48
     return .other;
 }
 
@@ -109,10 +109,16 @@ pub const api_roots = std.StaticStringMap(void).initComptime(.{
     .{"health"}, .{"props"}, .{"slots"}, .{"tokenize"}, .{"v1"}, .{"tools"}, .{"cors-proxy"}, .{"zinc"},
 });
 
+test "tailnet: /props is keyless (the web UI chats), admin still needs the key" {
+    const host = " HTTP/1.1\r\nHost: 100.64.0.9:8080\r\n\r\n";
+    try std.testing.expect(tailnetFree("GET /props" ++ host));
+    try std.testing.expect(!tailnetFree("GET /zinc/admin" ++ host));
+}
+
 /// What a Tailscale peer may do without the key (owner, 2026-12-11): chat. The /v1 chat
-/// routes, /v1/models, /health, and GET/HEAD of the UI's files (they hold no data, and the
-/// page asks for the key). Settings, admin, MCP, files, conversations, the system prompt,
-/// setup, /props and the rest need it.
+/// routes, /v1/models, /health, /props (so the web UI can chat; it shows only the model
+/// folder's name to them) and GET/HEAD of the UI's files. Settings, admin, MCP, files,
+/// conversations, the system prompt, setup and the rest need it.
 pub fn tailnetFree(req: []const u8) bool {
     const r = route(req) orelse return false;
     const get = std.mem.eql(u8, r.method, "GET");
@@ -120,7 +126,8 @@ pub fn tailnetFree(req: []const u8) bool {
         for ([_][]const u8{ "/v1/chat/completions", "/v1/messages", "/v1/responses" }) |p| if (std.mem.eql(u8, r.path, p)) return true;
         return false;
     }
-    if (get and (std.mem.eql(u8, r.path, "/health") or std.mem.eql(u8, r.path, "/v1/models") or std.mem.startsWith(u8, r.path, "/v1/models/"))) return true;
+    // /props: the web UI needs it to chat (owner 12-11: a tailnet browser chats without the key too)
+    if (get and (std.mem.eql(u8, r.path, "/health") or std.mem.eql(u8, r.path, "/props") or std.mem.eql(u8, r.path, "/v1/models") or std.mem.startsWith(u8, r.path, "/v1/models/"))) return true;
     if (!get and !std.mem.eql(u8, r.method, "HEAD")) return false;
     if (!std.mem.startsWith(u8, r.path, "/")) return false;
     return !api_roots.has(std.mem.sliceTo(std.mem.trimStart(u8, r.path, "/"), '/'));
@@ -404,9 +411,9 @@ test "peers: loopback, Tailscale v4 and v6, others" {
     var v6: [16]u8 = @splat(0);
     v6[15] = 1;
     try std.testing.expectEqual(Peer.loopback, classify6(v6));
-    v6 = .{ 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+    v6 = .{ 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 }; // fd7a:115c:a1e0::/48 (tailscale ip -6)
     try std.testing.expectEqual(Peer.tailscale, classify6(v6));
-    v6[5] = 0xe5;
+    v6[5] = 0xe4; // the old, wrong prefix is not tailnet
     try std.testing.expectEqual(Peer.other, classify6(v6));
     v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 100, 100, 1, 2 };
     try std.testing.expectEqual(Peer.tailscale, classify6(v6));
@@ -452,13 +459,12 @@ test "a Tailscale peer without the key may chat, nothing else (owner, 2026-12-11
     };
     inline for (free) |r| try std.testing.expectEqual(Verdict.ok, check("k", .tailscale, r ++ host));
     const keyed = [_][]const u8{
-        "GET /zinc/admin",                   "PUT /zinc/admin",                      "GET /zinc/settings",           "PUT /zinc/settings",
-        "GET /zinc/mcp",                     "GET /zinc/mcp/tools",                  "GET /zinc/conversations",      "POST /zinc/conversations",
-        "GET /zinc/conversations/c1/stream", "POST /zinc/conversations/c1/messages", "POST /zinc/files",             "GET /zinc/files/abc",
-        "GET /zinc/system-prompt",           "POST /zinc/setup/start",               "GET /zinc/setup/status",       "POST /zinc/tools/approve",
-        "GET /props",                        "GET /slots",                           "POST /tokenize",               "POST /zinc/pause",
-        "GET /v1/model/placement",           "GET //zinc/admin",                     "OPTIONS /v1/chat/completions", "GET http://box/zinc/admin",
-        "POST /v1/chat/completions/x",
+        "GET /zinc/admin",                   "PUT /zinc/admin",                      "GET /zinc/settings",        "PUT /zinc/settings",
+        "GET /zinc/mcp",                     "GET /zinc/mcp/tools",                  "GET /zinc/conversations",   "POST /zinc/conversations",
+        "GET /zinc/conversations/c1/stream", "POST /zinc/conversations/c1/messages", "POST /zinc/files",          "GET /zinc/files/abc",
+        "GET /zinc/system-prompt",           "POST /zinc/setup/start",               "GET /zinc/setup/status",    "POST /zinc/tools/approve",
+        "GET /slots",                        "POST /tokenize",                       "POST /zinc/pause",          "GET /v1/model/placement",
+        "GET //zinc/admin",                  "OPTIONS /v1/chat/completions",         "GET http://box/zinc/admin", "POST /v1/chat/completions/x",
     };
     inline for (keyed) |r| {
         try std.testing.expectEqual(Verdict.unauthorized, check("k", .tailscale, r ++ host));
