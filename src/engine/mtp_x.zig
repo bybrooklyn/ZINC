@@ -73,7 +73,7 @@ pub fn take(gpa: std.mem.Allocator, d: *Dev, bp: bpx.Layer, c: *const Config) !v
     o.res_layers = 1;
     const x = (try xcache.XCache.init(gpa, d.gpu, 1, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, o)) orelse return error.Unsupported;
     errdefer x.deinit();
-    try x.makeResident(0, bp);
+    try x.makeResident(0, bp, .mtp); // the plan's mtp row has them (placement.mtp_bytes)
     d.xc = x;
 }
 
@@ -227,6 +227,10 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     if (h.dev == null) return error.SkipZigTest;
     // no plan here counts as planned (mtp_x.planned): taken at load, not by Hold
     try std.testing.expect(h.x_planned and h.expertsHeld());
+    // the ledger has the head's resident experts as mtp (the plan's row), not as experts
+    const tag = @import("../gpu/hal.zig").ledger.of(h.dev.?.xc.?.res[0]).?;
+    try std.testing.expectEqual(@import("../mem/mem.zig").Vram.mtp, tag.acct);
+    try std.testing.expectEqual(gpuBytes(&cfg), tag.bytes);
     const t: u32 = 7;
     const on = try a.dupe(f32, try h.draftLogits(hid, t, 0));
     try std.testing.expectEqual(0, h.state.step_prof.moe); // no CPU experts

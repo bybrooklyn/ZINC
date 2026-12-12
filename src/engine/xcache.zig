@@ -13,6 +13,7 @@ const xrot = @import("xrot.zig");
 const xslots = @import("xslots.zig");
 const xshares = @import("xshares.zig");
 const xslab = @import("xslab.zig");
+const mem = @import("../mem/mem.zig");
 
 const Ptr = hal.DevPtr;
 pub const max_hits = 8;
@@ -213,12 +214,13 @@ pub const XCache = struct {
     }
 
     /// Every expert of layer li in VRAM, indexed by expert: no lookups, fills or CPU work.
-    pub fn makeResident(x: *XCache, li: usize, bp: bpx.Layer) !void {
+    /// acct: the ledger's account (the MTP head's experts are `mtp`, as the plan has them).
+    pub fn makeResident(x: *XCache, li: usize, bp: bpx.Layer, acct: mem.Vram) !void {
         if (x.res.len == 0) {
             x.res = try x.gpa.alloc(Ptr, x.layers);
             @memset(x.res, 0);
         }
-        const p = try hal.Backend.allocFor(.experts, x.experts * x.slot_bytes);
+        const p = try hal.Backend.allocFor(acct, x.experts * x.slot_bytes);
         errdefer hal.Backend.free(p);
         for (0..x.experts) |e| {
             try x.fillAt(p + e * x.slot_bytes, &bp.gu[e], &bp.dn[e], x.rowbuf[0..x.slot_bytes]);

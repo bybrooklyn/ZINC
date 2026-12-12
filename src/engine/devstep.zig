@@ -1363,7 +1363,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     }
     for (model.layers[0..nres], 0..) |*l, li| {
         if (!bpx.cacheable(l.moe.bp.?)) continue; // the cache takes up to 4-bit formats
-        x.makeResident(li, l.moe.bp.?) catch |e| {
+        x.makeResident(li, l.moe.bp.?, .experts) catch |e| {
             std.debug.print("expert cache: layer {d} not resident ({s})\n", .{ li, @errorName(e) });
             break;
         };
