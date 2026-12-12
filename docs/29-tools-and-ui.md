@@ -222,7 +222,9 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   always asks (the gate). The guard prompt tells the model its tools are authorized.
 - Injection gate (ENFORCE, `loop.gateReason`/`Outcome.tainted`): once a turn has
   read untrusted content (tool output flagged `untrusted` — web_search/fetch/file
-  reads/MCP results —, `Request.tainted` from stored history or pasted pages, or
+  reads/MCP results —, `Request.tainted` from stored history or pasted pages,
+  a conversation turn whose messages carry any attachment (attached documents
+  and code are inlined into the prompt), or
   the repo's AGENTS.md/CLAUDE.md in the prompt, not the user's own
   ~/.config/zinc/AGENTS.md or ~/.claude/CLAUDE.md: a local `zn chat -p`
   knows; against a server, zn chat says so with `"zinc_project_instructions":true`

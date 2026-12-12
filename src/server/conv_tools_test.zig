@@ -9,6 +9,7 @@ const cs = @import("conv_store.zig");
 const engine = @import("../engine/model.zig");
 const fixture = @import("../tok/grammar_fixture.zig");
 const tools = @import("../tools/tools.zig");
+const conv_tools = @import("conv_tools.zig");
 
 const Web = struct {
     fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, args: std.json.ObjectMap) anyerror!tools.tool.Result {
@@ -356,4 +357,66 @@ test "conversation tools turn: Stop while the reply is written (scheduler) ends 
     try testing.expect(st.get("stopped").?.bool);
     try testing.expect(st.get("predicted_n").?.integer < 1000); // ended at a token, not at max_tokens
     try testing.expect(m.get("ids") != null); // the next turn keeps the prefix
+}
+
+test "anyAttachments: any user message with a non-empty attachments array" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mk = struct {
+        fn v(al: std.mem.Allocator, json: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, al, json, .{});
+        }
+    };
+    const none = try mk.v(a, "[{\"role\":\"user\",\"content\":\"hi\"}]");
+    try testing.expect(!conv_tools.anyAttachments(none.array.items));
+    const empty = try mk.v(a, "[{\"role\":\"user\",\"content\":\"hi\",\"attachments\":[]}]");
+    try testing.expect(!conv_tools.anyAttachments(empty.array.items));
+    const one = try mk.v(a, "[{\"role\":\"user\",\"content\":\"hi\",\"attachments\":[{\"id\":\"abc\"}]}]");
+    try testing.expect(conv_tools.anyAttachments(one.array.items));
+    const later = try mk.v(a, "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"see\",\"attachments\":[\"0000000000000001\"]}]");
+    try testing.expect(conv_tools.anyAttachments(later.array.items));
+    const asst_only = try mk.v(a, "[{\"role\":\"assistant\",\"content\":\"ok\",\"attachments\":[{\"id\":\"abc\"}]}]");
+    try testing.expect(!conv_tools.anyAttachments(asst_only.array.items));
+    try testing.expect(!conv_tools.anyAttachments(&.{}));
+}
+
+test "conversation turns: an attachment starts the turn tainted" {
+    const gpa = testing.allocator;
+    try http.ignoreSigpipe(null);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tok = try fixture.tokenizer(gpa);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 8192;
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .max_steps = 2 };
+    defer rt.reg.deinit();
+    // a trusted tool only: nothing but the attachment can taint these turns
+    try rt.reg.add(.{ .name = "calc", .description = "Add", .schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"x\"]}", .verb = "Adding", .subject = "x", .call = Calc.call });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var store: cs.Store = .{ .io = testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .read_timeout_ms = 5000, .conv_store = &store, .home = home, .tools = &rt };
+    for ([_]bool{ false, true }) |flag| {
+        const id = try store.create(a, "t");
+        const path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{id});
+        const atts = if (flag) ",\"attachments\":[{\"id\":\"0000000000000001\"}]" else "";
+        const body = try std.fmt.allocPrint(a, "{{\"content\":\"hi\"{s},\"settings\":{{\"thinking\":\"off\",\"seed\":3,\"max_tokens\":8,\"tool_choice\":\"none\"}}}}", .{atts});
+        const r = try post(a, cfg, path, body);
+        try testing.expect(std.mem.endsWith(u8, r, "data: [DONE]\n\n"));
+        var c = try store.load(gpa, id);
+        defer c.deinit();
+        const reply = c.msgs.items[1].object;
+        const tainted = if (reply.get("tainted")) |v| v.bool else false;
+        try testing.expectEqual(flag, tainted);
+    }
 }

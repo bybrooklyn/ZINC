@@ -160,6 +160,16 @@ pub fn taintedHistory(msgs: []const Value) bool {
     return false;
 }
 
+/// Whether any user message carries a non-empty `attachments` array.
+pub fn anyAttachments(msgs: []const Value) bool {
+    for (msgs) |m| {
+        if (m != .object) continue;
+        if (!std.mem.eql(u8, cs.str(m.object, "role") orelse "", "user")) continue;
+        if (m.object.get("attachments")) |v| if (v == .array and v.array.items.len > 0) return true;
+    }
+    return false;
+}
+
 /// The last user message's attachment ids.
 pub fn lastAttachments(a: std.mem.Allocator, msgs: []const Value) ![]const []const u8 {
     var i = msgs.len;

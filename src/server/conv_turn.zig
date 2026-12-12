@@ -617,7 +617,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         return;
     }
     const vw = try compact.view(a, conv.msgs.items, conv.compactions.items);
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, vw, s, id), .msgs = vw, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items) or s.project_instructions, .sink = &sink, .stop = &b.stop, .answer_now = &b.answer_now, .progress = Progress.f, .progress_ctx = &progress };
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, vw, s, id), .msgs = vw, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items) or s.project_instructions or conv_tools.anyAttachments(conv.msgs.items), .sink = &sink, .stop = &b.stop, .answer_now = &b.answer_now, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written
