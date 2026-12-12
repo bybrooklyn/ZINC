@@ -2305,6 +2305,8 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });
     if (extra != null) try out.print("zn serve: and on http://{d}.{d}.{d}.{d}:{d} (Tailscale)\n", .{ cfg.extra_host.?[0], cfg.extra_host.?[1], cfg.extra_host.?[2], cfg.extra_host.?[3], cfg.port });
+    // the memory ledger once at ready: who holds what (/zinc/stats has it live)
+    zstats.readyTable(if (engine.placement.current) |p| engine.placement.planned(p) else .{}, out) catch {};
     try out.flush();
 
     // Ctrl+C wakes the poll through the self-pipe (sys/shutdown.zig)

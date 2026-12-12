@@ -275,6 +275,20 @@ fn ledgerTotals(vram: anytype) ledger.Totals {
     return .{ .vram = if (vram) |v| .{ .total = v.total, .free = v.free } else null, .rss_anon = pa.rss_anon, .swap = pa.swap, .proc_vram = if (vram != null) nvml.procVram() else null };
 }
 
+/// zn serve's table once at ready: the accounts holding or planning some bytes, then the
+/// pools (one block; no "zn:" prefix, so the startup log passes it on as it is).
+pub fn readyTable(planned: ledger.Planned, out: *std.Io.Writer) !void {
+    var buf: [ledger.max_rows]ledger.Row = undefined;
+    const tot = ledgerTotals(hal.Backend.memInfo());
+    var keep: [ledger.max_rows]ledger.Row = undefined;
+    var n: usize = 0;
+    for (ledger.rows(&buf, planned, tot)) |r| if ((r.held orelse 0) > 0 or (r.plan orelse 0) > 0) {
+        keep[n] = r;
+        n += 1;
+    };
+    try ledger.table(keep[0..n], tot, out);
+}
+
 const CacheOut = struct { hits: u64, lookups: u64, fills: u64, hit_rate: ?f64, uses: u64, served: u64, served_rate: ?f64 };
 
 test "parse /proc/stat and meminfo fields" {
@@ -288,6 +302,28 @@ test "parse /proc/stat and meminfo fields" {
     try std.testing.expectEqual(@as(?u64, 0), field(mem, "HugePages_Total"));
     try std.testing.expectEqual(@as(?u64, 8192), field(mem, "VmRSS"));
     try std.testing.expectEqual(@as(?u64, null), field(mem, "Mem"));
+}
+
+test "ledger: the table at ready is one block of the accounts holding or planning something" {
+    const a = std.testing.allocator;
+    const req = ledger.ram.getPtr(.requests);
+    req.take(5 << 20);
+    defer req.give(5 << 20);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    try readyTable(.{ .trunk = 2 << 30, .ple = 0 }, &aw.writer);
+    const t = aw.written();
+    try std.testing.expect(std.mem.startsWith(u8, t, "pool  account   held      plan      note\n"));
+    try std.testing.expect(std.mem.indexOf(u8, t, "\nvram  trunk     ") != null); // planned, even with nothing held
+    try std.testing.expect(std.mem.indexOf(u8, t, "\nram   requests  ") != null); // held
+    var lines = std.mem.splitScalar(u8, t, '\n');
+    _ = lines.next(); // the header
+    while (lines.next()) |l| { // no account with nothing held and nothing planned (ple: 0)
+        if (l.len < 36 or std.mem.indexOf(u8, l, "total ") != null or std.mem.indexOf(u8, l, "RssAnon ") != null) continue;
+        const plan = std.mem.trim(u8, l[26..36], " ");
+        try std.testing.expect(!(std.mem.eql(u8, std.mem.trim(u8, l[16..26], " "), "0B") and (std.mem.eql(u8, plan, "-") or std.mem.eql(u8, plan, "0B"))));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, t, "zn:") == null); // the startup log passes it on
 }
 
 fn num(v: std.json.Value) f64 {
