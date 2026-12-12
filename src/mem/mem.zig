@@ -301,5 +301,6 @@ test "status fields in bytes" {
 }
 
 test {
+    _ = @import("mem_ram_test.zig");
     _ = @import("mem_gpu_test.zig");
 }

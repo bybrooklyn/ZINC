@@ -2,6 +2,7 @@
 //! prompt (an agent's next turn) skips the shared part. Recurrent state is copied; the KV
 //! and index key pages are shared (kv/pages.zig: a fork of the page tables).
 const std = @import("std");
+const mem = @import("../mem/mem.zig");
 const State = @import("state.zig").State;
 const KvCodec = @import("state.zig").KvCodec;
 const Rows = @import("../kv/pages.zig").Rows;
@@ -20,6 +21,7 @@ const LayerSnap = struct {
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
+    ledgered: usize = 0, // the arena's bytes in the ledger's `states` (mem.zig)
     pos: usize = 0,
     spans_len: usize = 0, // images so far (they only grow)
     codec: KvCodec = .bf16, // the state's at save (kv_room may switch it later)
@@ -60,11 +62,14 @@ pub const Snapshot = struct {
                 std.mem.sliceAsBytes(l.tail).len + std.mem.sliceAsBytes(l.ple_hist).len +
                 std.mem.sliceAsBytes(l.ple_ring).len;
         }
-        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes, .gdn = gdn };
+        const held = arena.queryCapacity();
+        mem.ram.getPtr(.states).take(held);
+        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes, .gdn = gdn, .ledgered = held };
     }
 
     pub fn deinit(self: *Snapshot) void {
         for (self.layers) |*l| if (l.kv) |*kv| for (kv) |*r| r.deinit(self.gpa);
+        mem.ram.getPtr(.states).give(self.ledgered);
         self.arena.deinit();
         self.* = undefined;
     }

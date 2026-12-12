@@ -1,4 +1,5 @@
 const std = @import("std");
+const mem = @import("../mem/mem.zig");
 const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const gdn = @import("gdn.zig");
@@ -97,6 +98,7 @@ pub const State = struct {
     decode_profile: ?*DecodeProfile = null,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
+    ledgered: usize = 0, // the arena's bytes in the ledger's `states` (mem.zig)
     pos: usize = 0,
     /// Images in the sequence so far, in order (M-RoPE: their tokens get 2D positions and the
     /// rope position stops being the sequence index).
@@ -303,6 +305,8 @@ pub const State = struct {
             .ple_b = try zeroed(a, H4),
         };
         self.arena = arena; // after the last allocation, or the copy misses arena nodes
+        self.ledgered = arena.queryCapacity();
+        mem.ram.getPtr(.states).take(self.ledgered);
         return self;
     }
 
@@ -313,6 +317,7 @@ pub const State = struct {
         self.idx_scores.deinit(self.allocator);
         self.spans.deinit(self.allocator);
         self.img_emb.deinit(self.allocator);
+        mem.ram.getPtr(.states).give(self.ledgered);
         self.arena.deinit();
         self.* = undefined;
     }

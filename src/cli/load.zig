@@ -266,6 +266,21 @@ fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const 
 pub var experts_mode: []const u8 = "none";
 pub var experts_bytes: []const u8 = &.{};
 
+/// The ledger's `experts` row (mem.zig): the RAM tier's resident part (a whole copy has
+/// tiers too), what a copy without them has moved, or locked file pages (not anonymous).
+fn expertsHeld() @import("../mem/mem.zig").Held {
+    const w = engine.warm;
+    const copying = w.busy(); // (a background copy: done_bytes have moved so far)
+    const moved = w.done_bytes.load(.acquire);
+    if (engine.xtier.current) |t| {
+        const r = t.resident.load(.acquire);
+        return .{ .bytes = if (copying) @min(r, moved) else r, .note = "RAM tier" };
+    }
+    if (std.mem.eql(u8, experts_mode, "ram")) return .{ .bytes = if (copying) moved else experts_bytes.len, .note = "copied" };
+    if (std.mem.eql(u8, experts_mode, "locked")) return .{ .bytes = experts_bytes.len, .anon = false, .note = "locked file pages" };
+    return .{ .bytes = 0, .anon = false, .note = "file-mapped: the page cache" };
+}
+
 /// serve and chat set it: the experts copy into RAM (or fault in under their lock) after
 /// startup, in the background (engine/warm.zig); until then they are read from the file.
 /// ZINC_WARM=0 copies them before serving, as other commands do.
@@ -298,6 +313,7 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
     experts_mode = if (locked) "locked" else if (floored) "cgroup" else if (later or bytes.ptr != mapped.ptr) "ram" else "mapped";
     engine.warm.fully_resident = !std.mem.eql(u8, experts_mode, "mapped");
     experts_bytes = bytes;
+    @import("../mem/mem.zig").probe.set(.experts, expertsHeld);
     try out.print("zn: experts residency: {s}\n", .{experts_mode});
     if (std.mem.eql(u8, experts_mode, "mapped")) try out.print("\n{s}\n\n", .{engine.placement.not_resident});
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
