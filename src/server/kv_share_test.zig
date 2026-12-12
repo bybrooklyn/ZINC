@@ -329,3 +329,62 @@ test "kv share: a waiting request ends when its client leaves, or past the wait 
         try testing.expectEqual(@as(u64, @intFromBool(!leaves)), s.mem_timeouts);
     }
 }
+
+// A request held behind one that has waited for memory past 2 s gets keep-alives too: a
+// client that left is noticed while it is held, not only once it is admitted.
+test "kv share: a request held behind a long waiter gets keep-alives, and ends when its client leaves (review-b12)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const env = Env.set(&rig.model, 100);
+    defer env.restore();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .mem_ping_ms = 0 });
+    defer s.destroy();
+    try s.start();
+    var pm: [50]u32 = undefined;
+    var pl: [40]u32 = undefined;
+    var pc: [10]u32 = undefined;
+    // a runs (58 reserved), b waits (48 > 42 left), c would fit (18) but is held behind b
+    var cs = [_]Client{ greedy(ids(&pm, 4), 40), greedy(ids(&pl, 6), 8), greedy(ids(&pc, 7), 8) };
+    cs[2].fail_ping = true;
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    var ts: [3]std.Thread = undefined;
+    s.hold.store(true, .release);
+    s.pause();
+    s.unpause();
+    const step = struct {
+        fn f(x: *Scheduler) void {
+            x.pause();
+            _ = x.tick();
+            x.unpause();
+        }
+    }.f;
+    ts[0] = try std.Thread.spawn(.{}, Client.run, .{ &cs[0], s, &rig.model });
+    while (s.waiting() != 1) std.Thread.yield() catch {};
+    for (0..100_000) |_| { // a decodes a few tokens alone
+        s.pause();
+        _ = s.tick();
+        const made = if (s.active.items.len > 0) s.active.items[0].produced else 0;
+        s.unpause();
+        if (made >= 3) break;
+    } else return error.Timeout;
+    ts[1] = try std.Thread.spawn(.{}, Client.run, .{ &cs[1], s, &rig.model });
+    while (s.waiting() != 1) std.Thread.yield() catch {};
+    step(s); // b waits for memory
+    try testing.expectEqual(@as(u64, 1), s.mem_waits);
+    std.Io.sleep(testing.io, .fromMilliseconds(2200), .awake) catch {};
+    ts[2] = try std.Thread.spawn(.{}, Client.run, .{ &cs[2], s, &rig.model });
+    while (s.waiting() != 2) std.Thread.yield() catch {};
+    step(s); // b has waited past 2 s: c is held behind it
+    std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+    step(s);
+    const held = s.waiting();
+    s.hold.store(false, .release);
+    for (ts) |t| t.join();
+    try testing.expectEqual(@as(usize, 1), held);
+    try testing.expectEqual(@as(?anyerror, error.SocketWriteFailed), cs[2].err);
+    try expectAlone(&rig, cs[0..2]);
+}

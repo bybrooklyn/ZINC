@@ -422,7 +422,13 @@ pub const Scheduler = struct {
                 },
                 .retry => {},
             };
-            if (behind and !t.grow_mode) {
+            if (behind and !t.grow_mode) { // held behind one waiting for memory: it waits too
+                const at = now(s.io);
+                if (t.mem_since == 0) { // keep-alives, and --queue-timeout bounds it
+                    t.mem_since = at;
+                    s.mem_waits += 1;
+                }
+                s.memPing(t, at);
                 list.items[n] = t;
                 n += 1;
                 continue;
@@ -487,14 +493,19 @@ pub const Scheduler = struct {
     fn memHold(s: *Scheduler, t: *Ticket) enum { keep, retry, give_up } {
         const at = now(s.io);
         if (at -| t.mem_since > s.opts.mem_wait_ms *| std.time.ns_per_ms) return .give_up;
-        if (at -| t.mem_ping >= s.opts.mem_ping_ms *| std.time.ns_per_ms) {
-            t.mem_ping = at;
-            t.take();
-            t.pings += 1;
-            t.lock.unlock();
-        }
+        s.memPing(t, at);
         if (t.mem_epoch != s.ended or at -| t.mem_tried >= std.time.ns_per_s) return .retry;
         return .keep;
+    }
+
+    /// A keep-alive for t's client every mem_ping_ms while it waits or is paused for memory
+    /// (a client that left ends it: lane.run's hook fails and sets cancel).
+    fn memPing(s: *Scheduler, t: *Ticket, at: u64) void {
+        if (at -| t.mem_ping < s.opts.mem_ping_ms *| std.time.ns_per_ms) return;
+        t.mem_ping = at;
+        t.take();
+        t.pings += 1;
+        t.lock.unlock();
     }
 
     /// Waiting for memory past two seconds: later requests queue behind it (no starving).
@@ -814,12 +825,7 @@ pub const Scheduler = struct {
     fn resumeOne(s: *Scheduler, t: *Ticket) bool {
         if (!t.mem_paused or t.cancel.load(.acquire)) return false; // tick finishes a cancelled one
         const at = now(s.io);
-        if (at -| t.mem_ping >= s.opts.mem_ping_ms *| std.time.ns_per_ms) {
-            t.mem_ping = at;
-            t.take();
-            t.pings += 1;
-            t.lock.unlock();
-        }
+        s.memPing(t, at);
         if (t.mem_epoch == s.ended and at -| t.mem_tried < std.time.ns_per_s) return false;
         t.mem_epoch = s.ended;
         t.mem_tried = at;

@@ -70,7 +70,7 @@ pub const Client = struct {
         try c.got.append(testing.allocator, id);
     }
 
-    fn run(c: *Client, s: *Scheduler, m: *const engine.Model) void {
+    pub fn run(c: *Client, s: *Scheduler, m: *const engine.Model) void {
         var f = Session.front(testing.allocator, m, s.runner(), 4096);
         f.prng = .init(c.seed);
         f.images = c.images;
