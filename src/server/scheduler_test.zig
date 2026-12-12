@@ -1381,7 +1381,7 @@ test "scheduler: VRAM pressure at admission runs 4 streams on the host path, no 
         try testing.expect(s.max_batch >= 2);
     }
 
-    // pressure at admission: planBytes says no room, so no slot is attached; the
+    // pressure at admission: no room for a slot, so none is attached; the
     // decode tick must run those streams on the host path, not the device path
     // (the branch bug: NotAttached from batch_dev.makeResident / batch_round.run)
     const saved = hal.refuse_above;
@@ -1389,7 +1389,7 @@ test "scheduler: VRAM pressure at admission runs 4 streams on the host path, no 
     hal.refuse_above = 1; // every device allocation refused
     const saved_free = hal.fake_free;
     defer hal.fake_free = saved_free;
-    hal.fake_free = 0; // planning sees no VRAM: planBytes decides nothing fits
+    hal.fake_free = 0; // planning sees no VRAM: nothing fits
     {
         var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
         defer slots.deinit();

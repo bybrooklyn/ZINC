@@ -359,7 +359,7 @@ pub fn oomHook(bytes: usize) bool {
     const h = a.x.heldBytes() + a.stageBytes();
     if (h == 0) return false;
     a.st.oom += 1;
-    a.budget.store(h -| (bytes + 64 * MiB), .release);
+    a.budget.store(h -| (bytes +| 64 * MiB), .release);
     a.refused.store(true, .release);
     B.syncStream(a.x.gpu.stream) catch return false;
     _ = a.work(false);

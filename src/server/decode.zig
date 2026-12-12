@@ -320,18 +320,14 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             // a round-start snapshot: the host retry rewinds here if the GPU fails mid-pass
             saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
         }
-        // plan before allocating: round buffers and saves count against free VRAM.
+        // plan before allocating: the round's new buffers count against free VRAM.
         // (Only a planning gate: when short, shrink the cache/mirrors first and
         // still run the round on the device; the host path for a slotted stream
-        // would interleave two recurrent states.)
-        var need: u64 = 0;
-        for (group[0..k]) |t| {
-            const st = &s.sessionOf(t.slot).st;
-            need += b.planBytes(m, o);
-            if (!b.slotted(st)) break;
-        }
-        if (need > b.d.gpu.freeVram()) {
-            if (@import("../gpu/hal.zig").oom_hook) |h| _ = h(@intCast(need - b.d.gpu.freeVram()));
+        // would interleave two recurrent states.) What the streams hold is not asked
+        // for again: every stream's whole footprint + 256 MiB emptied the cache (D5).
+        const need = b.growBytes(m, o);
+        if (need > 0 and need +| b.margin > b.d.gpu.freeVram()) {
+            b.reclaim(need);
             for (group[0..k]) |t| if (b.find(&s.sessionOf(t.slot).st)) |slot| if (slot.ad) |a| a.dropMirror();
         }
         b.round(m, items[0..k], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null) catch |e| {
