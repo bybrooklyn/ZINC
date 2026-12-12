@@ -97,6 +97,7 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
     while (true) : (tries += 1) {
         const f0 = free();
         const l0 = snap();
+        const un0 = mem.vram.getPtrConst(.untagged).taken.load(.monotonic);
         var s = try Setup.make(gpa, gpu, &m);
         const f1 = free();
         const l1 = snap();
@@ -111,6 +112,9 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
         try testing.expect(per < 16);
         s.drop();
         const l2 = snap();
+        // every allocation of the step, the streams and the cache named its account (one
+        // freed before this snapshot too: `taken` never goes down)
+        try testing.expectEqual(un0, mem.vram.getPtrConst(.untagged).taken.load(.monotonic));
         // frees give back exactly what was taken, account by account (scratch that grew
         // stays with the Gpu: its quantized-input slots are keyed by device address)
         for (accounts, l0, l2) |a, x, y| if (a == .scratch) try testing.expect(y >= x) else try testing.expectEqual(x, y);
