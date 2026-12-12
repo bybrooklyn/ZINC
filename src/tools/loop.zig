@@ -82,6 +82,7 @@ pub const Choice = enum { request, auto, none };
 
 pub const StepOut = struct {
     ids: []const u32, // the reply's tokens (no stop token)
+    reasoning: usize = 0, // reply tokens generated before </think>
     calls: []const []const u8, // raw <tool_call> bodies
     truncated: bool = false,
     /// "Answer now" closed the thinking (the bridge went in): this reply already answers,
@@ -201,7 +202,7 @@ pub const Round = struct {
 };
 
 /// A generation's figures: the reuse test checks `reused` covers all of the last history.
-pub const Gen = struct { prompt: usize, reused: usize, produced: usize, prompt_ns: u64 = 0, work_ns: u64 = 0, ttft_ns: ?u64 = null };
+pub const Gen = struct { prompt: usize, reused: usize, produced: usize, reasoning: usize = 0, prompt_ns: u64 = 0, work_ns: u64 = 0, ttft_ns: ?u64 = null };
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 
@@ -412,7 +413,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             o.round.next_token_ns += nt;
             o.round.next_token_ms += @as(f64, @floatFromInt(nt)) / std.time.ns_per_ms;
         }
-        try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
+        try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .reasoning = r.reasoning, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
         const history = try std.mem.concat(a, u32, &.{ ids, r.ids });
         o.ids = history;
         o.truncated = r.truncated;

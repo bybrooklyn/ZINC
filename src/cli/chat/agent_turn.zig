@@ -282,6 +282,7 @@ const Gen = struct {
         for (live.calls.items, out_calls) |c, *o| o.* = try arena.dupe(u8, c);
         return .{
             .ids = out_ids,
+            .reasoning = live.reasoning,
             .calls = out_calls,
             .truncated = cut or live.dec.cut_tool,
             .reused = s.reused_tokens,
@@ -299,6 +300,7 @@ const Live = struct {
     dec: sd.StreamDecoder,
     sink: loop.Sink,
     ids: std.ArrayList(u32) = .empty,
+    reasoning: usize = 0,
     calls: std.ArrayList([]const u8) = .empty,
     out: std.ArrayList(u8) = .empty,
     think: std.ArrayList(u8) = .empty,
@@ -310,6 +312,7 @@ const Live = struct {
             l.stopped = true;
             return error.StopSequence;
         }
+        if (l.g.thinking and e.tok.special_to_id.get("</think>") != id) l.reasoning += 1;
         try l.ids.append(l.g.a.gpa, id);
         if (e.tok.special_to_id.get("</think>") == id) l.g.thinking = false;
         var buf: std.ArrayList(u8) = .empty;

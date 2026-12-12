@@ -590,7 +590,7 @@ const Gen = struct {
         if (sink.answer_now != null and think != null) think.?.answer_now = sink.answer_now;
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
-        var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
+        var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops }, .end_think = if (g.thinking) g.tok.special_to_id.get("</think>") else null };
         // the repeat guard may end a looping reply (harness and API turns, turn_mode)
         lm.guard_repeat = g.guard_repeat;
         lm.guard_skip = repeat_guard.toolSpan(g.tok); // a tool call's body is never cut
@@ -608,7 +608,7 @@ const Gen = struct {
         if (asked) live.calls.clearRetainingCapacity(); // the bridge closed the thinking: this reply is the answer
         const reused_out = lm.reused_tokens -| g.stream_fed;
         g.stream_fed = 0;
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool or (lm.looping and g.turn.mode == .api), .answered_now = asked, .stop = live.filt.hit, .reused = reused_out, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
+        return .{ .ids = live.ids.items, .reasoning = live.reasoning, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool or (lm.looping and g.turn.mode == .api), .answered_now = asked, .stop = live.filt.hit, .reused = reused_out, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 
@@ -623,6 +623,8 @@ const Live = struct {
     text: std.ArrayList(u8) = .empty,
     filt: stops.StopFilter,
     safe: std.ArrayList(u8) = .empty,
+    end_think: ?u32 = null,
+    reasoning: usize = 0,
     stopped: bool = false, // the server is shutting down
 
     fn ping(ctx: *anyopaque) anyerror!void {
@@ -631,6 +633,9 @@ const Live = struct {
     }
 
     fn onToken(l: *Live, id: u32) !void {
+        if (l.end_think) |e| {
+            if (id == e) l.end_think = null else l.reasoning += 1;
+        }
         try l.ids.append(l.a, id);
         l.text.clearRetainingCapacity();
         try l.tok.appendDecodedToken(l.a, &l.text, id);
@@ -799,7 +804,9 @@ const Out = struct {
         try o.closeThink();
         const t = timingsOf(r);
         if (o.timings) {
-            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .created = http.created_at, .model = http.model_id, .choices = [0]u32{}, .timings = t }, .{});
+            const rid = try std.fmt.allocPrint(o.alloc, "chatcmpl-zinc-{x}", .{http.reply_id});
+            defer o.alloc.free(rid);
+            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .id = rid, .object = "chat.completion.chunk", .created = http.created_at, .model = http.model_id, .choices = [0]u32{}, .timings = t }, .{});
             defer o.alloc.free(rec);
             try http.writeAll(o.fd, "data: ");
             try http.writeAll(o.fd, rec);
@@ -836,8 +843,10 @@ const Out = struct {
             .reasoning_content = if (r.reasoning.len > 0 and !o.raw) r.reasoning else null,
             .tool_calls = if (calls.items.len > 0) calls.items else null,
         };
+        const rid2 = try std.fmt.allocPrint(a, "chatcmpl-zinc-{x}", .{http.reply_id});
+        defer a.free(rid2);
         const doc = try std.json.Stringify.valueAlloc(a, .{
-            .id = "chatcmpl-zinc",
+            .id = rid2,
             .object = "chat.completion",
             .created = http.created_at,
             .model = http.model_id,

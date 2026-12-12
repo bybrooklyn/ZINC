@@ -71,16 +71,19 @@ threadlocal var reply_stop: ?[]const u8 = null;
 threadlocal var reply_usage: responses.Usage = .{};
 /// `created` of the reply in progress (unix seconds; one value for all its chunks).
 pub threadlocal var created_at: i64 = 0;
+/// This reply's id suffix (minted with `created_at`; 0 = not minted).
+pub threadlocal var reply_id: u64 = 0;
 
 pub fn startChunks() void {
     created_at = time(null);
+    reply_id = responses.newId();
 }
 threadlocal var head_buf: [160]u8 = undefined;
 
 /// An OpenAI chunk up to its `"model"` and a comma: data: {"id":..,"object":..,"created":..,"model":..,
 pub fn chunkHead() []const u8 {
-    if (created_at == 0) created_at = time(null);
-    return std.fmt.bufPrint(&head_buf, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"" ++ model_id ++ "\",", .{created_at}) catch unreachable;
+    if (created_at == 0) startChunks();
+    return std.fmt.bufPrint(&head_buf, "data: {{\"id\":\"chatcmpl-zinc-{x}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"" ++ model_id ++ "\",", .{ reply_id, created_at }) catch unreachable;
 }
 
 /// The first chunk of a stream: the assistant role (`tail`: "}\n\n" or ",\"usage\":null}\n\n").
@@ -472,7 +475,8 @@ fn formatOpenAiContent(alloc: std.mem.Allocator, raw_model_output: []const u8, t
     errdefer out.deinit(alloc);
 
     const finish = if (ctx.tools.items.len > 0) "tool_calls" else if (reply_truncated or dec.cut_tool) "length" else "stop";
-    try out.print(alloc, "{{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"", .{if (created_at != 0) created_at else time(null)});
+    startChunks();
+    try out.print(alloc, "{{\"id\":\"chatcmpl-zinc-{x}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"", .{ reply_id, created_at });
     if (raw_reasoning and ctx.think.items.len > 0) {
         try out.appendSlice(alloc, "<think>");
         try appendJsonEscaped(alloc, &out, ctx.think.items);
@@ -550,7 +554,8 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
     errdefer out.deinit(alloc);
 
     const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated or dec.cut_tool) "max_tokens" else if (reply_stop != null) "stop_sequence" else "end_turn";
-    try out.appendSlice(alloc, "{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
+    startChunks();
+    try out.print(alloc, "{{\"id\":\"msg_zinc_{x}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[", .{reply_id});
 
     var first = true;
     if (ctx.think.items.len > 0) {
@@ -642,7 +647,7 @@ fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []con
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
                     var buf: [384]u8 = undefined;
-                    const head = std.fmt.bufPrint(&buf, "{s}\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ chunkHead(), self.tool_idx, self.tool_idx }) catch return;
+                    const head = std.fmt.bufPrint(&buf, "{s}\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ chunkHead(), self.tool_idx, responses.newId(), self.tool_idx }) catch return;
                     self.tool_idx += 1;
                     reqlog.tool();
                     try self.out.appendSlice(self.alloc, head);
@@ -660,7 +665,7 @@ fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []con
     defer dec.deinit();
     var ctx = Ctx{ .alloc = alloc };
     errdefer ctx.out.deinit(alloc);
-    created_at = time(null);
+    startChunks();
     const role = try roleChunk(alloc, "}\n\n");
     defer alloc.free(role);
     try ctx.out.appendSlice(alloc, role);
@@ -724,7 +729,7 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
                     try self.out.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
                     try self.out.appendSlice(self.alloc, idx_s);
                     try self.out.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_zinc_");
-                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.print(self.alloc, "{x}_{s}", .{ responses.newId(), idx_s });
                     try self.out.appendSlice(self.alloc, "\",\"name\":\"");
                     try appendJsonEscaped(self.alloc, &self.out, tc.name);
                     try self.out.appendSlice(self.alloc, "\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
@@ -745,7 +750,8 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
     defer dec.deinit();
     var ctx = Ctx{ .alloc = alloc };
     errdefer ctx.out.deinit(alloc);
-    try ctx.out.appendSlice(alloc, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n");
+    startChunks();
+    try ctx.out.print(alloc, "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_zinc_{x}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\n", .{reply_id});
     try dec.feed(raw_model_output, &ctx, Ctx.cb);
     try dec.flush(&ctx, Ctx.cb);
 
@@ -786,6 +792,18 @@ fn streamOf(root: ?std.json.Value) bool {
     if (r != .object) return false;
     const v = r.object.get("stream") orelse return false;
     return v == .bool and v.bool;
+}
+
+/// Tokens generated before `</think>`: 0 when thinking is off.
+pub fn reasoningTokens(tok: *const bpe.Tokenizer, ids: []const u32, thinking: bool) usize {
+    if (!thinking) return 0;
+    const end = tok.special_to_id.get("</think>") orelse return 0;
+    var n: usize = 0;
+    for (ids) |id| {
+        if (id == end) break;
+        n += 1;
+    }
+    return n;
 }
 
 test "wantsStream reads the top-level stream field only" {
@@ -1575,12 +1593,12 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         return .{ .status = "200 OK", .content_type = "text/html; charset=utf-8", .body = try alloc.dupe(u8, ui_html) };
     }
     if (getRoute(req_line, "/v1/models/" ++ model_id)) {
-        const item = .{ .id = model_id, .object = "model", .owned_by = "zinc", .created = 0 };
+        const item = .{ .id = model_id, .object = "model", .owned_by = "zinc", .created = started_s.load(.monotonic) };
         return jsonResponse(alloc, item);
     }
     if (std.mem.startsWith(u8, req_line, "GET /v1/models/")) {
         // any name maps to the one served model (see modelServed)
-        const item = .{ .id = model_id, .object = "model", .owned_by = "zinc", .created = 0 };
+        const item = .{ .id = model_id, .object = "model", .owned_by = "zinc", .created = started_s.load(.monotonic) };
         return jsonResponse(alloc, item);
     }
     if (getRoute(req_line, "/v1/models")) {
@@ -1589,6 +1607,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .id = model_id,
             .object = "model",
             .owned_by = "zinc",
+            .created = started_s.load(.monotonic),
             .status = .{ .value = "loaded" },
             .path = cfg.model_path orelse "",
             .context_length = contextSize(cfg),
@@ -1625,7 +1644,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         var gp = genParams(req_root, cfg.max_tokens, cfg.default_sample);
         var tools_arena = std.heap.ArenaAllocator.init(alloc);
         defer tools_arena.deinit();
-        created_at = time(null);
+        startChunks();
         noteForeignModel(req_root);
         if (api == .openai) if (paramError(req_root)) |e| return e;
         if (cfg.tokenizer == null or !hasModel(cfg)) {
@@ -1683,7 +1702,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer lm.guard_repeat = false;
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
-            usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = cutShort(lm) };
+            usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .reasoning = reasoningTokens(tok, gen_ids, prompt.thinking), .truncated = cutShort(lm) };
             reply_usage = usage;
             cached = ChatTimings.cachedOf(lm);
             logUsage(measurements, prompt.ids.len, lm);
@@ -1804,7 +1823,12 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
         dec: stream_decoder.StreamDecoder,
         filt: stops.StopFilter = .{ .stops = &.{} },
         safe: std.ArrayList(u8) = .empty,
+        end_think: ?u32 = null,
+        reasoning: usize = 0,
         fn onToken(self: *@This(), id: u32) !void {
+            if (self.end_think) |e| {
+                if (id == e) self.end_think = null else self.reasoning += 1;
+            }
             if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.em.alloc);
@@ -1820,6 +1844,7 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
         .tok = tok,
         .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking),
         .filt = .{ .stops = gp.stops },
+        .end_think = if (prompt.thinking) tok.special_to_id.get("</think>") else null,
     };
     defer live.em.deinit();
     defer live.dec.deinit();
@@ -1837,7 +1862,7 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
     live.em.truncated = cutShort(lm);
     try live.dec.feed(live.filt.rest(), &live.em, Em.onEvent);
     try live.dec.flush(&live.em, Em.onEvent);
-    const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced });
+    const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced, .reasoning = live.reasoning });
     alloc.free(final);
 }
 
@@ -1888,7 +1913,7 @@ const ChatTimings = struct {
 };
 
 fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    created_at = time(null);
+    startChunks();
     if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .openai };
     setHook(lm, &ka);
@@ -1913,7 +1938,9 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
 
         fn emitTiming(self: *@This()) !void {
             const stats = ChatTimings.measure(self.lm.generation_usage.?.*, self.prompt_len, ChatTimings.cachedOf(self.lm));
-            const record = try std.json.Stringify.valueAlloc(self.alloc, .{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .created = created_at, .model = model_id, .choices = [0]u32{}, .timings = stats }, .{});
+            const id_buf = try std.fmt.allocPrint(self.alloc, "chatcmpl-zinc-{x}", .{reply_id});
+            defer self.alloc.free(id_buf);
+            const record = try std.json.Stringify.valueAlloc(self.alloc, .{ .id = id_buf, .object = "chat.completion.chunk", .created = created_at, .model = model_id, .choices = [0]u32{}, .timings = stats }, .{});
             defer self.alloc.free(record);
             try writeAll(self.fd, "data: ");
             try writeAll(self.fd, record);
@@ -2037,13 +2064,15 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
 }
 
 fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+    startChunks();
     if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
     // SDK stream helpers read usage from message_start, then message_delta's (which has the
     // input figures too: what the cache served is known only after the prefill)
-    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n");
+    var ms_buf: [512]u8 = undefined;
+    try writeAll(fd, std.fmt.bufPrint(&ms_buf, "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_zinc_{x}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\n", .{reply_id}) catch unreachable);
 
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -4231,6 +4260,71 @@ test "embedded UI: gzip when accepted, inflated otherwise, SPA fallback, caching
     try expectSocketResponse(alloc, with_dir, "GET /licenses/llama-ui.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", "404", "");
 }
 
+test "responses usage reports reasoning tokens; thinking off reports 0" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gen = try session.generate(alloc, &ids, 4, null, .{});
+    defer alloc.free(gen);
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    for (gen, [_][]const u8{ "private", "ENDTHINK_TOKEN", "answer", "<|endoftext|>" }) |id, piece| vocab[id] = piece;
+    var tok2 = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{.{ "</think>", gen[1] }});
+    defer tok2.deinit();
+    // buffered: the helper counts tokens before </think>
+    try std.testing.expectEqual(@as(usize, 1), reasoningTokens(&tok2, gen, true));
+    try std.testing.expectEqual(@as(usize, 0), reasoningTokens(&tok2, gen, false));
+    // live + buffered end to end: streamLiveResponses with thinking on
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    {
+        defer _ = libc.close(fds[0]);
+        try streamLiveResponses(fds[0], alloc, &session, &tok2, .{ .ids = &ids, .thinking = true }, .{ .max_tokens = 4, .sample = .{} }, &.{});
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = libc.read(fds[1], &buf, buf.len);
+        if (n <= 0) break;
+        try out.appendSlice(alloc, buf[0..@intCast(n)]);
+    }
+    // the final response carries usage; read its numbers directly
+    const rat = std.mem.lastIndexOf(u8, out.items, "\"reasoning_tokens\":") orelse return error.NoFinal;
+    const rstart = rat + "\"reasoning_tokens\":".len;
+    const reasoning_tok = std.fmt.parseInt(i64, out.items[rstart..][0 .. std.mem.indexOfScalar(u8, out.items[rstart..], '}') orelse return error.NoFinal], 10) catch return error.NoFinal;
+    const oat = std.mem.lastIndexOf(u8, out.items[0..rat], "\"output_tokens\":") orelse return error.NoFinal;
+    const ostart = oat + "\"output_tokens\":".len;
+    const output_tok = std.fmt.parseInt(i64, out.items[ostart..][0 .. std.mem.indexOfScalar(u8, out.items[ostart..], ',') orelse return error.NoFinal], 10) catch return error.NoFinal;
+    try std.testing.expect(reasoning_tok > 0);
+    try std.testing.expect(reasoning_tok <= output_tok);
+    try std.testing.expectEqual(@as(i64, 1), reasoning_tok);
+    // thinking off: 0
+    var fds2: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds2));
+    defer _ = libc.close(fds2[1]);
+    {
+        defer _ = libc.close(fds2[0]);
+        try streamLiveResponses(fds2[0], alloc, &session, &tok2, .{ .ids = &ids, .thinking = false }, .{ .max_tokens = 4, .sample = .{} }, &.{});
+    }
+    var out2: std.ArrayList(u8) = .empty;
+    defer out2.deinit(alloc);
+    while (true) {
+        const n = libc.read(fds2[1], &buf, buf.len);
+        if (n <= 0) break;
+        try out2.appendSlice(alloc, buf[0..@intCast(n)]);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, out2.items, "\"reasoning_tokens\":0}") != null);
+}
+
 test "promptIds frees what it made when an allocation fails" {
     const hf_tok =
         \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
@@ -4295,6 +4389,90 @@ test "streamed requests with a forced tool are constrained too" {
         "\"tools\":[{\"name\":\"read_file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"enum\":[\"a\"]}},\"required\":[\"path\"]}}]}";
     try expectSocketResponse(alloc, cfg, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{\"tool_choice\":{\"type\":\"tool\",\"name\":\"read_file\"}" ++ body, "200 OK", "\"name\":\"read_file\",\"input\":{}}");
     try expectSocketResponse(alloc, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"tool_choice\":\"required\"" ++ body, "200 OK", "\"arguments\":\"{\\\"path\\\": \\\"a\\\"}\"");
+}
+
+test "every reply gets its own id; one stream shares it" {
+    const alloc = std.testing.allocator;
+    const raw = "hello<|im_end|>";
+    const a = try formatOpenAiSse(alloc, raw);
+    defer alloc.free(a);
+    const b = try formatOpenAiSse(alloc, raw);
+    defer alloc.free(b);
+    const ida = try idOf(alloc, a);
+    defer alloc.free(ida);
+    const idb = try idOf(alloc, b);
+    defer alloc.free(idb);
+    try std.testing.expect(!std.mem.eql(u8, ida, idb));
+    try std.testing.expectEqual(@as(usize, std.mem.count(u8, a, ida)), countOpenAiIds(a, ida));
+    const ant1 = try formatAnthropicSse(alloc, raw);
+    defer alloc.free(ant1);
+    const ant2 = try formatAnthropicSse(alloc, raw);
+    defer alloc.free(ant2);
+    const ma = try idOf(alloc, ant1);
+    defer alloc.free(ma);
+    const mb = try idOf(alloc, ant2);
+    defer alloc.free(mb);
+    try std.testing.expect(!std.mem.eql(u8, ma, mb));
+    const o1 = try formatOpenAiResponse(alloc, raw);
+    defer alloc.free(o1);
+    const o2 = try formatOpenAiResponse(alloc, raw);
+    defer alloc.free(o2);
+    const oa = try idOf(alloc, o1);
+    defer alloc.free(oa);
+    const ob = try idOf(alloc, o2);
+    defer alloc.free(ob);
+    try std.testing.expect(!std.mem.eql(u8, oa, ob));
+    const an1 = try formatAnthropicResponse(alloc, raw);
+    defer alloc.free(an1);
+    const an2 = try formatAnthropicResponse(alloc, raw);
+    defer alloc.free(an2);
+    const aa = try idOf(alloc, an1);
+    defer alloc.free(aa);
+    const ab = try idOf(alloc, an2);
+    defer alloc.free(ab);
+    try std.testing.expect(!std.mem.eql(u8, aa, ab));
+}
+
+fn idOf(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const at = std.mem.indexOf(u8, s, "\"id\":\"") orelse return error.NoId;
+    const start = at + "\"id\":\"".len;
+    const end = std.mem.indexOfScalarPos(u8, s, start, '"') orelse return error.NoId;
+    return a.dupe(u8, s[start..end]);
+}
+
+fn countOpenAiIds(s: []const u8, id: []const u8) usize {
+    _ = id;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, s, i, "\"id\":\"chatcmpl-zinc-")) |at| {
+        n += 1;
+        i = at + 1;
+    }
+    return n;
+}
+
+test "model list carries created" {
+    const alloc = std.testing.allocator;
+    started_s.store(1700000000, .monotonic);
+    defer started_s.store(0, .monotonic);
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const r = try handleRequest(alloc, .{ .loaded_model = &session }, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(r.body);
+    const v = try std.json.parseFromSlice(std.json.Value, alloc, r.body, .{});
+    defer v.deinit();
+    const item = v.value.object.get("data").?.array.items[0];
+    try std.testing.expectEqual(@as(i64, 1700000000), item.object.get("created").?.integer);
+    const one = try handleRequest(alloc, .{ .loaded_model = &session }, "GET /v1/models/" ++ model_id ++ " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(one.body);
+    const v2 = try std.json.parseFromSlice(std.json.Value, alloc, one.body, .{});
+    defer v2.deinit();
+    try std.testing.expectEqual(@as(i64, 1700000000), v2.value.object.get("created").?.integer);
 }
 
 test {

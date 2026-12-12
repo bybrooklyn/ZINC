@@ -44,20 +44,34 @@ pub const Peer = struct {
         t.join();
     }
 
-    /// The reply without its timings and keep-alives.
+    /// The reply without timings, keep-alives or volatile created/id fields.
     fn text(p: *const Peer, out: *std.ArrayList(u8)) !void {
         var it = std.mem.splitSequence(u8, p.body.items, "\n\n");
         while (it.next()) |ev| {
             const k = ": keep-alive";
             const line = if (std.mem.lastIndexOf(u8, ev, k)) |at| ev[at + k.len ..] else ev;
             if (std.mem.indexOf(u8, line, "timings") != null) continue;
-            const c = "\"created\":"; // a clock reading: differs between two runs
-            if (std.mem.indexOf(u8, line, c)) |at| {
-                var end = at + c.len;
-                while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
-                try out.appendSlice(testing.allocator, line[0 .. at + c.len]);
-                try out.appendSlice(testing.allocator, line[end..]);
-            } else try out.appendSlice(testing.allocator, line);
+            var view = line;
+            // strip volatile fields: created (a clock reading) and id (unique per reply)
+            while (true) {
+                const c_at = std.mem.indexOf(u8, view, "\"created\":");
+                const i_at = std.mem.indexOf(u8, view, "\"id\":\"chatcmpl-zinc-");
+                if (c_at == null and i_at == null) break;
+                if (i_at == null or (c_at != null and c_at.? < i_at.?)) {
+                    const s = c_at.? + "\"created\":".len;
+                    try out.appendSlice(testing.allocator, view[0..s]);
+                    var end = s;
+                    while (end < view.len and std.ascii.isDigit(view[end])) end += 1;
+                    view = view[end..];
+                } else {
+                    const s = i_at.? + "\"id\":\"chatcmpl-zinc-".len;
+                    try out.appendSlice(testing.allocator, view[0..s]);
+                    var end = s;
+                    while (end < view.len and view[end] != '"') end += 1;
+                    view = view[end..];
+                }
+            }
+            try out.appendSlice(testing.allocator, view);
         }
     }
 };

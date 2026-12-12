@@ -53,6 +53,7 @@ pub const Sink = struct {
     fd: libc.fd_t,
     gone: bool = false,
     live: ?*live.Live = null,
+    chat_id: []const u8 = "chatcmpl-zinc", // this turn's OpenAI chunk id
 
     pub fn write(s: *Sink, data: []const u8) void {
         if (s.live) |l| live.append(l, data);
@@ -71,7 +72,7 @@ pub const Sink = struct {
     /// A delta plus its reply round (the chunk carries no round; the zinc text_round does).
     pub fn deltaRound(s: *Sink, a: std.mem.Allocator, field: []const u8, text: []const u8, round: usize) void {
         _ = round;
-        const line = std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = Delta{ .field = field, .text = text }, .finish_reason = null }} }, .{})}) catch return;
+        const line = std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = s.chat_id, .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = Delta{ .field = field, .text = text }, .finish_reason = null }} }, .{})}) catch return;
         defer a.free(line);
         s.write(line);
     }
@@ -590,7 +591,8 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     }
     try withPrompt(a, cfg, &s, &conv);
 
-    var sink: Sink = .{ .fd = fd };
+    http.startChunks();
+    var sink: Sink = .{ .fd = fd, .chat_id = try std.fmt.allocPrint(a, "chatcmpl-zinc-{x}", .{http.reply_id}) };
     sink.send(http.sse_headers);
     sent.* = true;
     sink.live = b;
@@ -645,7 +647,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
 
     if (failed) |e| sink.write(try std.fmt.allocPrint(a, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\n", .{@errorName(e)}));
     const finish = if (t.stats.truncated) "length" else "stop";
-    sink.write(try std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = struct {}{}, .finish_reason = finish }}, .timings = t.stats }, .{})}));
+    sink.write(try std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = sink.chat_id, .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = struct {}{}, .finish_reason = finish }}, .timings = t.stats }, .{})}));
     sink.zinc(a, .{ .type = "stored", .id = reply_id, .stats = t.stats });
 
     const vw2 = try compact.view(a, conv.msgs.items, conv.compactions.items);
