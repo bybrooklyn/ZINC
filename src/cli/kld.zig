@@ -47,19 +47,37 @@ pub var skip: usize = 0;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
 
-/// NAME=value with both halves NUL-terminated for setenv, an allocator copy frees nothing.
+/// NAME=value: set NAME for this process (an empty value or `<unset>` removes it). Both
+/// halves are copied out NUL-terminated: inside "NAME=value" the name is not, and setenv
+/// refuses a name with '=' (so env mode once compared a switch with itself).
 fn setEnvPair(spec: ?[]const u8) void {
     const s = spec orelse return;
     const eq = std.mem.indexOfScalar(u8, s, '=') orelse return;
-    if (eq == 0) return;
-    const name = s[0..eq];
+    var nb: [128:0]u8 = undefined;
+    var vb: [512:0]u8 = undefined;
+    if (eq == 0 or eq >= nb.len or s.len - eq - 1 >= vb.len) return;
+    @memcpy(nb[0..eq], s[0..eq]);
+    nb[eq] = 0;
     const val = s[eq + 1 ..];
-    if (val.len == 0 or std.mem.eql(u8, val, "<unset>")) {
-        _ = unsetenv(@ptrCast(name.ptr));
-        return;
+    @memcpy(vb[0..val.len], val);
+    vb[val.len] = 0;
+    const unset = val.len == 0 or std.mem.eql(u8, val, "<unset>");
+    if (@import("builtin").os.tag == .windows) {
+        _ = _putenv_s(nb[0..eq :0], if (unset) "" else vb[0..val.len :0]);
+    } else if (unset) {
+        _ = unsetenv(nb[0..eq :0]);
+    } else {
+        _ = setenv(nb[0..eq :0], vb[0..val.len :0], 1);
     }
-    _ = setenv(@ptrCast(name.ptr), @ptrCast(val.ptr), 1);
+}
+
+test "setEnvPair sets NAME (not NAME=value) and removes it" {
+    setEnvPair("ZINC_KLD_PAIR_TEST=nvfp4");
+    try std.testing.expectEqualStrings("nvfp4", std.mem.span(std.c.getenv("ZINC_KLD_PAIR_TEST").?));
+    setEnvPair("ZINC_KLD_PAIR_TEST=<unset>");
+    try std.testing.expect(std.c.getenv("ZINC_KLD_PAIR_TEST") == null);
 }
 
 fn kvFromEnv() @import("../engine/state.zig").KvCodec {
