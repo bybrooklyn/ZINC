@@ -54,34 +54,66 @@ test "every (width, T, RW) matvec is in both PTX builds" {
     }
 }
 
-/// Kernel `name`'s loads in `ptx`: 16-byte ones, and single bytes from shared memory.
-fn loads(ptx: []const u8, name: []const u8) ![2]usize {
-    var buf: [64]u8 = undefined;
-    const at = std.mem.indexOf(u8, ptx, try std.fmt.bufPrint(&buf, ".entry {s}(", .{name})) orelse return error.NoKernel;
-    const end = std.mem.indexOfPos(u8, ptx, at, "\n}") orelse return error.NoKernel;
-    var n: [2]usize = .{ 0, 0 };
-    var lines = std.mem.tokenizeScalar(u8, ptx[at..end], '\n');
+/// A kernel's 16-byte loads, single-byte loads from shared memory, and calls.
+const Mix = struct { v4: usize = 0, b8: usize = 0, calls: usize = 0 };
+
+/// Every kernel's Mix in a PTX module, in one pass.
+fn mixes(a: std.mem.Allocator, ptx: []const u8) !std.StringHashMapUnmanaged(Mix) {
+    var m: std.StringHashMapUnmanaged(Mix) = .empty;
+    var name: ?[]const u8 = null;
+    var k: Mix = .{};
+    var lines = std.mem.tokenizeScalar(u8, ptx, '\n');
     while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, ".entry ")) |i| {
+            const rest = line[i + 7 ..];
+            name = rest[0 .. std.mem.indexOfScalar(u8, rest, '(') orelse rest.len];
+            k = .{};
+            continue;
+        }
+        const n = name orelse continue;
+        if (line[0] == '}') {
+            try m.put(a, n, k);
+            name = null;
+            continue;
+        }
         var words = std.mem.tokenizeAny(u8, line, " \t");
         const op = words.next() orelse continue;
+        k.calls += @intFromBool(std.mem.startsWith(u8, op, "call"));
         if (!std.mem.startsWith(u8, op, "ld.")) continue;
-        if (std.mem.indexOf(u8, op, ".v4.") != null) n[0] += 1;
+        k.v4 += @intFromBool(std.mem.indexOf(u8, op, ".v4.") != null);
         if (std.mem.startsWith(u8, op, "ld.shared.")) for ([_][]const u8{ ".b8", ".u8", ".s8" }) |s| {
-            n[1] += @intFromBool(std.mem.endsWith(u8, op, s));
+            k.b8 += @intFromBool(std.mem.endsWith(u8, op, s));
         };
     }
-    return n;
+    return m;
 }
 
-test "the sm_61 PTX reads the prefill tiles and the loop's copies 16 bytes at a time" {
-    // clang lost int4's alignment on the shared tiles (a byte at a time: GEMMs 4-14x slower)
-    // and copied uint4s as 8-byte halves (matvec.cu AL, zu4); nvcc's loads are the yardstick
-    for ([_][]const u8{ "mm_q8q8", "k_xpf_gu", "k_xpf_dn", "k_xloop_copy" }) |k| {
-        const nv = try loads(@embedFile("../gpu/matvec.ptx"), k);
-        const got = try loads(@embedFile("../gpu/matvec_sm61.ptx"), k);
-        try testing.expect(nv[0] > 0 and got[0] >= nv[0]);
-        try testing.expect(got[1] <= 8); // (k_xpf_gu's bit planes: 3)
+test "the sm_61 PTX keeps nvcc's 16-byte loads and inlining in the matvecs and GEMMs" {
+    // clang lost int4's alignment on shared tiles (a byte at a time: GEMMs 4-14x slower),
+    // copied uint4s as 8-byte halves, and left mvsQ8G's lambda a call with its weights on
+    // the stack (matvec.cu AL, zu4, ZI); nvcc's PTX is the yardstick
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const nv = try mixes(arena.allocator(), @embedFile("../gpu/matvec.ptx"));
+    const p61 = try mixes(arena.allocator(), @embedFile("../gpu/matvec_sm61.ptx"));
+    const named = [_][]const u8{ "mm_q8q8", "k_xpf_gu", "k_xpf_dn", "k_xloop_copy", "vg_ref_bf16", "vg_ref_f16", "vg_ref_f32" };
+    var n: usize = 0;
+    var it = p61.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        const listed = for (named) |s| {
+            if (std.mem.eql(u8, k, s)) break true;
+        } else std.mem.startsWith(u8, k, "mvs_") or std.mem.startsWith(u8, k, "mms_");
+        if (!listed) continue;
+        const want = nv.get(k) orelse return error.NoNvccTwin;
+        const got = e.value_ptr.*;
+        if (got.v4 < want.v4 or got.calls > want.calls or got.b8 > 8) { // (k_xpf_gu's bit planes: 3 bytes)
+            std.debug.print("{s}: sm_61 {any}, nvcc {any}\n", .{ k, got, want });
+            return error.NarrowerThanNvcc;
+        }
+        n += 1;
     }
+    try testing.expect(n > 100);
 }
 
 /// y for every T and RW of a shape against the generic kernel: bit for bit at the default T.

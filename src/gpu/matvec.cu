@@ -17,13 +17,16 @@ __device__ __forceinline__ int zdp4a(int a, int b, int c) {
 #endif
 // clang (the sm_61 build) aligns *(int4 *)(sW + i) as sW's char, not as int4: a byte at a
 // time unless AL says 16. A uint4 copied memory to memory goes as two 8-byte halves, a zu4
-// as one 16-byte load. nvcc vectorizes all of these (mv_spec_test checks the sm_61 PTX).
+// as one 16-byte load. ZI inlines what clang would call and nvcc inlines (a call keeps the
+// caller's arrays on the stack). nvcc vectorizes all of these (mv_spec_test checks sm_61's).
 #if defined(__clang__) && !defined(ZINC_HIP)
 #define AL(p, n) __builtin_assume_aligned((p), (n))
 typedef unsigned zu4 __attribute__((ext_vector_type(4)));
+#define ZI __attribute__((always_inline))
 #else
 #define AL(p, n) (p)
 typedef uint4 zu4;
+#define ZI
 #endif
 
 enum { BF16, F16, F32 };

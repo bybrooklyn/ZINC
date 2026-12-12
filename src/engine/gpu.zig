@@ -1925,6 +1925,12 @@ pub const Gpu = struct {
         return self.launch(k.f, sh.grid, sh.block, 0, &params);
     }
 
+    /// mvs_q8g and mvs_bf16 read w's rows and x 16 bytes at a time: rows of a descriptor width
+    /// (q8gRowBytes, or 2 bytes a column) from a cuMemAlloc base, x a float row.
+    fn vec16(w: hal.DevPtr, x: hal.DevPtr) void {
+        if (comptime !hal.metal) if (!hal.vulkan()) std.debug.assert(w % 16 == 0 and x % 16 == 0);
+    }
+
     fn mvHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (w.q6) return self.mvQ6(w, rows_n, cols_n, x, y);
         if (w.q8 and !w.fact and w.gl == 6 and self.act8) if (self.xslot(x, cols_n)) |sl| {
@@ -1941,6 +1947,7 @@ pub const Gpu = struct {
         const np: usize = if (w.q8 and w.gl != 6) 6 else 5;
         const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         if (sf) |fmt| if (try self.specFor(fmt, rows_n, cols_n)) |k| {
+            vec16(pw, px);
             const sh = spec.shape(rows_n, k.t, k.rw);
             return self.launch(k.f, sh.grid, sh.block, 0, params[0..4]);
         };
@@ -1950,6 +1957,7 @@ pub const Gpu = struct {
                     const fmt2 = sf orelse unreachable;
                     const t = spec.default(fmt2, rows_n, cols_n);
                     if (t != 0) {
+                        vec16(pw, px);
                         var b: [64]u8 = undefined;
                         const nm = try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}_r{d}", .{ @tagName(fmt2), cols_n, t, rw });
                         const kf = try self.func(b[0..nm.len :0].ptr);
