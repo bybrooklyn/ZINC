@@ -20,6 +20,124 @@ fn gpuOrSkip() !*Gpu {
     return Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
 }
 
+/// Exact CPU oracle for the GPU int8 math (G5 C8): weights quantized as uploadQ8
+/// stores them (quantRowQ8, the row bytes the kernel reads), activations read back
+/// from the device's own xq/xs (quantX / quantRows), i32 dp4a sums per 64-group,
+/// then the kernel's f32 scale order. `got` must match to 4 ulp per group term.
+const Q8Oracle = struct {
+    const Res = struct { v: f32, mag: f32 };
+    /// Waste: the last group of a 64-wide cols=2048 row holds 64 codes; weights at
+    /// g*64+j and scales at cols+2g (f16). Returns weight bytes per row.
+    fn weightBytes(a: std.mem.Allocator, m: Mat) ![]u8 {
+        const rb = Gpu.q8RowBytes(m.cols);
+        const out = try a.alloc(u8, m.rows * rb);
+        @memset(out, 0);
+        const rowf = try a.alloc(f32, m.cols);
+        defer a.free(rowf);
+        for (0..m.rows) |r| {
+            m.row(r, rowf);
+            @import("gpu.zig").quantRowQ8(rowf, out[r * rb ..][0..rb]);
+        }
+        return out;
+    }
+    fn wScale(wrow: []const u8, cols: usize, g: usize) f32 {
+        return @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, wrow[cols + 2 * g ..][0..2], .little))));
+    }
+    /// One output: sum over groups of (wscale * xscale) * i32 sum, in f32 order.
+    /// Also the sum of |terms| (the magnitude the ulp tolerance scales with:
+    /// cancellation makes the result far smaller than its terms).
+    fn dot(wrow: []const u8, xq: []const i8, xs: []const f32, cols: usize) Res {
+        var acc: f32 = 0;
+        var mag: f32 = 0;
+        for (0..cols / 64) |g| {
+            var d: i32 = 0;
+            for (0..64) |i| d += @as(i32, @as(i8, @bitCast(wrow[g * 64 + i]))) * @as(i32, xq[g * 64 + i]);
+            // kernel order (mm_q8q8): (float)d * wscale * xscale, one rounding each
+            const term = (@as(f32, @floatFromInt(d)) * wScale(wrow, cols, g)) * xs[g];
+            acc += term;
+            mag += @abs(term);
+        }
+        return .{ .v = acc, .mag = mag };
+    }
+    /// rowPartQ8Q8 mirrored: lane l takes chunks j = l, l+T, ...; per chunk
+    /// (wscale * xscale) * (float)dp4a16, then the warp/block reduction trees.
+    fn dotChunks(wrow: []const u8, xq: []const i8, xs: []const f32, cols: usize, T: usize) Res {
+        const chunks = cols / 16;
+        var lane_acc: [256]f32 = @splat(0);
+        var mag: f32 = 0;
+        for (0..T) |l| {
+            var j = l;
+            while (j < chunks) : (j += T) {
+                var d: i32 = 0;
+                for (0..16) |k| d += @as(i32, @as(i8, @bitCast(wrow[j * 16 + k]))) * @as(i32, xq[j * 16 + k]);
+                const term = (wScale(wrow, cols, j / 4) * xs[j / 4]) * @as(f32, @floatFromInt(d));
+                lane_acc[l] += term;
+                mag += @abs(term);
+            }
+        }
+        const warpSum = struct {
+            fn f(v_in: [32]f32) f32 {
+                var v = v_in;
+                var o: usize = 16;
+                while (o > 0) : (o >>= 1) {
+                    var nv = v;
+                    for (0..32) |l| if (l + o < 32) {
+                        nv[l] = v[l] + v[l + o];
+                    };
+                    v = nv;
+                }
+                return v[0];
+            }
+        }.f;
+        if (T == 32) {
+            var v: [32]f32 = undefined;
+            @memcpy(&v, lane_acc[0..32]);
+            return .{ .v = warpSum(v), .mag = mag };
+        }
+        var part: [32]f32 = @splat(0);
+        for (0..T / 32) |w| {
+            var v: [32]f32 = undefined;
+            @memcpy(&v, lane_acc[w * 32 ..][0..32]);
+            part[w] = warpSum(v);
+        }
+        return .{ .v = warpSum(part), .mag = mag };
+    }
+    /// Float-activation twin (mmw/mmb_q8 epilogue): per 16-chunk wscale * sum(w_i8 * x).
+    fn dotF(wrow: []const u8, x: []const f32, cols: usize) Res {
+        var acc: f32 = 0;
+        var mag: f32 = 0;
+        for (0..cols / 16) |j| {
+            var part: f32 = 0;
+            for (0..16) |k| part += @as(f32, @floatFromInt(@as(i8, @bitCast(wrow[j * 16 + k])))) * x[j * 16 + k];
+            const term = wScale(wrow, cols, j / 4) * part;
+            acc += term;
+            mag += @abs(term);
+        }
+        return .{ .v = acc, .mag = mag };
+    }
+};
+
+fn ulpTol(mag: f32, groups: usize) f32 {
+    return 4.0 * @as(f32, @floatFromInt(groups)) * mag * 0x1p-23;
+}
+
+/// Bias check for the fused int8 copy (C8): at most 1% of values may differ,
+/// and the signed sum of differences must stay within max(2, n/200).
+fn expectQ8Bias(x: []const i8, y: []const i8) !void {
+    var diff: usize = 0;
+    var sum: i64 = 0;
+    for (x, y) |a, b| {
+        if (a != b) diff += 1;
+        sum += @as(i64, a) - @as(i64, b);
+    }
+    try testing.expect(diff * 100 <= x.len);
+    try testing.expect(@abs(sum) <= @max(@as(i64, 2), @as(i64, @intCast(x.len / 200))));
+}
+
+fn expectOracle(got: f32, oracle: f32, groups: usize, mag: f32) !void {
+    try testing.expectApproxEqAbs(oracle, got, ulpTol(mag, groups) + 0x1p-140);
+}
+
 test "GPU matvec matches the CPU kernel: every encoding, odd widths, both kernels" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -510,6 +628,19 @@ test "int8 weights times int8 activations (dp4a) stay within rounding of the CPU
         const got = try a.alloc(f32, rows);
         try gpu.get(got, dy);
         for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.03 * norm);
+        // exact oracle: the GPU's own activation codes, weights as uploadQ8 stores them
+        const sl = gpu.xslot(dx, cols).?;
+        const xqb = try a.alloc(f32, cols / 4);
+        try gpu.get(xqb, sl.xq);
+        const xq: []const i8 = @ptrCast(xqb);
+        const xs = try a.alloc(f32, cols / 64);
+        try gpu.get(xs, sl.xs);
+        const wb = try Q8Oracle.weightBytes(a, m);
+        const rb = Gpu.q8RowBytes(cols);
+        for (0..rows) |r| {
+            const o = Q8Oracle.dot(wb[r * rb ..][0..rb], xq, xs, cols);
+            try expectOracle(got[r], o.v, cols / 64, o.mag);
+        }
     }
     try testing.expect(!gpu.failed);
 }
@@ -895,10 +1026,48 @@ test "the int8 prefill GEMM matches the CPU per token, ragged rows and token cou
                 const dy = try gpu.allocF32(n * rows);
                 defer gpu.freeDev(dy);
                 try gpu.put(dx, x);
+                gpu.bq_of = @splat(0); // so the oracle below reads only a copy this launch made
                 try gpu.mmDev(m, n, dx, dy);
                 const got = try a.alloc(f32, n * rows);
                 try gpu.get(got, dy);
                 for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.03 * norm);
+                // exact oracle; small n goes through the skinny kernel (float
+                // activations: oracle from x itself), the GEMM quantizes x to bq/bs
+                const wb = try Q8Oracle.weightBytes(a, m);
+                const rb = Gpu.q8RowBytes(cols);
+                if (gpu.bq_of[0] == dx and gpu.bq_of[1] == cols and gpu.bq_of[2] == n and gpu.bq_of[3] == 0) {
+                    // the launch quantized x to bq/bs (skinny q8q8 or the GEMM)
+                    const xqb = try a.alloc(f32, n * cols / 4);
+                    try gpu.get(xqb, gpu.bq);
+                    const xq: []const i8 = @ptrCast(xqb);
+                    const xs = try a.alloc(f32, n * (cols / 64));
+                    try gpu.get(xs, gpu.bs);
+                    for (0..n) |t| for (0..rows) |r| {
+                        const wrow = wb[r * rb ..][0..rb];
+                        // skinny (n <= 16) splits each group into 16-chunks and
+                        // warp-trees them; the GEMM sums whole groups in order
+                        const o: Q8Oracle.Res = if (n <= 16) Q8Oracle.dotChunks(wrow, xq[t * cols ..][0..cols], xs[t * (cols / 64) ..][0 .. cols / 64], cols, if (rows >= 1024) 32 else 256) else Q8Oracle.dot(wrow, xq[t * cols ..][0..cols], xs[t * (cols / 64) ..][0 .. cols / 64], cols);
+                        try expectOracle(got[t * rows + r], o.v, cols / 64, o.mag);
+                    };
+                } else if (gpu.bq_of[0] == dx and gpu.bq_of[1] == cols and gpu.bq_of[2] == n and gpu.bq_of[3] == 1) {
+                    // F16 activations (bf16 tc path): codes are f16 pairs, scale per token
+                    const xhb = try a.alloc(f32, n * cols / 2);
+                    try gpu.get(xhb, gpu.bq);
+                    const xh: []const f16 = @ptrCast(xhb);
+                    // F16 activations: the same-chunk float dot over the f16 codes
+                    const xf = try a.alloc(f32, n * cols);
+                    for (xh, 0..) |h, i| xf[i] = @floatCast(h);
+                    for (0..n) |t| for (0..rows) |r| {
+                        const o = Q8Oracle.dotF(wb[r * rb ..][0..rb], xf[t * cols ..][0..cols], cols);
+                        try expectOracle(got[t * rows + r], o.v, cols / 64, o.mag);
+                    };
+                } else {
+                    // float activations (mmw/mmb_q8): per 16-chunk, wscale * sum(w_i8 * x)
+                    for (0..n) |t| for (0..rows) |r| {
+                        const o = Q8Oracle.dotF(wb[r * rb ..][0..rb], x[t * cols ..][0..cols], cols);
+                        try expectOracle(got[t * rows + r], o.v, cols / 64, o.mag);
+                    };
+                }
             }
         }
     }
@@ -1097,6 +1266,23 @@ test "matrices uploaded as a group run as one and match the CPU; ungrouped ones 
         const got = try a.alloc(f32, total);
         try gpu.get(got, dy);
         for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.02 * norm);
+        // exact oracle on the GPU's own activation codes (xq/xs made by quantX)
+        const sl = gpu.xslot(dx, cols).?;
+        const xqb = try a.alloc(f32, cols / 4);
+        try gpu.get(xqb, sl.xq);
+        const xq: []const i8 = @ptrCast(xqb);
+        const xs = try a.alloc(f32, cols / 64);
+        try gpu.get(xs, sl.xs);
+        var at2: usize = 0;
+        for (ms) |m| {
+            const wb = try Q8Oracle.weightBytes(a, m);
+            const rb = Gpu.q8RowBytes(cols);
+            for (0..m.rows) |r| {
+                const o = Q8Oracle.dot(wb[r * rb ..][0..rb], xq, xs, cols);
+                try expectOracle(got[at2 + r], o.v, cols / 64, o.mag);
+            }
+            at2 += m.rows;
+        }
     }
     try testing.expect(!gpu.failed);
 }
@@ -1346,6 +1532,7 @@ test "decode GDN with conv, head and int8 copy in one launch matches the separat
     const q0: []const i8 = @ptrCast(out[0][3]);
     const q1: []const i8 = @ptrCast(out[1][3]);
     for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
+    try expectQ8Bias(q0, q1);
 }
 
 /// Just what Dev.addInto and normStreams need at the real model's shape (H 2048, 4 streams).
@@ -1412,6 +1599,7 @@ test "a streams update and the next norm in one launch match the separate launch
         const q0: []const i8 = @ptrCast(out[0][2]);
         const q1: []const i8 = @ptrCast(out[1][2]);
         for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
+        try expectQ8Bias(q0, q1);
     }
 }
 
