@@ -2158,8 +2158,14 @@ test "ktune: deinit after tuning with no cache file (cold HOME) is clean" {
     _ = unsetenv("ZINC_TUNE");
     const gpu = try gpuOrSkip();
     gpu.act8 = true;
+    const mem = @import("../mem/mem.zig");
+    const un0 = mem.vram.getPtrConst(.untagged).taken.load(.monotonic);
+    const sc0 = mem.vram.getPtrConst(.scratch).taken.load(.monotonic);
     _ = try gpu.ktTuneAll(&descr.qwen4_35b_a3b);
     try testing.expect(gpu.kt_file.entries.len > 0);
+    // the ledger: the trials' buffers are scratch, none untagged
+    try testing.expectEqual(un0, mem.vram.getPtrConst(.untagged).taken.load(.monotonic));
+    try testing.expect(mem.vram.getPtrConst(.scratch).taken.load(.monotonic) > sc0);
     gpu.deinit(); // (the crash site: kt_arena was never initialised)
 }
 

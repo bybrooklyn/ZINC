@@ -522,7 +522,7 @@ pub const Gpu = struct {
         defer arena.deinit();
         const aa = arena.allocator();
         var st: KtMv = .{ .gpu = self, .fmt = fmt, .w_dev = w.dev, .x = x, .rows = @intCast(rows_n), .cols = @intCast(cols_n), .y = 0, .xq = 0, .xs = 0, .ref = &.{} };
-        st.y = self.allocF32(rows_n) catch return null;
+        st.y = self.allocFor(.scratch, rows_n) catch return null; // a trial's: the ledger's scratch
         defer self.freeDev(st.y);
         if (fmt == .q8q8) {
             if (self.xslot(x, cols_n)) |sl| {
@@ -647,7 +647,7 @@ pub const Gpu = struct {
         const aa = arena.allocator();
         const ylen = n * rows_n;
         var st: KtGemm = .{ .gpu = self, .k = self.k_gemm80.?, .pw = w.dev, .pq = bq, .ps = bs, .py = 0, .rows = @intCast(rows_n), .cols = @intCast(cols_n), .nn = @intCast(n), .ref = aa.alloc(f32, ylen) catch return heuristic, .ylen = ylen };
-        st.py = self.allocF32(ylen) catch return heuristic;
+        st.py = self.allocFor(.scratch, ylen) catch return heuristic;
         defer self.freeDev(st.py);
         KtGemm.impl(&st, heuristic) catch return heuristic;
         B.syncStream(self.stream) catch return heuristic;
@@ -689,7 +689,7 @@ pub const Gpu = struct {
             const xh = try self.gpa.alloc(f32, cols);
             defer self.gpa.free(xh);
             for (xh) |*v| v.* = rnd.floatNorm(f32);
-            const dx = try self.allocF32(cols);
+            const dx = try self.allocFor(.scratch, cols);
             defer self.freeDev(dx);
             try self.put(dx, xh);
             try self.quantX(dx, cols);
@@ -713,7 +713,7 @@ pub const Gpu = struct {
             const xh = try self.gpa.alloc(f32, n * cols);
             defer self.gpa.free(xh);
             for (xh) |*v| v.* = rnd.floatNorm(f32);
-            const dx = try self.allocF32(n * cols);
+            const dx = try self.allocFor(.scratch, n * cols);
             defer self.freeDev(dx);
             try self.put(dx, xh);
             try self.quantRows(dx, cols, n, false);
