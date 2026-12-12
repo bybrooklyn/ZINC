@@ -359,7 +359,7 @@ pub fn compare(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
 }
 
 /// --prefill N (0: off).
-var prefill_n: usize = 0;
+pub var prefill_n: usize = 0;
 
 pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?Progress, batch: usize) !Result {
     const V = model.cfg.vocab_size;
@@ -657,7 +657,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
     if (saving) {
-        const w = if (gpu == null) "bf16 (CPU)" else @import("gate.zig").gpuWeights(gpu);
+        const w = if (gpu == null) "bf16 (CPU)" else @import("gate.zig").gpuWeights(&model, gpu);
         try out.print("zn kld: reference: trunk {s}, experts {s}, PLE rows bf16, KV bf16\n", .{ w, o.experts orelse "bf16" });
         if (std.mem.eql(u8, w, "int8")) {
             try out.print("zn kld: an int8 trunk is not a reference (free the GPU or use --gpu off)\n", .{});
