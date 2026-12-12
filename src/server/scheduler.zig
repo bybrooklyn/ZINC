@@ -60,6 +60,7 @@ pub const Scheduler = struct {
     work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
     swept: u64 = 0, // when idle conversations were last looked at
     busy_at: u64 = 0, // when a tick last did work
+    beat: std.atomic.Value(u64) = .init(0), // prefill chunks and decode rounds done (lane.Queue.beat)
     thread: ?std.Thread = null,
     tid: std.atomic.Value(std.Thread.Id) = .init(0), // the loop's thread (tests)
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
@@ -97,7 +98,7 @@ pub const Scheduler = struct {
         errdefer gpa.free(rows);
         var drafts = try Drafts.init(gpa, n, opts.mtp, set.speculative);
         errdefer drafts.deinit();
-        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .saver = .init(gpa, io), .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
+        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .saver = .init(gpa, io), .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io, .beat = &s.beat } };
         if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
         s.cache.spill = slots.settings.conv; // evicted prefixes worth reading back go to disk
         if (opts.prefix_every) |ev| s.cache.every = ev;
@@ -321,6 +322,7 @@ pub const Scheduler = struct {
         }
         if (decoding == 0) return false;
         decode.tick(s);
+        _ = s.beat.fetchAdd(1, .monotonic);
         s.owed = @max(0, s.owed - @as(i64, @intCast(now(s.io) - t0)));
         return true;
     }
@@ -391,9 +393,13 @@ pub const Scheduler = struct {
         s.incoming.insertSlice(s.gpa, 0, list.items[0..n]) catch for (list.items[0..n]) |t| s.done(t, error.OutOfMemory);
     }
 
+    const Chunk = struct { s: *Scheduler, t: *Ticket };
+
     /// After each prefill chunk: a keep-alive for the client, or stop if it left.
     fn chunkDone(ctx: *anyopaque) anyerror!void {
-        const t: *Ticket = @ptrCast(@alignCast(ctx));
+        const c: *Chunk = @ptrCast(@alignCast(ctx));
+        const t = c.t;
+        _ = c.s.beat.fetchAdd(1, .monotonic);
         if (t.cancel.load(.acquire)) return error.ClientDisconnected;
         if (t.preempt) |p| if (p.load(.acquire)) return error.ClientDisconnected;
         t.take();
@@ -515,7 +521,8 @@ pub const Scheduler = struct {
         const last = end == t.prompt.len and (!t.grow_mode or grow_done);
         if (s.bd) |*b| b.quiesce() catch |e| return s.fail(t, e);
         const pos0 = ss.st.pos;
-        ss.st.chunk_hook = .{ .ctx = t, .f = chunkDone };
+        var hk: Chunk = .{ .s = s, .t = t };
+        ss.st.chunk_hook = .{ .ctx = &hk, .f = chunkDone };
         defer ss.st.chunk_hook = null;
         const opts = t.rd.?.opts;
         var sink: ?@import("../engine/prefill.zig").Sink = null;

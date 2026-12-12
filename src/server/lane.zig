@@ -107,6 +107,9 @@ pub const Queue = struct {
     submit: *const fn (ctx: *anyopaque, t: *Ticket) void,
     gpa: std.mem.Allocator,
     io: std.Io,
+    /// Bumped by the model thread after each prefill chunk and decode round, anyone's: a
+    /// request waiting its turn behind another is not idle (Session.limit).
+    beat: ?*const std.atomic.Value(u64) = null,
 };
 
 /// Session.Runner.f for front sessions: submit, then stream until done.
@@ -125,6 +128,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     var failure: ?anyerror = null;
     var last = now(q.io);
     var prompt_seen = false;
+    var beat = if (q.beat) |b| b.load(.monotonic) else 0;
     while (true) {
         t.take();
         std.mem.swap(std.ArrayList(u32), &got, &t.out);
@@ -161,6 +165,11 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
             }
             if (failure != null) t.cancel.store(true, .release);
         }
+        // the time caps (Session.limit): a cut cancels, and the reply ends as at max_tokens
+        const b = if (q.beat) |x| x.load(.monotonic) else beat;
+        if (pings > 0 or got.items.len > 0 or b != beat) s.limit.touch();
+        beat = b;
+        if (!done and failure == null and s.limit.over()) t.cancel.store(true, .release);
         got.clearRetainingCapacity();
         if (done) break;
         std.Io.sleep(q.io, .fromMicroseconds(500), .awake) catch {};
@@ -179,7 +188,8 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     }
     if (t.err) |e| return e;
     s.looping = t.looping;
-    s.truncated = t.truncated;
+    s.truncated = t.truncated or s.limit.cut != null;
+    if (s.limit.cut != null) s.limit.note(produced);
     return produced;
 }
 
