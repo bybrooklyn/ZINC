@@ -11,7 +11,8 @@ pub const Pool = enum { vram, ram };
 pub const Vram = enum(u8) { trunk, mtp, vision, mirror, experts, step, streams, prefill, scratch, untagged };
 
 /// RAM accounts. experts and ple are read from their owners (probes); the rest are counters.
-pub const Ram = enum(u8) { experts, ple, kv, states, staging };
+/// trunk and staging are not anonymous: file pages, pinned pages.
+pub const Ram = enum(u8) { experts, ple, trunk, kv, states, drafts, gather, requests, staging };
 
 /// Live bytes and allocations of one account; `taken`: every byte ever taken (tests: a
 /// buffer freed before a snapshot still shows).
@@ -28,6 +29,22 @@ pub const Counter = struct {
     pub fn give(c: *Counter, b: u64) void {
         _ = c.bytes.fetchSub(b, .monotonic);
         _ = c.n.fetchSub(1, .monotonic);
+    }
+    /// One buffer that grows or shrinks: from `old` bytes (0: none yet) to `new` (0: freed).
+    pub fn resize(c: *Counter, old: u64, new: u64) void {
+        if (old == new) return;
+        if (old == 0) return c.take(new);
+        if (new == 0) return c.give(old);
+        if (new > old) {
+            _ = c.bytes.fetchAdd(new - old, .monotonic);
+            _ = c.taken.fetchAdd(new - old, .monotonic);
+        } else _ = c.bytes.fetchSub(old - new, .monotonic);
+    }
+    /// A figure its owner states whole (one allocation, or none at 0).
+    pub fn set(c: *Counter, b: u64) void {
+        const was = c.bytes.swap(b, .monotonic);
+        c.n.store(@intFromBool(b > 0), .monotonic);
+        if (b > was) _ = c.taken.fetchAdd(b - was, .monotonic);
     }
     pub fn get(c: *const Counter) u64 {
         return c.bytes.load(.monotonic);
@@ -63,6 +80,10 @@ pub fn ramHeld(a: Ram) Held {
     return switch (a) {
         .kv => .{ .bytes = @import("../kv/pages.zig").live_bytes.load(.monotonic), .note = "conversations, snapshots, prefix entries: a shared page once" },
         .states => .{ .bytes = ram.getPtrConst(a).get(), .note = "recurrent state, tails, rings; snapshot and prefix copies" },
+        .trunk => .{ .bytes = ram.getPtrConst(a).get(), .anon = false, .note = "the trunk the CPU runs: file pages (RssFile)" },
+        .drafts => .{ .bytes = ram.getPtrConst(a).get(), .note = "slots' MTP heads: tails, drafter buffers (states: above)" },
+        .gather => .{ .bytes = ram.getPtrConst(a).get(), .note = "prefill's gathered K/V, staged" },
+        .requests => .{ .bytes = ram.getPtrConst(a).get(), .note = "request bodies held" },
         .staging => .{ .bytes = ram.getPtrConst(a).get(), .anon = false, .note = "pinned by the driver" },
         else => .{ .bytes = ram.getPtrConst(a).get() },
     };
@@ -285,7 +306,7 @@ test "rows: counters and probes, runtime is RssAnon less the anonymous ones" {
     probe.set(.ple, P.ple);
     var buf: [max_rows]Row = undefined;
     const rs = rows(&buf, .{ .trunk = 2048 }, .{ .rss_anon = 100 << 20 });
-    try std.testing.expectEqual(@as(usize, 1 + 10 + 5 + 1), rs.len);
+    try std.testing.expectEqual(@as(usize, 1 + 10 + 9 + 1), rs.len);
     try std.testing.expectEqualStrings("trunk", rs[1].name);
     try std.testing.expectEqual(@as(?u64, 1000), rs[1].held);
     try std.testing.expectEqual(@as(?u64, 2048), rs[1].plan);
@@ -295,6 +316,25 @@ test "rows: counters and probes, runtime is RssAnon less the anonymous ones" {
     // anonymous: ple 64K, kv (whatever pages live now), states 4K; not experts, not staging
     const kv = @import("../kv/pages.zig").live_bytes.load(.monotonic);
     try std.testing.expectEqual(@as(?u64, (100 << 20) - (64 << 10) - kv - 4096), run.held);
+}
+
+test "ledger counters: a buffer that grows, and a figure set whole" {
+    var c: Counter = .{};
+    c.resize(0, 100);
+    c.resize(100, 300);
+    c.resize(300, 200);
+    try std.testing.expectEqual(@as(u64, 200), c.get());
+    try std.testing.expectEqual(@as(u64, 1), c.n.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 300), c.taken.load(.monotonic));
+    c.resize(200, 0);
+    try std.testing.expectEqual(@as(u64, 0), c.get());
+    try std.testing.expectEqual(@as(u64, 0), c.n.load(.monotonic));
+    c.set(50);
+    c.set(20);
+    try std.testing.expectEqual(@as(u64, 20), c.get());
+    try std.testing.expectEqual(@as(u64, 1), c.n.load(.monotonic));
+    c.set(0);
+    try std.testing.expectEqual(@as(u64, 0), c.n.load(.monotonic));
 }
 
 test "status fields in bytes" {
