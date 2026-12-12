@@ -137,10 +137,12 @@ pub const Hold = struct {
     }
 };
 
-/// Free VRAM covers `need` beside what the rest of zn has asked to keep; else ask the
-/// governor for it (placement.mtp_want: the expert cache shrinks) and wait.
+/// Free VRAM covers `need` beside what the rest of zn has asked to keep (the operator's
+/// keep when set: the cache leaves it, its band and `need`); else ask the governor for it
+/// (placement.mtp_want: the expert cache shrinks) and wait.
 pub fn room(gpu: *Gpu, need: u64) bool {
-    const ok = gpu.freeVram() >= need + placement.headroom / 2 + placement.mtp_pending;
+    const keep = placement.keepSet() orelse placement.headroom / 2;
+    const ok = gpu.freeVram() >= need + keep + placement.mtp_pending;
     placement.mtp_want.store(if (ok) 0 else need, .monotonic);
     return ok;
 }

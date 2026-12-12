@@ -118,9 +118,10 @@ pub const Mtp = struct {
         const was = gpu.weights;
         gpu.weights = .mtp; // the ledger's account (mem.zig)
         defer gpu.weights = was;
-        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true, .acct = .mtp }) catch return;
+        const keep = engine.placement.keepBytes(); // the operator's VRAM for other programs
+        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true, .acct = .mtp, .reserve = (512 << 20) + keep }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
-            if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20)) continue;
+            if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20) + keep) continue;
             (if (engine.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
         }
         if (self.dev != null) {

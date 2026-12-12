@@ -59,7 +59,9 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     // the trunk's tier (ZINC_GPU_WEIGHTS=bf16|q8 overrides): tiered puts hyper and GDN bf16
     const free_at_start = gpu.freeVram();
     const p = try plan.startup(model, free_at_start, out);
-    const reserve: u64 = 512 << 20;
+    // the upload's own reserve, and the operator's keep (here and in the retry: pending.opts)
+    const keep = engine.placement.keepBytes();
+    const reserve: u64 = (512 << 20) + keep;
     const q8 = p.tier != .bf16;
     if (p.tier == .tiered) engine.gpu_prec.auto_exact = engine.gpu_prec.roomy_exact;
     const shown: c_int = if (spec.mode == .auto and hal.Backend.picked_ordinal >= 0) hal.Backend.picked_ordinal else spec.ordinal;
@@ -89,6 +91,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         pending_model = model;
         pending_out = out;
         try engine.offload.formatShortfall(out, free_at_start, s);
+        if (keep > 0) try out.print("zn: WARNING: part of the trunk stays on the CPU so that {d} MiB of VRAM stay free for other programs (vram keep)\n", .{keep >> 20});
     } else {
         pending = .{};
         pending_gpu = null;

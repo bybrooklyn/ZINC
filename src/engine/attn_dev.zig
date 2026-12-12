@@ -100,8 +100,13 @@ pub var plan_grant: usize = 0;
 pub var long_from: usize = @import("placement.zig").working;
 /// What a long context's mirror wants: every layer's f32 index keys at --ctx (keysGrant).
 pub var long_keys: usize = 0;
-/// VRAM the mirror leaves free (scratch allocated later).
+/// VRAM the mirror leaves free (scratch allocated later); the operator's keep instead when
+/// set (keepFree: the expert cache leaves that plus its band and the mirror's room).
 pub var vram_keep: usize = 256 << 20;
+
+fn keepFree() usize {
+    return @intCast(@import("placement.zig").keepSet() orelse vram_keep);
+}
 /// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
 pub var idx_fp8 = false;
 /// Keys-only layers when whole ones do not fit (ZINC_IDX_KEYS=0 at use: off, those on the CPU).
@@ -401,8 +406,9 @@ pub const AttnDev = struct {
             var want: usize = 0;
             for (a.layers) |l| want += @intFromBool(l != null);
             const planned = @max(plan_grant, a.long_held, std.math.mul(usize, a.own_cap orelse max_cap, want * m.tokBytes()) catch std.math.maxInt(usize));
-            if (grant) |g| g(@min(planned, (n + more + @max(min_room, n / 4)) * want * m.tokBytes()), vram_keep);
-            const avail = if (B.memInfo()) |mi| mi.free -| vram_keep else std.math.maxInt(usize);
+            const keep = keepFree();
+            if (grant) |g| g(@min(planned, (n + more + @max(min_room, n / 4)) * want * m.tokBytes()), keep);
+            const avail = if (B.memInfo()) |mi| mi.free -| keep else std.math.maxInt(usize);
             const bud = budget orelse @min(avail, planned, a.limit);
             const sh0 = m.shape(nv4, a.f8_cfg);
             const rm = @max(min_room, n / 4);

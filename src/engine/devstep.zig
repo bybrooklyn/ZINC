@@ -1326,6 +1326,7 @@ pub fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
 /// The VRAM expert cache for bitplane experts: the startup plan's size (placement.zig), else
 /// The VRAM expert cache for bitplane experts: the startup plan's size (placement.zig), else
 /// what VRAM is left keeping 700 MB, at most 3 GB (ZINC_XCACHE_MB sets it; 0 turns it off).
+/// The operator's keep comes off free VRAM, and its cap bounds layers and slots together.
 /// Its size decides which experts run on the GPU, not the logits (xexact.cuh replays the
 /// CPU's kernels); the default is whole 256 MB steps and min_slots a layer (placement's
 /// measurement), and it is printed. The adaptive runtime (xadapt) may later grow 1-7
@@ -1334,13 +1335,15 @@ pub fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
-    const nres = residentLayers(gpu, model);
     const per = xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, bpx.widest(model)) * c.num_experts;
-    const mb: u64 = if (libc.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres, per) else blk: {
-        const free = gpu.freeVram();
+    const cap = placement.cacheMax() orelse std.math.maxInt(u64);
+    const nres = @min(residentLayers(gpu, model), cap / per);
+    const room = ((cap - nres * per) / xcache.slab_bytes * xcache.slab_bytes) >> 20; // MB the slots may take, whole slabs
+    const mb: u64 = @min(room, if (libc.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres, per) else blk: {
+        const free = gpu.freeVram() -| placement.keepBytes();
         const keep: u64 = 700 << 20;
-        break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
-    };
+        break :blk if (free > keep) @min((free - keep) >> 20, 3072, room) / 256 * 256 else 0;
+    });
     if (mb == 0 and nres == 0 and !xcache.keep_empty) return null;
     const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k, opts: {
         var o = xcache.envOpts();
@@ -1378,7 +1381,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
 /// still to come (the desktop may have grown since). Pure arithmetic on (plan, free,
 /// nres, per, slot) so tests can check plan-vs-built agreement without a GPU.
 fn plannedMb(p: placement.Plan, free: u64, nres: usize, per: u64, slot: u64, layers: usize) u64 {
-    const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + nres * per;
+    const keep = placement.headroom + p.keep + p.attn_bytes + placement.mtp_pending + nres * per;
     const mb = @min(p.xcache_mb, (free -| keep) >> 20) / 256 * 256;
     if (nres >= layers) return 0;
     return if ((mb << 20) / slot / (layers - nres) >= placement.min_slots) mb else 0;
@@ -1396,7 +1399,7 @@ fn residentLayers(gpu: *Gpu, model: *const Model) usize {
     if (want == 0) return 0;
     const c = &model.cfg;
     const per = xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, bpx.widest(model)) * c.num_experts;
-    const keep = placement.headroom + placement.mtp_pending + (if (placement.current) |p| p.attn_bytes else 0);
+    const keep = placement.headroom + placement.keepBytes() + placement.mtp_pending + (if (placement.current) |p| p.attn_bytes else 0);
     return @min(want, model.layers.len, (gpu.freeVram() -| keep) / per);
 }
 

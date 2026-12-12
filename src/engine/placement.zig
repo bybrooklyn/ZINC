@@ -114,9 +114,13 @@ pub const Want = struct {
     kv: enum { bf16, nvfp4, int8 } = .bf16, // the KV codec the mirror is sized for (--kv)
     borrow: bool = false, // the cache may hold the mirror's unbuilt room (xadapt.borrow)
     adaptive: bool = false, // xadapt's runtime budgets: 1-7 slots a layer, 64 MB grains (never the startup plan)
+    keep: ?u64 = null, // VRAM left free for other programs (keepSet): planned as if taken
+    xcache_max: ?u64 = null, // most VRAM the routed experts hold, slots and resident layers (cacheMax)
 
     pub fn fromEnv(w: Want) Want {
         var o = w;
+        if (o.keep == null) o.keep = envMiB("ZINC_VRAM_KEEP_MB");
+        if (o.xcache_max == null) o.xcache_max = envMiB("ZINC_XCACHE_MAX_MB");
         if (env("ZINC_GPU_WEIGHTS")) |v| o.trunk = if (std.mem.eql(u8, v, "bf16")) .bf16 else if (std.mem.eql(u8, v, "q8")) .q8 else .auto;
         if (env("ZINC_XCACHE_MB")) |v| o.xcache_mb = std.fmt.parseInt(u64, v, 10) catch 0;
         if (env("ZINC_XRES_LAYERS")) |v| o.xres_layers = std.fmt.parseInt(usize, v, 10) catch 0;
@@ -135,8 +139,34 @@ fn env(name: [*:0]const u8) ?[]const u8 {
     return if (libc.getenv(name)) |v| std.mem.span(v) else null;
 }
 
+/// A size in MiB ("3072"; "3G" too), bytes; null if unset or unreadable.
+fn envMiB(name: [*:0]const u8) ?u64 {
+    return parseSize(env(name) orelse return null);
+}
+
+/// VRAM the operator keeps free for other programs (issue 74), null: unset. serve resolves
+/// --vram-keep, ZINC_VRAM_KEEP_MB and config.json's vram_keep_mib into want.keep; other
+/// commands read the environment. Set, it is the runtime margin (xadapt.keepFor) and
+/// everything sized at start plans around it as if another program held it.
+pub fn keepSet() ?u64 {
+    return want.keep orelse envMiB("ZINC_VRAM_KEEP_MB");
+}
+
+/// keepSet, 0 when unset: what start-time sizing takes off free VRAM.
+pub fn keepBytes() u64 {
+    return keepSet() orelse 0;
+}
+
+/// Most VRAM the routed experts may hold, the cache's slots and resident layers together
+/// (--expert-cache-max, ZINC_XCACHE_MAX_MB, config's expert_cache_max_mib), null: no cap.
+pub fn cacheMax() ?u64 {
+    return want.xcache_max orelse envMiB("ZINC_XCACHE_MAX_MB");
+}
+
 pub const Plan = struct {
     vram: ?u64 = null, // free at planning; null: no GPU
+    keep: u64 = 0, // of it, left for other programs (Want.keep)
+    xcache_max: ?u64 = null, // the experts' VRAM cap (Want.xcache_max)
     ram: ?u64 = null, // null: unknown
     tier: Tier = .int8,
     trunk_bytes: u64 = 0,
@@ -175,7 +205,11 @@ pub fn plan(z: Sizes, free_vram: ?u64, free_ram: ?u64, w: Want) Plan {
     return p;
 }
 
-fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
+fn vram(p: *Plan, z: Sizes, free_vram: u64, w: Want) void {
+    // the operator's keep is planned as if another program held it (zn started second)
+    p.keep = w.keep orelse 0;
+    p.xcache_max = w.xcache_max;
+    const v = free_vram -| p.keep;
     // the mirror for the first 16K tokens comes before the trunk's upgrade (CPU attention
     // at 8K measured 37 tok/s against 50 on the GPU), the rest of the context after it.
     // The mirror is sized in the session's KV codec (--kv int8: fewer bytes a token).
@@ -260,7 +294,13 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         p.gather_bytes = @min(left - k, z.gather);
         left -= k + p.gather_bytes;
     }
-    const e = split(z, left, w);
+    var wc = w; // the cap bounds pinned layers and a pinned cache too (as devstep builds them)
+    if (w.xcache_max) |c| {
+        const per = z.slot * z.experts;
+        if (w.xres_layers) |n| wc.xres_layers = if (per == 0) n else @min(n, c / per);
+        if (w.xcache_mb) |mb| wc.xcache_mb = @min(mb, (c -| (wc.xres_layers orelse 0) * per) / MiB);
+    }
+    const e = split(z, @min(left, w.xcache_max orelse left), wc);
     p.xres_layers = e.layers;
     p.xres_bytes = e.layers * z.slot * z.experts;
     p.xcache_mb = e.cache_mb;
@@ -324,13 +364,16 @@ fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
 pub fn format(p: Plan, out: *std.Io.Writer) !void {
     try out.writeAll("zn: plan:");
     if (p.vram) |v| {
-        try out.print(" VRAM {d:.1} GiB free: trunk {t} {d:.2} GiB{s}", .{ gib(v), p.tier, gib(p.trunk_bytes), if (p.trunk_fits) "" else " (does not all fit)" });
+        try out.print(" VRAM {d:.1} GiB free", .{gib(v)});
+        if (p.keep > 0) try out.print(" ({d} MiB of it kept for other programs)", .{p.keep / MiB});
+        try out.print(": trunk {t} {d:.2} GiB{s}", .{ p.tier, gib(p.trunk_bytes), if (p.trunk_fits) "" else if (p.keep > 0) " (does not all fit beside what is kept free)" else " (does not all fit)" });
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the working context)" });
         if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: index keys alone for more layers, up to {d}K; {d:.2} GiB reserved)", .{ p.ctx / 1024, gib(p.attn_bytes + p.gather_bytes) });
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB{s}", .{ gib(p.mtp_bytes), if (p.mtp_x) " (its experts too)" else " (its experts on the host)" });
         if (p.dflash_bytes > 0) try out.print(", DFlash2 drafter {d:.2} GiB", .{gib(p.dflash_bytes)});
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache (0 slots/layer)") else try out.print(", expert cache {d} MB ({d} slots/layer, {d} total){s}", .{ p.xcache_mb, p.xcache_slots, p.xcache_total, if (p.xcache_pinned) " pinned" else "" });
+        if (p.xcache_max) |m| try out.print(" (experts at most {d} MiB of VRAM)", .{m / MiB});
         try out.writeAll(";");
     }
     if (p.ram) |r| {
@@ -599,6 +642,10 @@ test "the line names every decision" {
 
 /// Said at startup, in /health and /zinc/stats when the experts are only file-mapped.
 pub const not_resident = "zn: WARNING: experts not resident (not locked, no cgroup floor, no RAM copy): the first token after idle will be slow (seconds); `zn doctor` shows the options";
+
+test {
+    _ = @import("placement_keep_test.zig");
+}
 
 test "a context near 2^64 plans without overflow (a hand-edited config.json)" {
     for ([_]usize{ 1 << 44, 1 << 62, std.math.maxInt(usize) }) |ctx| {

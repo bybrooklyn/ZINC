@@ -242,6 +242,11 @@ pub fn zincTestGlobal(i: usize) ?Global {
             hOptUsize(&h, compact_run.test_max_tokens);
             break :blk .{ .name = "compact_run.test_max_tokens", .hash = h.final() };
         },
+        27 => blk: {
+            hOptU(&h, placement.want.keep);
+            hOptU(&h, placement.want.xcache_max);
+            break :blk .{ .name = "placement.want (vram knobs)", .hash = h.final() };
+        },
         else => null,
     };
 }
