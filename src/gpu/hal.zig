@@ -700,7 +700,9 @@ const Dispatch = struct {
         if (vulkan() or hip or metal) return null;
         return Cuda.hostMap(p);
     }
-    /// Pinned host memory, counted in RAM's `staging`.
+    /// Pinned host memory, counted in RAM's `staging`. Not in RssAnon: CUDA's pinned pages
+    /// are the driver's shared mapping (RssShmem; 12-12, 3070 Ti: a touched 64 MiB ring
+    /// moved RssAnon 0, RssShmem 64 MiB), so the ledger keeps staging out of `runtime`.
     pub fn allocHostRing(bytes: usize) !HostRing {
         const r = if (vulkan()) try Vk.allocHostRing(bytes) else try Cuda.allocHostRing(bytes);
         mem.ram.getPtr(.staging).take(r.bytes);

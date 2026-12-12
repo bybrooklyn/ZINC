@@ -134,6 +134,40 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
     }
 }
 
+test "VRAM ledger: a pinned host ring, touched, and RssAnon (staging is counted apart)" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});
+    defer gpu.deinit();
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const Rss = struct {
+        anon: u64,
+        file: u64,
+        shmem: u64,
+        fn now() @This() {
+            var buf: [8 * 1024]u8 = undefined;
+            const t = mem.selfStatus(&buf);
+            return .{ .anon = mem.field(t, "RssAnon").?, .file = mem.field(t, "RssFile").?, .shmem = mem.field(t, "RssShmem").? };
+        }
+    };
+    const n = 64 << 20;
+    const st0 = mem.ram.getPtrConst(.staging).get();
+    const r0 = Rss.now();
+    var ring = try hal.Backend.allocHostRing(n);
+    defer hal.Backend.freeHostRing(&ring);
+    const p: [*]u8 = @ptrCast(ring.host_ptr.?);
+    for (0..n / 4096) |i| p[i * 4096] = 1; // every page touched
+    const r1 = Rss.now();
+    try testing.expectEqual(st0 + n, mem.ram.getPtrConst(.staging).get());
+    const d = struct {
+        fn of(a: u64, b: u64) i64 {
+            return @as(i64, @intCast(b)) - @as(i64, @intCast(a));
+        }
+    };
+    std.debug.print("pinned ring of {d} MiB ({s}): RssAnon {d} KiB, RssFile {d} KiB, RssShmem {d} KiB\n", .{ n >> 20, if (hal.vulkan()) "vulkan" else "cuda", @divTrunc(d.of(r0.anon, r1.anon), 1024), @divTrunc(d.of(r0.file, r1.file), 1024), @divTrunc(d.of(r0.shmem, r1.shmem), 1024) });
+    // the ledger takes staging out of RssAnon's sum (mem.zig: anon = false): it must not be there
+    try testing.expect(d.of(r0.anon, r1.anon) < n / 4);
+}
+
 test "VRAM ledger: NVML's figure for zn covers its accounts and the kernels (the context row)" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});

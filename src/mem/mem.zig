@@ -243,11 +243,13 @@ pub fn table(rs: []const Row, t: Totals, out: *std.Io.Writer) !void {
 pub fn procAnon() struct { rss_anon: ?u64, swap: ?u64 } {
     if (builtin.os.tag != .linux) return .{ .rss_anon = null, .swap = null };
     var buf: [8 * 1024]u8 = undefined;
-    const text = readSelfStatus(&buf);
+    const text = selfStatus(&buf);
     return .{ .rss_anon = field(text, "RssAnon"), .swap = field(text, "VmSwap") };
 }
 
-fn readSelfStatus(buf: []u8) []const u8 {
+/// /proc/self/status into buf (Linux; "" when unreadable).
+pub fn selfStatus(buf: []u8) []const u8 {
+    if (builtin.os.tag != .linux) return "";
     const linux = std.os.linux;
     const fd: i32 = @intCast(@as(isize, @bitCast(linux.open("/proc/self/status", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0))));
     if (fd < 0) return "";
