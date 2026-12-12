@@ -982,6 +982,8 @@ pub const Scheduler = struct {
             ss.st.trunk = null;
             ss.st.gpu = null;
         };
+        // the trunk now runs from host memory: the ledger's trunk RAM row says so
+        @import("../engine/offload.zig").noteHost(@import("../engine/offload.zig").needed(s.model));
     }
 
     /// Retire a ticket whose slot was already released (parked): free its
