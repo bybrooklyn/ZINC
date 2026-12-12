@@ -153,7 +153,11 @@ pub const Checkpoint = struct {
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, shard });
                 try self.addFile(io, path);
             }
-        } else |_| {
+        } else |e| {
+            if (e != error.FileNotFound) {
+                diag.set("cannot read {s}: {s}", .{ index_path, @errorName(e) });
+                return e;
+            }
             const path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors", .{dir});
             try self.addFile(io, path);
         }
@@ -246,6 +250,24 @@ test "checkpoint: overflowing or empty shapes are errors, not panics" {
     try c2.addSafetensors(odd);
     try std.testing.expectError(Error.ShapeMismatch, c2.mat("s", &.{}));
     try std.testing.expectError(Error.ShapeMismatch, c2.mat("z", &.{ 4, 0 }));
+}
+
+test "checkpoint: an unreadable index is named, not treated as missing" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "m/model.safetensors.index.json");
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/m", .{tmp.sub_path});
+    defer a.free(dir);
+    if (Checkpoint.openDir(io, a, dir)) |c| {
+        var cc = c;
+        cc.deinit();
+        return error.TestUnexpectedResult;
+    } else |e| {
+        try std.testing.expect(e != error.FileNotFound);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, diag.last, "model.safetensors.index.json") != null);
 }
 
 test "checkpoint index: shard names stay in the directory, tensors appear once" {
