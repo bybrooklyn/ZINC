@@ -155,6 +155,47 @@ const Rec = struct {
 };
 
 const slow_call = "<tool_call>\n<function=slow>\n</function>\n</tool_call>";
+
+/// 39 digits + " rest...": byte 39 is a space, exactly the last shown byte at
+/// max_result 40, so the clip note's newline joins it in one pre-token piece.
+fn clipFull(a: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..39) |i| try out.append(a, @intCast('0' + i % 10));
+    try out.appendSlice(a, " rest of the page and more text\n");
+    return out.items;
+}
+
+const ClipSpace = struct {
+    fn call(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+        const full = try clipFull(c.arena);
+        c.send(full[0..40]); // emit exactly the shown prefix, as run_code does via capEmit
+        return .{ .text = full, .summary = "Clipped" };
+    }
+};
+
+/// Byte-level (GPT-2 unicode) tokenizer minimal for B6: printable ASCII +
+/// newline, plus merges: id 0 = \u{120} (space), 95 = \u{10a} (newline),
+/// 96 = their merge (space+newline one token, as in the real vocabulary).
+fn b6Tokenizer(gpa: std.mem.Allocator) !@import("../tok/bpe.zig").Tokenizer {
+    var vocab: std.ArrayList([]const u8) = .empty;
+    defer vocab.deinit(gpa);
+    errdefer for (vocab.items) |t| gpa.free(t);
+    for (0x20..0x7f) |ci| {
+        const tok: []const u8 = if (ci == ' ') "\u{120}" else &.{@intCast(ci)};
+        try vocab.append(gpa, try gpa.dupe(u8, tok));
+    }
+    try vocab.append(gpa, try gpa.dupe(u8, "\u{10a}")); // 95: newline
+    try vocab.append(gpa, try gpa.dupe(u8, "\u{120}\u{10a}")); // 96: space+newline
+    for ([_][]const u8{ "<|im_end|>", "<|im_start|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|endoftext|>" }) |s|
+        try vocab.append(gpa, try gpa.dupe(u8, s)); // 97..103
+    const t = try @import("../tok/bpe.zig").Tokenizer.init(gpa, vocab.items, &.{.{ 0, 95, 96 }}, &.{
+        .{ "<|im_end|>", 97 },     .{ "<|im_start|>", 98 }, .{ "<think>", 99 },
+        .{ "</think>", 100 },      .{ "<tool_call>", 101 }, .{ "</tool_call>", 102 },
+        .{ "<|endoftext|>", 103 },
+    });
+    for (vocab.items) |v| gpa.free(v); // init duped them
+    return t;
+}
 const die_call = "<tool_call>\n<function=die>\n</function>\n</tool_call>";
 
 test "streamed tool result: fed tokens prefix the final text; a dying tool rolls back" {
@@ -215,6 +256,7 @@ test "streamed prefill: driver failure rolls back; cap stops streaming; parallel
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    try reg.add(.{ .name = "clipsp", .description = "c", .schema = "{}", .call = ClipSpace.call });
     // item 5: OOM/failure before finish: the worker is joined and rolled back
     {
         var rec: Rec = .{ .fail_at = 5 };
@@ -245,6 +287,24 @@ test "streamed prefill: driver failure rolls back; cap stops streaming; parallel
         const fed_text = try tok.decode(a, rec.fed.items);
         try testing.expect(fed_text.len <= 40 + 8); // a token can straddle by <1 piece
         try testing.expect(std.mem.indexOf(u8, o.steps[0].text, "[... cut:") != null);
+    }
+    // B6: a space exactly at the cap joins the clip note's newline into one
+    // token; the streamed tail + note must equal the one-segment encoding
+    {
+        var rec: Rec = .{};
+        defer rec.deinit();
+        var btok = try b6Tokenizer(testing.allocator);
+        defer btok.deinit();
+        var script: Script = .{ .tok = &btok, .replies = &.{ "<tool_call>\n<function=clipsp>\n</function>\n</tool_call>", "done" } };
+        var ev: Events = .{ .a = a };
+        const tenv: tool.Env = .{ .max_result = 40 };
+        var o = try loop.run(testing.allocator, .{ .tok = &btok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller() }, .{ .prompt = try btok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 0), rec.rollbacks);
+        try testing.expectEqual(@as(usize, 1), rec.finishes);
+        const segs = [_]loop.Seg{.{ .text = o.steps[0].text, .special = false }};
+        const want = try btok.encodeSegments(a, &segs);
+        try std.testing.expectEqualSlices(u32, want, rec.fed.items);
     }
     // item 8 (corrected): a parallel env still streams a single-call round
     // (serial); only a multi-call parallel round never streams.
@@ -439,8 +499,10 @@ test "updates: content with tool_calls in one round, two rounds, second-only, no
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 1 }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
         try testing.expectEqual(@as(usize, 1), o.content_parts.len);
-        try testing.expectEqualStrings("", o.content_parts[0]);
-        try testing.expectEqualStrings("", o.content);
+        // the only step is also the last: its call did not run, and B5 says so, in its part too
+        try testing.expect(std.mem.indexOf(u8, o.content, "[Stopped: the step limit was reached") != null);
+        try testing.expectEqualStrings(o.content, o.content_parts[0]);
+        try testing.expectEqualStrings("length", o.finish());
     }
 }
 
@@ -475,6 +537,28 @@ test "a client tool ends the turn; the step limit ends it without tools" {
         const p1 = try tok.decode(a, script.prompts.items[1]);
         try testing.expect(std.mem.endsWith(u8, p1, "<|im_start|>assistant\n<think>"));
     }
+}
+
+test "B5: a tool call on the last step is not dropped silently (finish length, note)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    var script: Script = .{ .tok = &tok, .replies = &.{call_rf} };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 2 }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqualStrings("length", o.finish());
+    try testing.expect(std.mem.endsWith(u8, o.content, "\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]"));
+    // a stored conversation rebuilds its text from the parts (conv_tools.run): the note is there too
+    try testing.expect(std.mem.endsWith(u8, o.content_parts[o.content_parts.len - 1], "[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]"));
+    try testing.expectEqual(@as(usize, 1), o.steps.len);
 }
 
 test "answer now during a tool round cancels the call (pairing kept) and an answer follows" {

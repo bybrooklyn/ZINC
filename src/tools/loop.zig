@@ -419,6 +419,12 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         o.truncated = r.truncated;
         o.stop = r.stop;
         if (r.answered_now) o.answered_now = true; // its thinking was closed: an answer, not a tool round
+        if (last and r.calls.len > 0) {
+            // the last step still called a tool: say so, never drop it silently
+            o.truncated = true;
+            // through the tee: content, this round's part (what a stored conversation keeps) and out
+            try sink.send(.{ .content = "\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]" });
+        }
         if (r.calls.len == 0 or last) break;
         // a truncated generation that already completed calls still runs them (below),
         // then ends: dropping completed calls would lose their tool_start/tool_end.
@@ -729,14 +735,10 @@ const Streamer = struct {
             s.fail();
             return;
         };
-        if (s.at < shown.len) {
-            s.feedTail(shown[s.at..]) catch {
-                s.fail();
-                return;
-            };
-        }
-        if (shown.len < text.len) {
-            s.feedTail(text[shown.len..]) catch {
+        // one feed: the tail and the clip note tokenize as one segment, as
+        // the next step encodes them, so the session state can be reused
+        if (s.at < text.len) {
+            s.feedTail(text[s.at..]) catch {
                 s.fail();
                 return;
             };
