@@ -10,6 +10,7 @@ const State = @import("state.zig").State;
 const Snapshot = @import("snapshot.zig").Snapshot;
 const Image = @import("session.zig").Image;
 const conv_store = @import("conv_store.zig");
+const mem = @import("../mem/mem.zig");
 
 pub const Entry = struct {
     tokens: []u32,
@@ -104,6 +105,7 @@ pub const Cache = struct {
     every: usize = 1024,
     clock: u64 = 0,
     held: usize = 0,
+    copies: usize = 0, // held's copied state; the rest KV pages (the ledger's notes, mem.zig)
     hits: u64 = 0,
     puts: u64 = 0,
     evictions: u64 = 0,
@@ -123,6 +125,8 @@ pub const Cache = struct {
     }
 
     pub fn deinit(c: *Cache) void {
+        mem.prefix_states.resize(c.copies, 0);
+        mem.prefix_kv.resize(c.held - c.copies, 0);
         for (c.entries.items) |e| c.drop(e);
         c.entries.deinit(c.gpa);
         c.by_key.deinit(c.gpa);
@@ -315,6 +319,12 @@ pub const Cache = struct {
 
     /// held: the copies plus every KV page, each once.
     fn account(c: *Cache, e: *Entry, dir: i2) void {
+        const was = .{ c.copies, c.held - c.copies };
+        defer {
+            mem.prefix_states.resize(was[0], c.copies);
+            mem.prefix_kv.resize(was[1], c.held - c.copies);
+        }
+        if (dir > 0) c.copies += e.snap.copy_bytes else c.copies -= e.snap.copy_bytes;
         if (dir > 0) c.held += e.snap.copy_bytes else c.held -= e.snap.copy_bytes;
         for (e.snap.layers) |l| if (l.kv) |kv| for (kv) |r| for (r.pages.items) |p| {
             const k = @intFromPtr(p);
@@ -428,6 +438,38 @@ test "prefix cache: a longest proper prefix restores; past the budget unrestored
     c.shrinkTo(0);
     try testing.expectEqual(@as(usize, 1), c.entries.items.len);
     try testing.expectEqual(Kind.pinned, c.entries.items[0].kind);
+}
+
+test "ledger: the prefix cache's notes on kv and states follow held; deinit gives them back" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer m.deinit();
+    var toks: [24]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
+    var st = try State.init(gpa, &m);
+    defer st.deinit();
+    const k0 = mem.prefix_kv.get();
+    const s0 = mem.prefix_states.get();
+    var c = Cache.init(gpa, std.math.maxInt(usize));
+    c.min_len = 8;
+    _ = try m.prefill(&st, toks[0..16], false, null);
+    try c.put(&st, toks[0..16]);
+    _ = try m.prefill(&st, toks[16..24], false, null);
+    try c.put(&st, &toks);
+    try testing.expect(c.copies > 0 and c.held > c.copies);
+    try testing.expectEqual(s0 + c.copies, mem.prefix_states.get());
+    try testing.expectEqual(k0 + c.held - c.copies, mem.prefix_kv.get());
+    c.budget = c.held - 1; // one entry goes
+    c.shrinkTo(c.budget);
+    try testing.expectEqual(@as(u64, 1), c.evictions);
+    try testing.expectEqual(s0 + c.copies, mem.prefix_states.get());
+    try testing.expectEqual(k0 + c.held - c.copies, mem.prefix_kv.get());
+    c.deinit(); // the other entry, never evicted
+    try testing.expectEqual(s0, mem.prefix_states.get());
+    try testing.expectEqual(k0, mem.prefix_kv.get());
 }
 
 test "prefix cache: a periodic entry over a quarter of the budget is refused before any copy" {

@@ -56,6 +56,11 @@ pub var ram: std.EnumArray(Ram, Counter) = .initFill(.{});
 /// VRAM the kernel modules took at Gpu.init (free before and after loading them).
 pub var kernels: std.atomic.Value(u64) = .init(0);
 
+/// The prefix cache's share of kv (its KV pages, each once) and of states (its copies): a
+/// note on those rows, not a row (prefix_cache.zig keeps them).
+pub var prefix_kv: Counter = .{};
+pub var prefix_states: Counter = .{};
+
 /// What a probe reads: bytes held, and whether they are anonymous (in RssAnon).
 pub const Held = struct { bytes: u64, anon: bool = true, note: []const u8 = "" };
 /// RAM accounts whose owner reads its own figure (set by the owner; atomics only).
@@ -100,8 +105,8 @@ pub const Planned = struct {
     conversations: ?u64 = null,
 };
 
-/// held null: nothing loaded (`zn plan`).
-pub const Row = struct { pool: Pool, name: []const u8, held: ?u64, plan: ?u64 = null, note: []const u8 = "" };
+/// held null: nothing loaded (`zn plan`). prefix: the prefix cache's share of held.
+pub const Row = struct { pool: Pool, name: []const u8, held: ?u64, plan: ?u64 = null, note: []const u8 = "", prefix: ?u64 = null };
 
 /// Pool lines. vram: null without a GPU; ram: null without /proc (RssAnon).
 pub const Totals = struct {
@@ -135,6 +140,10 @@ pub fn rows(buf: *[max_rows]Row, p: Planned, t: Totals) []Row {
             .experts => p.experts_ram,
             .ple => p.ple,
             .kv => p.conversations,
+            else => null,
+        }, .prefix = switch (a) {
+            .kv => prefix_kv.get(),
+            .states => prefix_states.get(),
             else => null,
         } };
         n += 1;
@@ -186,12 +195,17 @@ pub fn table(rs: []const Row, t: Totals, out: *std.Io.Writer) !void {
     try out.writeAll("pool  account   held      plan      note\n");
     var held: std.EnumArray(Pool, u64) = .initFill(0);
     for (rs) |r| {
-        var buf: [160]u8 = undefined;
+        var buf: [200]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         w.print("{s:<6}{s:<10}", .{ @tagName(r.pool), r.name }) catch {};
         cell(r.held, &w) catch {};
         cell(r.plan, &w) catch {};
         w.writeAll(r.note) catch {};
+        if (r.prefix) |x| if (x > 0) {
+            w.writeAll(if (r.note.len > 0) "; prefix cache " else "prefix cache ") catch {};
+            fmtSize(x, &w) catch {};
+            w.writeAll(" of it") catch {};
+        };
         try out.print("{s}\n", .{std.mem.trimEnd(u8, w.buffered(), " ")});
         if (!std.mem.eql(u8, r.name, "runtime")) held.getPtr(r.pool).* += r.held orelse 0;
     }
@@ -335,6 +349,29 @@ test "ledger counters: a buffer that grows, and a figure set whole" {
     try std.testing.expectEqual(@as(u64, 1), c.n.load(.monotonic));
     c.set(0);
     try std.testing.expectEqual(@as(u64, 0), c.n.load(.monotonic));
+}
+
+test "ledger rows: the prefix cache's share is a note on kv and states, not a row" {
+    const saved = .{ ram, probe, prefix_kv, prefix_states };
+    defer {
+        ram = saved[0];
+        probe = saved[1];
+        prefix_kv = saved[2];
+        prefix_states = saved[3];
+    }
+    ram = .initFill(.{});
+    probe = .initFill(null);
+    ram.getPtr(.states).take(8 << 20);
+    prefix_kv.take(3 << 20);
+    prefix_states.take(1 << 20);
+    var buf: [max_rows]Row = undefined;
+    const rs = rows(&buf, .{}, .{});
+    for (rs) |r| try std.testing.expect(!std.mem.startsWith(u8, r.name, "prefix"));
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try table(rs, .{}, &aw.writer);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "a shared page once; prefix cache 3.0M of it\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "ram   states    8.0M      -         recurrent state, tails, rings; snapshot and prefix copies; prefix cache 1.0M of it\n") != null);
 }
 
 test "status fields in bytes" {
