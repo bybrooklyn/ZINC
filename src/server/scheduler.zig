@@ -5,6 +5,7 @@
 //! streams. Prompts restore shared prefixes from the prefix cache, and leave them there at
 //! the end of their system turns or where they part from another conversation.
 const std = @import("std");
+const builtin = @import("builtin");
 const engine = @import("../engine/model.zig");
 const batch = @import("../engine/batch.zig");
 const BatchDev = @import("../engine/batch_dev.zig").BatchDev;
@@ -18,6 +19,7 @@ const Snapshot = @import("../engine/snapshot.zig").Snapshot;
 const Saver = @import("../engine/disk_saver.zig").Saver;
 const decode = @import("decode.zig");
 const Drafts = @import("drafts.zig").Drafts;
+const kv_share = @import("kv_share.zig");
 const Ticket = lane.Ticket;
 const Session = engine.Session;
 const shutdown = @import("../sys/shutdown.zig");
@@ -31,6 +33,10 @@ pub const Options = struct {
     mtp: ?*engine.Mtp = null,
     /// Conversations idle this long are saved (slots' conv store), checked when idle.
     conv_idle_ns: u64 = 5 * 60 * std.time.ns_per_s,
+    /// A request waiting for the KV share (kv_share.zig) gives up after this (503/529):
+    /// serve passes its --queue-timeout. Its client gets a keep-alive every mem_ping_ms.
+    mem_wait_ms: u64 = 600_000,
+    mem_ping_ms: u64 = 5_000,
 };
 
 pub const ParkHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
@@ -78,6 +84,12 @@ pub const Scheduler = struct {
     spec_cut: u64 = 0, // drafts cut short (a real request, a newer draft, a leaving client)
     spec_tokens: u64 = 0, // tokens drafts prefilled
     spec_skipped: u64 = 0, // drafts refused (busy, no room, memory)
+    // the KV share (kv_share.zig)
+    ended: u64 = 0, // requests retired: one waiting for memory tries again when it moves
+    mem_waits: u64 = 0, // requests that waited for memory
+    mem_timeouts: u64 = 0, // and gave up
+    reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
+    kv_high: usize = 0, // the most KV page bytes seen after a tick (pages.live_bytes)
     // serve's system prompt prefix (warm): pending (under `lock`), then the last result
     warm_ids: ?[]u32 = null,
     warmed: Warmed = .{},
@@ -212,6 +224,11 @@ pub const Scheduler = struct {
         const ss = s.sessionOf(slot);
         ss.st.dev = null; // as begin()
         ss.prefixes = &s.cache;
+        // the pinned prefix outranks idle conversations (design 2.4): room for it first
+        // (warm forgets the slot's state anyway)
+        ss.forget();
+        _ = kv_share.settle(s, slot, null, ids.len);
+        defer ss.st.charge = 0;
         const t0 = now(s.io);
         if (s.bd) |*b| b.quiesce() catch |e| {
             r.err = e;
@@ -270,6 +287,7 @@ pub const Scheduler = struct {
             if (!s.hold.load(.acquire) and s.work.tryLock()) {
                 // nothing to run: serve's system prompt prefix, if one waits
                 const did = s.tick() or (s.active.items.len == 0 and s.waiting() == 0 and !shutdown.requested() and s.runWarm());
+                s.kv_high = @max(s.kv_high, @import("../kv/pages.zig").live_bytes.load(.monotonic));
                 s.work.unlock();
                 if (did) {
                     idle = 0;
@@ -290,6 +308,13 @@ pub const Scheduler = struct {
             std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
             idle = @min(idle + 1, 6);
         }
+        // stopped with requests still queued: their connections wait on `done`
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        var rest = s.incoming;
+        s.incoming = .empty;
+        s.lock.unlock();
+        defer rest.deinit(s.gpa);
+        for (rest.items) |t| s.done(t, error.ShuttingDown);
     }
 
     /// One unit of work; false when there was none.
@@ -365,6 +390,7 @@ pub const Scheduler = struct {
         s.lock.unlock();
         defer list.deinit(s.gpa);
         var n: usize = 0; // those that wait stay at the front
+        var behind = false; // one has waited for memory a while: the later ones queue behind it
         for (list.items) |t| {
             if (shutdown.requested()) {
                 s.done(t, error.ShuttingDown);
@@ -372,6 +398,30 @@ pub const Scheduler = struct {
             }
             if (t.spec) {
                 s.admitSpec(t, list.items);
+                continue;
+            }
+            if (t.cancel.load(.acquire)) { // its client left while it was queued
+                s.done(t, error.ClientDisconnected);
+                continue;
+            }
+            if (t.mem_since != 0) switch (s.memHold(t)) {
+                .keep => {
+                    behind = behind or s.waitedLong(t);
+                    list.items[n] = t;
+                    n += 1;
+                    continue;
+                },
+                .give_up => {
+                    s.mem_timeouts += 1;
+                    if (!builtin.is_test) std.debug.print("zn serve: a request waited {d} s for memory: 503 (529 to Anthropic clients), retry later\n", .{(now(s.io) -| t.mem_since) / std.time.ns_per_s});
+                    s.done(t, error.MemoryBusy);
+                    continue;
+                },
+                .retry => {},
+            };
+            if (behind and !t.grow_mode) {
+                list.items[n] = t;
+                n += 1;
                 continue;
             }
             const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
@@ -382,10 +432,23 @@ pub const Scheduler = struct {
                 continue;
             };
             s.begin(t, slot) catch |e| {
+                if (e == error.MemoryWait) { // fits alone, not beside the others: their end frees room
+                    s.memWait(t, slot);
+                    if (t.grow_mode) { // a streamed prefill does not wait: the turn prefills it later
+                        s.done(t, error.StreamRefused);
+                        continue;
+                    }
+                    behind = behind or s.waitedLong(t);
+                    list.items[n] = t;
+                    n += 1;
+                    continue;
+                }
                 s.sessionOf(slot).forget();
                 s.slots.release(slot);
                 s.done(t, e);
+                continue;
             };
+            if (t.mem_since != 0 and !builtin.is_test) std.debug.print("zn serve: the request that waited for memory starts after {d:.1} s\n", .{@as(f64, @floatFromInt(now(s.io) -| t.mem_since)) / std.time.ns_per_s});
         }
         if (n == 0) return;
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -394,6 +457,47 @@ pub const Scheduler = struct {
     }
 
     const Chunk = struct { s: *Scheduler, t: *Ticket };
+
+    /// begin found no room beside the others (kv_share.admit): the slot goes back with its
+    /// state (the reused prefix; the images reuse placed past it dropped) and t stays queued.
+    fn memWait(s: *Scheduler, t: *Ticket, slot: usize) void {
+        const ss = s.sessionOf(slot);
+        var k: usize = 0;
+        while (k < ss.st.spans.items.len and ss.st.spans.items[k].start < ss.st.pos) k += 1;
+        ss.st.truncateSpans(k);
+        ss.img_hashes.shrinkRetainingCapacity(@min(k, ss.img_hashes.items.len));
+        s.slots.release(slot);
+        if (t.grow_mode) return; // refused, not queued
+        const at = now(s.io);
+        if (t.mem_since == 0) {
+            t.mem_since = at;
+            t.mem_ping = at;
+            s.mem_waits += 1;
+        }
+        t.mem_epoch = s.ended;
+        t.mem_tried = at;
+    }
+
+    /// A request waiting for memory: tried again once a request has ended since its last
+    /// try (or each second); its client gets keep-alives (pings), and past mem_wait_ms
+    /// it gives up.
+    fn memHold(s: *Scheduler, t: *Ticket) enum { keep, retry, give_up } {
+        const at = now(s.io);
+        if (at -| t.mem_since > s.opts.mem_wait_ms *| std.time.ns_per_ms) return .give_up;
+        if (at -| t.mem_ping >= s.opts.mem_ping_ms *| std.time.ns_per_ms) {
+            t.mem_ping = at;
+            t.take();
+            t.pings += 1;
+            t.lock.unlock();
+        }
+        if (t.mem_epoch != s.ended or at -| t.mem_tried >= std.time.ns_per_s) return .retry;
+        return .keep;
+    }
+
+    /// Waiting for memory past two seconds: later requests queue behind it (no starving).
+    fn waitedLong(s: *Scheduler, t: *const Ticket) bool {
+        return t.mem_since != 0 and now(s.io) -| t.mem_since > 2 * std.time.ns_per_s;
+    }
 
     /// After each prefill chunk: a keep-alive for the client, or stop if it left.
     fn chunkDone(ctx: *anyopaque) anyerror!void {
@@ -428,11 +532,16 @@ pub const Scheduler = struct {
         if (t.spec) { // no switch to NVFP4, no refusal that forgets: a draft that does not fit is skipped
             // a draft BF16 cannot hold may start NVFP4 on an empty state (nothing to re-encode)
             const total = @min(ss.max_context, t.prompt.len);
+            ss.st.charge = kv_share.charge(s, slot, t); // nor room others hold: a draft frees nothing
+            defer ss.st.charge = 0;
             const dec = engine.kv_room.check(s.model, &ss.st, total) catch return error.NoRoom;
             if (dec != .keep and !ss.startNvfp4()) return error.NoRoom;
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
-        } else grant = try ss.room(t.prompt.len, t.max_tokens);
+        } else {
+            grant = try ss.room(t.prompt.len, t.max_tokens); // alone: today's grant and refusal
+            if (kv_share.admit(s, t, slot, grant) == .wait) return error.MemoryWait;
+        }
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
@@ -629,28 +738,20 @@ pub const Scheduler = struct {
 
     /// The reply passed what was last checked: free RAM moves while it grows, so check
     /// again and cut it where its KV no longer fits (finish "length"), never past RAM or
-    /// the --ram share. Idle conversations make room for its next stretch (saved, as for a
-    /// prompt); under a --ram plan the replies running at once share its KV share, counted
-    /// as kv_room counts it (issue #73). At the first token, then every replyFloor()
-    /// tokens; budget never drops below produced.
+    /// the --ram share. Idle conversations make room for its next stretch (Slots.makeRoom,
+    /// saved, as for a prompt; issue #73). At the first token, then every replyFloor()
+    /// tokens; budget never drops below produced. The next window is the reply's KV
+    /// reserved against the others (kv_share.charge); short of it, idle holders go first,
+    /// and a request alone is counted as today.
     fn recheck(s: *Scheduler, t: *Ticket) void {
-        const ss = s.sessionOf(t.slot);
-        const kr = engine.kv_room;
-        var fits = kr.reach(s.model, &ss.st, t.prompt.len +| t.budget, .keep) -| t.prompt.len;
-        const floor = @max(1, kr.replyFloor());
+        const floor = @max(1, engine.kv_room.replyFloor());
         const sl = @import("slots.zig");
         const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
-        const want = @min(t.budget -| t.produced, floor);
-        _ = s.slots.makeRoom(t.slot, want * per, t.prompt.len +| t.produced); // its history now, as release() judges it
-        if (engine.ram_budget.current) |b| {
-            var others: u64 = 0;
-            for (s.active.items) |x| if (x != t and !x.spec and !x.slot_released) {
-                others +|= kr.heldBytes(s.model, &s.sessionOf(x.slot).st);
-            };
-            const room = (b.kv +| b.sessions) -| others -| kr.heldBytes(s.model, &ss.st);
-            fits = @min(fits, t.produced +| room / @max(1, kr.heldTok(s.model, ss.st.kv_codec)));
-        }
+        _ = s.slots.makeRoom(t.slot, @min(t.budget -| t.produced, floor) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
+        const fits = kv_share.reach(s, t, t.prompt.len +| @min(t.budget, t.produced +| floor)) -| t.prompt.len;
+        const was = t.budget;
         t.budget = @max(t.produced, @min(t.budget, fits));
+        if (t.budget < was) s.ended +%= 1; // its reservation shrank: a waiting request looks again
         t.checked = t.produced +| floor;
     }
 
@@ -989,6 +1090,7 @@ pub const Scheduler = struct {
     /// Retire a ticket whose slot was already released (parked): free its
     /// own state only, never the (possibly re-owned) old slot's session.
     fn retireReleased(s: *Scheduler, t: *Ticket) void {
+        s.ended +%= 1;
         t.counts.deinit(s.gpa);
         if (t.guard) |*g| g.deinit(s.gpa);
         for (s.active.items, 0..) |x, i| if (x == t) {
@@ -1012,6 +1114,7 @@ pub const Scheduler = struct {
 
     fn retire(s: *Scheduler, t: *Ticket) void {
         if (t.slot_released) return s.retireReleased(t); // parked: the slot is not ours to touch
+        s.ended +%= 1;
         const pd = @import("../engine/prefill_dev.zig");
         pd.dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
         pd.dropSel(&s.sessionOf(t.slot).st);
@@ -1057,7 +1160,7 @@ pub const Scheduler = struct {
         defer alloc.free(pc);
         const w = s.lastWarm();
         const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
-        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, pc });
+        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.reclaimed, pc });
     }
 };
 
@@ -1075,4 +1178,5 @@ test {
     _ = @import("vram_own_test.zig");
     _ = @import("gen_limit_test.zig");
     _ = @import("kv_budget_sched_test.zig");
+    _ = @import("kv_share.zig");
 }

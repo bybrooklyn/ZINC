@@ -82,6 +82,11 @@ pub const Ticket = struct {
     parked: bool = false, // under lock
     want_back: bool = false, // under lock: reacquire was asked for
     slot_released: bool = false, // under lock: the slot is free (parked)
+    // waiting for the KV share (Scheduler.memWait), the scheduler's own
+    mem_since: u64 = 0, // when it first waited (0: never)
+    mem_epoch: u64 = 0, // Scheduler.ended at its last try
+    mem_tried: u64 = 0, // when it last tried
+    mem_ping: u64 = 0, // when its client last got a keep-alive
 
     pub fn parkedGrow(t: *Ticket) bool {
         t.take();

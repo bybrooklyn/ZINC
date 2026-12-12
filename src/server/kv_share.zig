@@ -1,0 +1,183 @@
+//! The --ram KV share across the scheduler's requests (design M2, review b8): every KV page
+//! counted once (pages.live_bytes) and every other request's KV still to come before its
+//! next check reserved, so N requests cannot each pass against the same share. Short of
+//! room, what costs least to lose goes first (design 2.4): idle conversations already on
+//! disk, prefix entries holding pages no one else does, then idle conversations (saved on
+//! the way out). A request that fits alone but not beside the others waits (Scheduler.admit).
+const std = @import("std");
+const builtin = @import("builtin");
+const engine = @import("../engine/model.zig");
+const pages = @import("../kv/pages.zig");
+const Snapshot = @import("../engine/snapshot.zig").Snapshot;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const Ticket = @import("lane.zig").Ticket;
+const Session = engine.Session;
+const kv_room = engine.kv_room;
+
+/// KV bytes of the share others hold or have reserved, seen from `slot` (`own`: its ticket,
+/// whose stash is its own). Every page once, less this slot's (state, snapshot, stash:
+/// kv_room counts its tokens) and the MTP heads' (never charged), plus each other request's
+/// KV to come before its next check (`checked`: Scheduler.recheck; at least one window).
+pub fn charge(s: *Scheduler, slot: usize, own: ?*const Ticket) u64 {
+    var held: u64 = pages.live_bytes.load(.monotonic);
+    if (s.slots.sessions[slot]) |*ss| held -|= ownPages(ss, if (own) |t| t.stash else null);
+    if (s.drafts.base) |b| held -|= statePages(&b.state);
+    for (s.drafts.slots) |d| if (d) |x| {
+        held -|= statePages(&x.head.state);
+    };
+    var res: u64 = 0;
+    for (s.active.items) |t| {
+        if (t.spec or t.slot_released or t.slot == slot) continue; // own: on `slot`, or not in yet
+        const ss = &(s.slots.sessions[t.slot] orelse continue);
+        // to its next check, at least the first window (it was admitted with; checked is 1
+        // until its first token's recheck)
+        const end = t.prompt.len +| @min(t.budget, @max(t.checked, kv_room.replyFloor()));
+        res +|= @as(u64, end -| ss.st.pos) * kv_room.tokenCost(s.model, ss.st.kv_codec);
+    }
+    return held +| res;
+}
+
+/// Whether another request holds a slot (decoding or prefilling): its end frees room.
+pub fn othersActive(s: *Scheduler, slot: usize) bool {
+    for (s.active.items) |t| if (!t.spec and !t.slot_released and t.slot != slot) return true;
+    return false;
+}
+
+/// Set `slot`'s st.charge for its request growing to `total` tokens, freeing idle holders
+/// (reclaim) while the share is short. true: it fits beside the others. Still short with
+/// no other request in flight (nothing would free room): charge 0, today's count. The
+/// caller resets st.charge after its check.
+pub fn settle(s: *Scheduler, slot: usize, own: ?*const Ticket, total: usize) bool {
+    if (engine.ram_budget.current == null) return true;
+    const st = &s.sessionOf(slot).st;
+    var tally: Tally = .{ .before = pages.live_bytes.load(.monotonic) };
+    defer tally.log();
+    while (true) {
+        st.charge = charge(s, slot, own);
+        if (kv_room.shareFits(s.model, st, total)) return true;
+        tally.add(reclaim(s, slot) orelse break);
+        s.reclaimed += 1;
+    }
+    if (!othersActive(s, slot)) st.charge = 0;
+    return false;
+}
+
+/// After room() admitted t on `slot`: whether its prompt and first reply window fit beside
+/// the others (go), or it waits for them (wait). Alone it always goes, as today.
+pub fn admit(s: *Scheduler, t: *Ticket, slot: usize, grant: usize) enum { go, wait } {
+    const st = &s.sessionOf(slot).st;
+    defer st.charge = 0;
+    const total = t.prompt.len +| @min(grant, kv_room.replyFloor());
+    if (settle(s, slot, t, total) or !othersActive(s, slot)) return .go;
+    if (t.mem_since == 0 and !t.grow_mode and !builtin.is_test) {
+        const b = engine.ram_budget.current.?;
+        std.debug.print("zn serve: a request of {d} tokens waits for memory: other requests hold or reserve {d} MiB of the {d} MiB KV share; it starts when one ends\n", .{ total, st.charge >> 20, (b.kv +| b.sessions) >> 20 });
+    }
+    return .wait;
+}
+
+/// The most tokens t's state may reach now (Scheduler.recheck cuts the reply there):
+/// today's count (kv_room.reach, alone) while its next window (`want` tokens in all) fits
+/// beside the others, idle holders freed first; else what fits beside them. A reply is
+/// only cut for others that hold its next window, not for what they might free later.
+pub fn reach(s: *Scheduler, t: *const Ticket, want: usize) usize {
+    const st = &s.sessionOf(t.slot).st;
+    defer st.charge = 0;
+    if (settle(s, t.slot, t, want)) st.charge = 0;
+    return kv_room.reach(s.model, st, t.prompt.len +| t.budget, .keep);
+}
+
+pub const Freed = enum { saved, entry, idle };
+
+/// Free one holder for `keep`'s request, least valuable first (design 2.4): an idle
+/// conversation already on disk, a prefix entry holding pages no one else does, then an
+/// idle conversation (the shortest, cheapest to prefill again; a parked tool run's last).
+/// null: nothing left.
+pub fn reclaim(s: *Scheduler, keep: usize) ?Freed {
+    if (idleSlot(s, keep, true)) |i| if (s.slots.dropIdle(i)) return .saved;
+    if (s.cache.evictFreeing()) return .entry;
+    if (idleSlot(s, keep, false)) |i| if (s.slots.dropIdle(i)) return .idle;
+    return null;
+}
+
+/// The idle slot holding KV to drop: on disk (by LRU), or not (shortest history first).
+fn idleSlot(s: *Scheduler, keep: usize, on_disk: bool) ?usize {
+    var best: ?usize = null;
+    var best_key: u64 = 0;
+    for (s.slots.sessions, 0..) |*x, i| {
+        if (i == keep) continue;
+        const ss = if (x.*) |*v| v else continue;
+        if (s.slots.processing(i) or ownPages(ss, null) == 0) continue;
+        const saved = ss.conv != null and ss.conv_saved > 0 and ss.conv_saved == ss.snap_tokens.items.len;
+        if (saved != on_disk) continue;
+        const key: u64 = if (on_disk) s.slots.stats[i].used else (@as(u64, @intFromBool(parkedHome(s, i))) << 48) | ss.history.items.len;
+        if (best == null or key < best_key) {
+            best = i;
+            best_key = key;
+        }
+    }
+    return best;
+}
+
+/// A parked tool run's slot: it comes back to it soon.
+fn parkedHome(s: *Scheduler, i: usize) bool {
+    for (s.active.items) |t| if (t.slot_released and t.slot == i) return true;
+    return false;
+}
+
+/// KV page bytes of a session's state, snapshot and `stash`, each page once (forks share
+/// pages by place).
+pub fn ownPages(ss: *Session, stash: ?*const Snapshot) u64 {
+    var n: u64 = 0;
+    for (ss.st.layers, 0..) |*ls, li| {
+        const as = if (ls.attn) |*a| a else continue;
+        const sn: ?*const [9]pages.Rows = if (ss.snap) |*x| (if (x.layers[li].kv) |*k| k else null) else null;
+        const sh: ?*const [9]pages.Rows = if (stash) |x| (if (x.layers[li].kv) |*k| k else null) else null;
+        for (as.tables(), 0..) |r, j| {
+            n += r.heldBytes();
+            if (sn) |k| n += apart(&k[j], r, null);
+            if (sh) |k| n += apart(&k[j], r, if (sn) |o| &o[j] else null);
+        }
+    }
+    return n;
+}
+
+/// Bytes of x's pages that neither `a` nor `b` holds at the same place.
+fn apart(x: *const pages.Rows, a: *const pages.Rows, b: ?*const pages.Rows) u64 {
+    var n: u64 = 0;
+    for (x.pages.items, 0..) |p, k| {
+        if (k < a.pages.items.len and a.pages.items[k] == p) continue;
+        if (b) |y| if (k < y.pages.items.len and y.pages.items[k] == p) continue;
+        n += x.pageBytes();
+    }
+    return n;
+}
+
+fn statePages(st: *engine.State) u64 {
+    var n: u64 = 0;
+    for (st.layers) |*ls| if (ls.attn) |*a| for (a.tables()) |r| {
+        n += r.heldBytes();
+    };
+    return n;
+}
+
+/// What one settle freed, for its log line.
+const Tally = struct {
+    before: usize,
+    entries: usize = 0,
+    convs: usize = 0,
+
+    fn add(t: *Tally, f: Freed) void {
+        if (f == .entry) t.entries += 1 else t.convs += 1;
+    }
+
+    fn log(t: Tally) void {
+        if (t.entries + t.convs == 0 or builtin.is_test) return;
+        const mib = (t.before -| pages.live_bytes.load(.monotonic)) >> 20;
+        std.debug.print("zn serve: room for a request: dropped {d} prefix entries and {d} idle conversations ({d} MiB of KV)\n", .{ t.entries, t.convs, mib });
+    }
+};
+
+test {
+    _ = @import("kv_share_test.zig");
+}
