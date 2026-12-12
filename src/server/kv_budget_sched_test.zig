@@ -149,12 +149,18 @@ test "kv budget: under a --ram plan two long replies share it, cut where it is f
     s.hold.store(false, .release);
     defer for (&calls) |*c| testing.allocator.free(c.out);
     var sum: usize = 0;
+    var least: usize = std.math.maxInt(usize);
     errdefer std.debug.print("worst {d} cap {d} page {d} sum {d}\n{s}\n", .{ worst, cap, e.page(), sum, calls[0].out });
     for (&calls) |*c| {
         try testing.expect(std.mem.indexOf(u8, c.out, "\"finish_reason\":\"length\"") != null);
-        sum += try c.tokens();
+        const n = try c.tokens();
+        sum += n;
+        least = @min(least, n);
     }
-    try testing.expect(sum < 1500); // not 2 x 1100: the plan holds about 1200 tokens in all
+    // the plan holds about 1200 tokens in all: the younger reply is cut where it is full
+    // beside the older, which pauses meanwhile and runs on once that one's idle
+    // conversation is evicted (kv_share.zig)
+    try testing.expect(least < 1100);
     try testing.expect(worst <= cap + 2 * 2 * e.page() + slots_mod.perConversation(&e.model, 0)); // pages, and the states the share does not count
 }
 
