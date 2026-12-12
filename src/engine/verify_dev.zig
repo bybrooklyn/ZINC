@@ -94,7 +94,7 @@ pub const Verify = struct {
 
     pub fn alloc(v: *Verify, d: *Dev, n: usize) !Ptr {
         try v.owned.ensureUnusedCapacity(d.gpa, 1);
-        const p = try d.gpu.allocF32(n);
+        const p = try d.gpu.allocFor(.scratch, n);
         v.owned.appendAssumeCapacity(p);
         return p;
     }

@@ -81,7 +81,7 @@ pub const Bufs = struct {
         var np: [24]Ptr = @splat(0);
         for (b.all(), allocSizes(c), 0..) |_, sz, i| {
             if (aliased(i)) continue;
-            np[i] = d.gpu.allocF32(n * sz) catch |e| {
+            np[i] = d.gpu.allocFor(.prefill, n * sz) catch |e| {
                 hal.noteGrowFail("prefill_dev.ensure", n * sz * 4);
                 for (np) |q| if (q != 0) d.gpu.freeDev(q);
                 return e;

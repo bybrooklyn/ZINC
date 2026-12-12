@@ -299,8 +299,8 @@ pub const BatchDev = struct {
         }
         for (b.d.gdn, gdn) |g, *x| if (g) |shared| {
             var mine = shared;
-            mine.s = try gpu.allocF32(b.slen);
-            mine.hist = gpu.allocF32(b.hlen) catch |e| {
+            mine.s = try gpu.allocFor(.streams, b.slen);
+            mine.hist = gpu.allocFor(.streams, b.hlen) catch |e| {
                 gpu.freeDev(mine.s);
                 return e;
             };
@@ -468,7 +468,7 @@ pub const BatchDev = struct {
         if (!b.room(need)) return error.OutOfMemory;
         try b.d.gpu.segEnd(); // allocations sync the stream
         for (s.gsave) |*g| if (g.*) |*x| if (x.s == 0) {
-            const p = try b.d.gpu.allocF32(b.slen + b.hlen);
+            const p = try b.d.gpu.allocFor(.streams, b.slen + b.hlen);
             x.s = p;
             x.hist = Dev.off(p, b.slen);
         };
@@ -502,7 +502,7 @@ pub const BatchDev = struct {
         const allocInto = struct {
             fn f(gpa: std.mem.Allocator, gpu: GpuT, list: *std.ArrayList(Ptr), n2: usize) !Ptr {
                 try list.ensureUnusedCapacity(gpa, 1);
-                const p = try gpu.allocF32(n2);
+                const p = try gpu.allocFor(.streams, n2);
                 list.appendAssumeCapacity(p);
                 return p;
             }
@@ -556,7 +556,7 @@ pub const BatchDev = struct {
 
     fn alloc(b: *BatchDev, n: usize) !Ptr {
         try b.owned.ensureUnusedCapacity(b.gpa, 1);
-        const p = try b.d.gpu.allocF32(n);
+        const p = try b.d.gpu.allocFor(.streams, n);
         b.owned.appendAssumeCapacity(p);
         return p;
     }

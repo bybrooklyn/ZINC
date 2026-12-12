@@ -244,7 +244,7 @@ pub const XPf = struct {
         if (o.hot) |p| x.loadHot(p);
         x.host = try gpa.alloc(u32, tab_words);
         x.wstart = try gpa.alloc(u32, ppl + 1);
-        x.all = try gpu.allocF32(1);
+        x.all = try gpu.allocFor(.prefill, 1);
         try gpu.put(x.all, &.{@bitCast(@as(u32, 0xffffffff))});
         x.copy = B.createStream() orelse return error.NoGpu;
         for (x.ev_free[0..want_r], x.ev_copied[0..want_r]) |*a, *b| {
@@ -349,7 +349,7 @@ pub const XPf = struct {
             if (o > 0) {
                 p.* = lent.?.dev + (o - 1);
             } else {
-                p.* = try B.alloc(sz);
+                p.* = try B.allocFor(.prefill, sz);
                 x.own |= @as(u8, 1) << @intCast(i);
             }
         }

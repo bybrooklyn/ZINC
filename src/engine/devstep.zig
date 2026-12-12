@@ -241,7 +241,7 @@ pub const Dev = struct {
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
-                const p = try dv.gpu.allocF32(n);
+                const p = try dv.gpu.allocFor(.step, n);
                 errdefer dv.gpu.freeDev(p);
                 try dv.owned.append(dv.gpa, p);
                 return p;
@@ -409,7 +409,7 @@ pub const Dev = struct {
         const need = nv * ((n + 63) / 64) * 64 * (2 * 128 + 1);
         if (need <= d.scr_cap) return;
         try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
-        const p = d.gpu.allocF32(need) catch |e| {
+        const p = d.gpu.allocFor(.scratch, need) catch |e| {
             hal.noteGrowFail("devstep.gdnScratch", need * 4);
             d.dropScratch();
             return e;
@@ -512,7 +512,7 @@ pub const Dev = struct {
         errdefer for (made[0..nmade]) |x| d.gpu.freeDev(x);
         const A = struct {
             fn f(dv: *Dev, bag: *[8]Ptr, bn: *usize, n: usize) !Ptr {
-                const x = try dv.gpu.allocF32(n);
+                const x = try dv.gpu.allocFor(.step, n);
                 bag[bn.*] = x;
                 bn.* += 1;
                 return x;
@@ -652,7 +652,7 @@ pub const Dev = struct {
         // drop the old set and fail, so pointers are never left freed-but-set.
         var nb: [6]Ptr = @splat(0);
         const sz = [_]usize{ cd, vd, c.num_v_heads, c.num_v_heads, vd, cd };
-        for (&nb, sz) |*p, s| p.* = d.gpu.allocF32(n * s) catch |e| {
+        for (&nb, sz) |*p, s| p.* = d.gpu.allocFor(.prefill, n * s) catch |e| {
             hal.noteGrowFail("devstep.ensureChunk", n * s * 4);
             for (nb) |q| if (q != 0) d.gpu.freeDev(q);
             d.freeChunk();

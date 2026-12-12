@@ -115,7 +115,10 @@ pub const Mtp = struct {
         if (engine.placement.current) |p| if (p.vram != null and p.mtp_bytes == 0) return;
         self.state.gpu = gpu;
         self.host_why = "its upload failed";
-        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
+        const was = gpu.weights;
+        gpu.weights = .mtp; // the ledger's account (mem.zig)
+        defer gpu.weights = was;
+        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true, .acct = .mtp }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
             if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20)) continue;
             (if (engine.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
@@ -186,7 +189,7 @@ pub const Mtp = struct {
             return;
         }
         if (on and d.hid_norm == 0) {
-            const p = try d.gpu.allocF32(self.hidden_norm.len);
+            const p = try d.gpu.allocFor(.mtp, self.hidden_norm.len);
             errdefer d.gpu.freeDev(p);
             try d.gpu.put(p, self.hidden_norm);
             try d.owned.append(d.gpa, p);
@@ -257,7 +260,12 @@ pub const Mtp = struct {
         const m = try compactRows(self.state.allocator, self.state.pool, self.main_head, ids);
         errdefer self.state.allocator.free(m.data);
         try self.owned.append(self.state.allocator, @constCast(m.data));
-        if (self.state.gpu) |g| try g.upload(m); // (after useGpu)
+        if (self.state.gpu) |g| { // (after useGpu)
+            const was = g.weights;
+            g.weights = .mtp;
+            defer g.weights = was;
+            try g.upload(m);
+        }
         self.decoder.lm_head = m;
         self.vocab = ids;
     }

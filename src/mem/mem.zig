@@ -299,3 +299,7 @@ test "status fields in bytes" {
     try std.testing.expectEqual(@as(?u64, 0), field(s, "VmSwap"));
     try std.testing.expectEqual(@as(?u64, null), field(s, "RssFile"));
 }
+
+test {
+    _ = @import("mem_gpu_test.zig");
+}

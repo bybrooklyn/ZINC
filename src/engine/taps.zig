@@ -82,7 +82,7 @@ pub const Taps = struct {
         try t.ensure(n);
         if (t.dev_cap >= n) return;
         const H = t.hidden;
-        const dev = gpu.allocF32(t.layers.len * n * H) catch |e| {
+        const dev = gpu.allocFor(.scratch, t.layers.len * n * H) catch |e| {
             hal.noteGrowFail("taps.ensureDev", t.layers.len * n * H * 4);
             if (t.dev != 0) gpu.freeDev(t.dev);
             if (t.ones != 0) gpu.freeDev(t.ones);
@@ -94,7 +94,7 @@ pub const Taps = struct {
         errdefer gpu.freeDev(dev);
         var ones: Ptr = 0;
         if (t.mean) {
-            ones = gpu.allocF32(n * hc * H) catch |e| {
+            ones = gpu.allocFor(.scratch, n * hc * H) catch |e| {
                 hal.noteGrowFail("taps.ensureDev", n * hc * H * 4);
                 return e;
             };

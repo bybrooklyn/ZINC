@@ -22,6 +22,8 @@ pub const Options = struct {
     /// With q8: matrices that would go up as int8 per 64 and have q6 kernels go up as q6
     /// instead (ZINC_TRUNK_Q6, set by gpu_opt.setup; gpu_prec.q6Role says which).
     q6: bool = false,
+    /// The ledger account the matrices count in (mem.zig).
+    acct: @import("../mem/mem.zig").Vram = .trunk,
 };
 
 pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0, missing: u64 = 0, total: u64 = 0 };
@@ -93,6 +95,9 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     try collect(gpu.gpa, &list, model, opts.experts);
 
     var s: Summary = .{ .q8 = opts.q8 };
+    const was = gpu.weights;
+    gpu.weights = opts.acct;
+    defer gpu.weights = was;
     var total: u64 = 0;
     for (list.items) |m| total += sizeOf(m, kindOf(model, opts, m));
     s.total = total;
