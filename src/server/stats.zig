@@ -236,6 +236,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
                 .served_rate = if (c.uses > 0) @as(f64, @floatFromInt(c.served)) / @as(f64, @floatFromInt(c.uses)) else null,
             }) else null,
             .vram_plan = eng.vram_plan,
+            .vram_limits = vramLimits(),
             .gpu = eng.gpu_state,
             .gpu_error = eng.gpu_error,
             .degraded = if (eng.gpu_error != null) @as(?bool, true) else null,
@@ -244,6 +245,15 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
             .warm_shells = eng.warm_shells,
         },
     }, .{ .emit_null_optional_fields = false });
+}
+
+/// The operator's VRAM knobs for a shared card when set (cli/vram_knobs.zig), MiB.
+pub fn vramLimits() ?struct { keep_mb: ?u64, expert_cache_max_mb: ?u64 } {
+    const pl = @import("../engine/placement.zig");
+    const k = pl.keepSet();
+    const c = pl.cacheMax();
+    if (k == null and c == null) return null;
+    return .{ .keep_mb = if (k) |v| v >> 20 else null, .expert_cache_max_mb = if (c) |v| v >> 20 else null };
 }
 
 const Gpu = struct {
@@ -313,4 +323,20 @@ test "stats JSON: mapped experts carry the warning, resident ones none" {
     const l = try json(a, .{ .experts = "locked" });
     defer a.free(l);
     try std.testing.expect(std.mem.indexOf(u8, l, "experts_warning") == null);
+}
+
+test "stats JSON: the shared-card VRAM knobs show when set, and are absent when not" {
+    const a = std.testing.allocator;
+    const pl = @import("../engine/placement.zig");
+    if (std.c.getenv("ZINC_VRAM_KEEP_MB") != null or std.c.getenv("ZINC_XCACHE_MAX_MB") != null) return error.SkipZigTest;
+    const saved = pl.want;
+    defer pl.want = saved;
+    const none = try json(a, .{});
+    defer a.free(none);
+    try std.testing.expect(std.mem.indexOf(u8, none, "vram_limits") == null);
+    pl.want.keep = 3072 << 20;
+    pl.want.xcache_max = 1024 << 20;
+    const set = try json(a, .{});
+    defer a.free(set);
+    try std.testing.expect(std.mem.indexOf(u8, set, "\"vram_limits\":{\"keep_mb\":3072,\"expert_cache_max_mb\":1024}") != null);
 }

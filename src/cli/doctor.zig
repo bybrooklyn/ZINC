@@ -105,6 +105,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
 
     try r.section("Config");
     try savedConfig(io, a, &r, home, data);
+    try vramKnobs(&r, wizard.loadDeviceConfig(io, home), readAll(io, a, try std.fmt.allocPrint(a, "{s}/serve.env", .{data}), 1 << 16) orelse "");
     try portCheck(io, a, &r);
     try r.section("Tools");
     if (mac) {
@@ -416,6 +417,29 @@ fn savedConfig(io: std.Io, a: std.mem.Allocator, r: *Report, home: []const u8, d
     try r.line(.ok, "config", "{s}: devices {t}{s}, context {d}, ASCII input {s}", .{
         path, c.mode, if (c.n_ordinals == 0) "" else " (chosen GPUs)", c.ctx, if (c.ascii_only) "on" else "off",
     });
+}
+
+/// A shared card's VRAM knobs as serve would take them without flags: serve.env (zn
+/// service's environment), else this shell's ZINC_*, else config.json.
+fn vramKnobs(r: *Report, c: wizard.SavedConfig, env_file: []const u8) !void {
+    const vk = @import("vram_knobs.zig");
+    const k = vk.resolve(vk.fromEnvFile(env_file), c);
+    if (!k.any()) return;
+    var buf: [192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try vk.describe(k, &w);
+    try r.line(.info, "VRAM", "{s} (serve.env, ZINC_* or config.json; serve's flags override)", .{w.buffered()});
+}
+
+test "doctor names the shared-card VRAM knobs when set" {
+    if (std.c.getenv("ZINC_VRAM_KEEP_MB") != null or std.c.getenv("ZINC_XCACHE_MAX_MB") != null) return error.SkipZigTest;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var r: Report = .{ .out = &w, .color = false };
+    try vramKnobs(&r, .{}, "");
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
+    try vramKnobs(&r, .{ .expert_cache_max_mib = 1024 }, "ZINC_VRAM_KEEP_MB=3072\n");
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "experts at most 1024 MiB of VRAM, 3072 MiB of VRAM kept free for other programs") != null);
 }
 
 test {

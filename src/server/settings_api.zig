@@ -155,6 +155,9 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             if (o.get("context")) |x| c.ctx = if (x == .integer and (x.integer == 0 or (x.integer >= 1024 and x.integer <= config.Model.max_ctx))) @intCast(x.integer) else return try bad(a, "context: tokens, 1024 to 1048576 (0: the default)");
             if (o.get("ram")) |x| c.ram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "ram: MiB, 0 for what is free");
             if (o.get("vram")) |x| c.vram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "vram: MiB, 0 for what is free");
+            // a shared card's knobs (cli/vram_knobs.zig), applied at the next start
+            if (o.get("vram_keep")) |x| c.vram_keep_mib = if (x == .null) null else if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "vram_keep: MiB of VRAM left free for other programs, null for zn's own margin");
+            if (o.get("expert_cache_max")) |x| c.expert_cache_max_mib = if (x == .null) null else if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "expert_cache_max: MiB of VRAM the experts may hold, null for no cap");
             if (o.get("experts")) |x| if (x != .string or !c.setExperts(x.string)) return try bad(a, "experts: a path, \"none\" or \"\"");
             if (o.get("mtp")) |x| c.mtp = (if (x == .string) std.meta.stringToEnum(@TypeOf(c.mtp), x.string) else null) orelse return try bad(a, "mtp: auto, on or off");
             if (o.get("host")) |x| c.host = (if (x == .string) access.parse4(x.string) else null) orelse return try bad(a, "host: an IPv4 address");
@@ -259,6 +262,8 @@ fn adminView(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.Saved
     try o.put(a, "context", .{ .integer = @intCast(c.ctx) });
     try o.put(a, "ram", .{ .integer = @intCast(c.ram_mib) });
     try o.put(a, "vram", .{ .integer = @intCast(c.vram_mib) });
+    try o.put(a, "vram_keep", if (c.vram_keep_mib) |v| .{ .integer = @intCast(v) } else .null);
+    try o.put(a, "expert_cache_max", if (c.expert_cache_max_mib) |v| .{ .integer = @intCast(v) } else .null);
     try o.put(a, "experts", .{ .string = try a.dupe(u8, c.experts()) });
     try o.put(a, "mtp", .{ .string = @tagName(c.mtp) });
     try o.put(a, "host", .{ .string = try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ c.host[0], c.host[1], c.host[2], c.host[3] }) });
@@ -311,6 +316,17 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expect(std.mem.indexOf(u8, adm.body, "\"context\":65536") != null and std.mem.indexOf(u8, adm.body, "\"host\":\"0.0.0.0\"") != null);
     const c = wizard.loadDeviceConfig(io, home);
     try std.testing.expect(c.ctx == 65536 and c.mtp == .off and c.ram_mib == 20000);
+    // a shared card's knobs: set, kept by other edits, unset with null, refused when negative
+    try std.testing.expect(c.vram_keep_mib == null and c.expert_cache_max_mib == null);
+    const kn = try T.call(a, home, "PUT", "/zinc/admin", "{\"vram_keep\":3072,\"expert_cache_max\":1024}");
+    try std.testing.expect(std.mem.indexOf(u8, kn.body, "\"vram_keep\":3072") != null and std.mem.indexOf(u8, kn.body, "\"expert_cache_max\":1024") != null);
+    _ = try T.call(a, home, "PUT", "/zinc/admin", "{\"ram\":20000}");
+    try std.testing.expect(wizard.loadDeviceConfig(io, home).vram_keep_mib.? == 3072);
+    _ = try T.call(a, home, "PUT", "/zinc/admin", "{\"vram_keep\":null}");
+    const k2 = wizard.loadDeviceConfig(io, home);
+    try std.testing.expect(k2.vram_keep_mib == null and k2.expert_cache_max_mib.? == 1024);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"expert_cache_max\":-1}")).status);
+    _ = try T.call(a, home, "PUT", "/zinc/admin", "{\"expert_cache_max\":null}");
     // setup's "what the RAM budget holds" (0) saves back as it came
     try std.testing.expectEqualStrings("200 OK", (try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":0}")).status);
     try std.testing.expectEqual(@as(usize, 0), wizard.loadDeviceConfig(io, home).ctx);

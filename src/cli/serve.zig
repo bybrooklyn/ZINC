@@ -21,6 +21,7 @@ const hal = @import("../gpu/hal.zig");
 const ple = @import("../engine/ple.zig");
 const shutdown = @import("../sys/shutdown.zig");
 const conv_setup = @import("conv_setup.zig");
+const vram_knobs = @import("vram_knobs.zig");
 
 /// Where scripts/get-ui.sh installs the chat UI.
 fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
@@ -102,7 +103,9 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools] [--long-reserve] [--no-search-prefetch]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools] [--long-reserve] [--no-search-prefetch] [--vram-keep MIB] [--expert-cache-max MIB]`
+/// --vram-keep / --expert-cache-max: VRAM left free for other programs, and the most the
+/// experts hold in VRAM, for a card shared with another server (vram_knobs.zig, docs/26 §11.1).
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --host IP: the bind address (config "host", default 127.0.0.1); config "tailscale": also
 /// the Tailscale address. Tailscale peers need the key for anything but chat, other peers
@@ -165,6 +168,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var conv_idle_min: u64 = conv_setup.default_idle_min;
     var compact_at: ?usize = null; // --compact-at: tokens; 0 off
     var api_key: ?[]const u8 = if (libc.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
+    var knob_flags: vram_knobs.Knobs = .{}; // --vram-keep, --expert-cache-max
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -214,7 +218,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) {
             ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage);
             ctx_given = true;
-        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else return badFlag(err, a, usage);
+        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--vram-keep")) knob_flags.keep = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--expert-cache-max")) knob_flags.cache_max = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else return badFlag(err, a, usage);
     }
     // the startup log: header, one row a stage, the ready line (--verbose: every line)
     ui.force_ascii = ascii_only or ascii_output;
@@ -237,6 +241,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     engine.placement.ram_free = slots.knownRam(io);
     if (saved.ram_mib > 0) engine.placement.ram_free = @min(engine.placement.ram_free orelse std.math.maxInt(u64), saved.ram_mib << 20);
     vram_cap = saved.vram_mib << 20;
+    // a shared card: flag, else ZINC_*, else config.json (the plan below reads them)
+    const knobs = vram_knobs.resolve(knob_flags, saved);
+    vram_knobs.apply(knobs);
+    filt.facts.keep = knobs.keep;
+    filt.facts.cache_max = knobs.cache_max;
     if (libc.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, stdout);
         return 0;
@@ -396,7 +405,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         }
     }
     // the tower's weights stay in VRAM when a full image and 1 GiB fit besides
-    var vis_res: ?engine.vision_gpu.Resident = if (vis) |*v| (if (gpu) |g| engine.vision_gpu.Resident.init(gpa, g, v, 1 << 30) catch null else null) else null;
+    var vis_res: ?engine.vision_gpu.Resident = if (vis) |*v| (if (gpu) |g| engine.vision_gpu.Resident.init(gpa, g, v, (1 << 30) + engine.placement.keepBytes()) catch null else null) else null;
     defer if (vis_res) |*r| r.deinit(gpa);
     if (vis_res != null) try out.print("zn serve: the vision tower's weights stay in VRAM\n", .{});
     var image_cache: engine.vision_input.Cache = .{ .a = gpa };
@@ -675,7 +684,8 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     const keep = engine.xadapt.keepFor();
     const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{ .headroom = keep }) catch return null;
     a.setCap(vram_cap);
-    std.debug.print("zn: VRAM keep {d} MiB free for other programs ({s})\n", .{ keep >> 20, if (hal.displayOn()) |d| (if (d) "a display runs on this GPU" else "no display") else "display unknown" });
+    std.debug.print("zn: VRAM keep {d} MiB free for other programs ({s})\n", .{ keep >> 20, if (engine.placement.keepSet() != null) "set: vram keep" else if (hal.displayOn()) |d| (if (d) "a display runs on this GPU" else "no display") else "display unknown" });
+    if (engine.placement.cacheMax()) |c| std.debug.print("zn: VRAM experts at most {d} MiB (set: expert cache max)\n", .{c >> 20});
     engine.xadapt.active = a;
     hal.oom_hook = engine.xadapt.oomHook;
     @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;
@@ -731,6 +741,7 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
 var idle_state: @import("../gov/idle.zig").Idle = .{};
 
 test {
+    _ = vram_knobs;
     _ = @import("serve_stop_test.zig");
     _ = @import("serve_conv_test.zig");
     _ = @import("serve_prefix_test.zig");
@@ -754,6 +765,21 @@ test "mirror borrowing is opt-in: =0 off, =1 on, unset off" {
     try std.testing.expect(mirrorBorrow());
     _ = c_env.unsetenv("ZINC_MIRROR_BORROW");
     try std.testing.expect(!mirrorBorrow());
+}
+
+test "serve takes the shared-card VRAM flags (a bad value is named)" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var out: std.Io.Writer.Allocating = .init(ar.allocator());
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(ar.allocator());
+    defer err.deinit();
+    // known flags with good values: the next one is the unknown
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, ar.allocator(), &.{ "--vram-keep", "3G", "--expert-cache-max", "1024", "--bogus" }, &out.writer, &err.writer));
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "unknown flag '--bogus'") != null);
+    err.clearRetainingCapacity();
+    _ = try run(std.testing.io, std.testing.allocator, ar.allocator(), &.{ "--vram-keep", "lots" }, &out.writer, &err.writer);
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "--vram-keep") != null);
 }
 
 test "a bad flag is named, not a silent exit" {

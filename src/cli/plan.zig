@@ -9,6 +9,7 @@ const load = @import("load.zig");
 const placement = engine.placement;
 const prec = engine.gpu_prec;
 const os = @import("../sys/os.zig");
+const vram_knobs = @import("vram_knobs.zig");
 
 /// The model's sizes as the allocators count them.
 pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
@@ -145,9 +146,11 @@ fn nonZero(x: u64) ?u64 {
     return if (x == 0) null else x;
 }
 
-/// `zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]`
+/// `zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB]`
+/// The last two as serve takes them (flag, ZINC_*, config.json: vram_knobs.zig).
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var w: placement.Want = .{ .sessions = 3 };
+    var knobs: vram_knobs.Knobs = .{};
     var vram: ?u64 = null;
     var ram: ?u64 = null;
     var gpu = true;
@@ -175,15 +178,21 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         } else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
             w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out);
             ctx_set = true;
-        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a) else return badFlag(out, a);
+        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a) else if (std.mem.eql(u8, a, "--vram-keep")) {
+            knobs.keep = vram_knobs.parse(v) orelse return usage(out);
+        } else if (std.mem.eql(u8, a, "--expert-cache-max")) knobs.cache_max = vram_knobs.parse(v) orelse return usage(out) else return badFlag(out, a);
     }
+    const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/tmp";
+    const k = vram_knobs.resolve(knobs, @import("wizard.zig").loadDeviceConfig(io, home));
+    w.keep = k.keep;
+    w.xcache_max = k.cache_max;
     if (os.darwin and !ctx_set) w.ctx = 8192; // 1M tokens of KV do not fit beside the model in 16-24 GB
     if (try dryPlan(io, gpa, w, vram, ram, gpu, out)) |p| try ledger(p, out);
     return 0;
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB]\n");
     try out.flush();
     return 2;
 }
@@ -191,7 +200,7 @@ fn usage(out: *std.Io.Writer) !u8 {
 fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
     // the flag name is user text: never let it into a telemetry ring
     try @import("telemetry.zig").unmirroredPrint(out, "zn plan: unknown flag '{s}'\n", .{flag});
-    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB]\n");
     try out.flush();
     return 2;
 }
