@@ -166,6 +166,7 @@ fn modelWriter(ctx: *anyopaque, a: Alloc, span: []const Value, attempt: u8) anye
     const root = try std.json.parseFromSliceLeaky(Value, a, schema, .{});
     const lm = try http.sessionFor(cfg, prompt.ids, &.{});
     defer http.doneWith(cfg);
+    lm.limit = .{}; // no time caps: max_out bounds it, and salvage would store a cut summary as partial
     http.reseed(cfg, lm, 1000 + @as(u64, attempt));
     // no thinking budget on the summary call (see above): lm.think stays null, so max_out
     // is the schema's alone; prompt.thinking is already false (effort off above).

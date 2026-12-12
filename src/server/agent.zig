@@ -563,6 +563,7 @@ const Gen = struct {
         };
         defer if (fresh) http.doneWith(g.cfg);
         defer lm.images = &.{};
+        lm.limit = g.cfg.gen_limit; // a held session too (sessionFor sets a fresh one's)
         lm.prng = .init(g.seed +% g.n);
         g.n += 1;
         var root = try g.root.clone(a);

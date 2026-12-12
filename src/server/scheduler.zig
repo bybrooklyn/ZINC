@@ -1061,5 +1061,6 @@ test {
     _ = @import("disk_sched_test.zig");
     _ = @import("draft_test.zig");
     _ = @import("vram_own_test.zig");
+    _ = @import("gen_limit_test.zig");
     _ = @import("kv_budget_sched_test.zig");
 }

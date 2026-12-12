@@ -160,6 +160,8 @@ pub const ServerConfig = struct {
     machine: []const u8 = "",
     /// Conversation compaction (compact.zig); `at` 0 turns it off.
     compact: @import("compact.zig").Opts = .{},
+    /// Each generation's time caps (--gen-timeout, --gen-idle): sessionFor sets them.
+    gen_limit: engine.gen_limit.Limit = .secs(engine.gen_limit.default_timeout_s, engine.gen_limit.default_idle_s),
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
@@ -237,8 +239,14 @@ fn hasModel(cfg: ServerConfig) bool {
     return cfg.slots != null or cfg.loaded_model != null;
 }
 
-/// The session for `prompt` (its images set on it); call doneWith after generating.
+/// The session for `prompt` (its images and the time caps set on it); call doneWith after.
 pub fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
+    const lm = try pickSession(cfg, prompt, images);
+    lm.limit = cfg.gen_limit;
+    return lm;
+}
+
+fn pickSession(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
     if (cfg.scheduler) |s| { // the scheduler picks the slot
         front = engine.Session.front(s.gpa, s.model, s.runner(), s.slots.settings.max_context);
         front.images = images;
