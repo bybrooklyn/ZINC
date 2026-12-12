@@ -11,6 +11,9 @@ parallel against this file; change it only together.
   assets; a browser off the tailnet cannot send the key). Keyless peers still get the Host/Origin
   check (localhost names; for Tailscale peers also 100.64/10 literals, `*.ts.net`, one-label
   MagicDNS names). Code: `src/server/access.zig`.
+- A request with `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`,
+  `X-Real-IP` or `Via` came through a proxy: it counts as a remote peer (the key), whatever its
+  socket or Host. A proxy in front of zn must send the key.
 - Except `PUT /zinc/mcp` (it names commands zn runs) and `POST /zinc/admin/restart`: these need
   the key from every peer, loopback and Tailscale included (owner decision 2026-12-07): 401
   without it; with no key set, 403 `{"error":{"type":"no_api_key",...}}` saying how to set one.

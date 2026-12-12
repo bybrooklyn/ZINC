@@ -55,7 +55,8 @@ fn localIsTailscale(fd: libc.fd_t) bool {
 }
 
 /// The access decision for one request from `peer`.
-pub fn check(key: ?[]const u8, peer: Peer, req: []const u8) Verdict {
+pub fn check(key: ?[]const u8, peer_in: Peer, req: []const u8) Verdict {
+    const peer = effective(peer_in, req);
     if (keyRoute(req)) {
         if (peer != .other and !hostsOk(peer, req)) return .forbidden;
         const k = key orelse return .no_key;
@@ -64,6 +65,17 @@ pub fn check(key: ?[]const u8, peer: Peer, req: []const u8) Verdict {
     if (peer != .other) return if (hostsOk(peer, req)) .ok else .forbidden;
     const k = key orelse return .forbidden; // no key set: only local and Tailscale peers
     return if (hasKey(k, req)) .ok else .unauthorized;
+}
+
+/// Headers a proxy adds: the socket is then the proxy's, not the client's, so the request
+/// counts as a remote peer's (the key), whatever its address or Host.
+const forwarded = [_][]const u8{ "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP", "Via" };
+
+pub fn effective(peer: Peer, req: []const u8) Peer {
+    if (peer == .other) return .other;
+    var it = headers(req);
+    while (it.next()) |h| for (forwarded) |n| if (std.ascii.eqlIgnoreCase(h.name, n)) return .other;
+    return peer;
 }
 
 /// PUT /zinc/mcp (it names commands zn runs) and POST /zinc/admin/restart: key always.
@@ -291,4 +303,18 @@ test "access: keyless for loopback and Tailscale, key for the rest" {
     for (cases) |c| try std.testing.expectEqual(c.want, check(c.key, c.peer, c.req));
     try std.testing.expectEqual(@as(?[4]u8, .{ 100, 64, 1, 2 }), parse4("100.64.1.2"));
     try std.testing.expect(parse4("1.2.3") == null and parse4("1.2.3.256") == null);
+}
+
+test "a proxied request needs the key, whatever its peer or Host" {
+    for ([_][]const u8{ "X-Forwarded-For: 8.8.8.8", "x-forwarded-for: 127.0.0.1", "Forwarded: for=8.8.8.8", "X-Real-IP: 8.8.8.8", "X-Forwarded-Host: box", "X-Forwarded-Proto: https", "Via: 1.1 nginx" }) |h| {
+        for ([_]Peer{ .loopback, .tailscale }) |p| for ([_][]const u8{ "GET /zinc/admin", "POST /v1/chat/completions" }) |r| {
+            const req = try std.mem.concat(std.testing.allocator, u8, &.{ r, " HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n", h, "\r\n\r\n" });
+            defer std.testing.allocator.free(req);
+            try std.testing.expectEqual(Verdict.unauthorized, check("k", p, req));
+            try std.testing.expectEqual(Verdict.forbidden, check(null, p, req));
+            const keyed = try std.mem.concat(std.testing.allocator, u8, &.{ req[0 .. req.len - 2], "Authorization: Bearer k\r\n\r\n" });
+            defer std.testing.allocator.free(keyed);
+            try std.testing.expectEqual(Verdict.ok, check("k", p, keyed));
+        };
+    }
 }
