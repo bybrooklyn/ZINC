@@ -91,6 +91,10 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         pending_gpu = null;
         pending_model = null;
         pending_out = null;
+        // the upload released the trunk's host pages (release_host): re-split the RAM budget so
+        // the freed bytes go to the experts tier (skipped matrices keep their host copy, so only
+        // a whole trunk counts; a later retryPending re-splits when it completes the trunk)
+        if (s.matrices > 0) try @import("load.zig").trunkReleased(out, model);
     }
     if (libc.getenv("ZINC_GPU_SIZES") != null) for (engine.offload.classSizes(model), 0..) |z, i| {
         try out.print("  {s:<10} int8 {d:.3}  int8/{d} {d:.3}  bf16 {d:.3} GiB\n", .{ @tagName(@as(engine.gpu_prec.Class, @fromBackingInt(@intCast(i)))), @as(f64, @floatFromInt(z.q8)) / gib, @as(u32, 1) << @intCast(engine.gpu_prec.fineGl()), @as(f64, @floatFromInt(z.fine)) / gib, @as(f64, @floatFromInt(z.bf16)) / gib });
@@ -113,8 +117,15 @@ pub fn retryPending() bool {
     pending = .{};
     pending_gpu = null;
     pending_model = null;
+    if (pending_out) |out| @import("load.zig").trunkReleased(out, m) catch {};
     if (pending_out) |out| out.print("zn: trunk upload retried: the whole trunk is in VRAM now ({d:.2} GiB)\n", .{@as(f64, @floatFromInt(s.total)) / (1024.0 * 1024.0 * 1024.0)}) catch {};
     return true;
+}
+
+test "trunk released: the budget re-split is wired in setup (no skipped matrices)" {
+    const src = @embedFile("gpu_opt.zig");
+    try std.testing.expect(std.mem.indexOf(u8, src, "trunkReleased(out, model)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "if (s.matrices > 0) try @import(\"load.zig\").trunkReleased(out, model)") != null);
 }
 
 /// The converted trunk on disk (trunk_cache.zig) for the checkpoint load.model opened:

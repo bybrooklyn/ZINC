@@ -297,6 +297,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     sp.mark("ple");
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
+    // the trunk upload freed its host bytes (gpu_opt re-splits): the context follows
+    if (!ctx_given) if (engine.kv_room.budgetFit(&model)) |f2| {
+        ctx = engine.kv_room.contextCap(ctx, false, f2);
+        engine.placement.want.ctx = ctx;
+    };
     engine.warm.start(); // the experts into RAM while the rest loads and requests come
     model.preload(gpu);
 

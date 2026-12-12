@@ -340,6 +340,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     session.prng = .init(@bitCast(seed_bytes));
     const gpu = gpu_opt.setup(gpa, &model, o.gpu, log) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
+    if (!o.ctx_given) if (engine.kv_room.budgetFit(&model)) |f2| {
+        session.max_context = engine.kv_room.contextCap(o.ctx, false, f2);
+    };
     engine.warm.start();
     session.st.gpu = gpu;
     model.preload(gpu);

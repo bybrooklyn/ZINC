@@ -463,11 +463,63 @@ fn ramBudget(m: ?*const engine.Model, len: usize, out: *std.Io.Writer, say: bool
     if (say) try engine.ram_budget.format(b, if (m) |mm| engine.kv_room.budgetFit(mm) else null, out);
 }
 
+/// The trunk is in VRAM and its host copy released (gpu_opt.setup): re-split the
+/// budget without it so the freed bytes go to the experts share — now the tier
+/// (mapped tiers only; a copied set is whole already, setBudget would demote it)
+/// and the KV fit (kv_room.budgetFit reads `current`). Prints the new line.
+pub fn trunkReleased(out: *std.Io.Writer, m: *const engine.Model) !void {
+    if (!builtinLinux()) return; // Mat.dontNeed is Linux/mmap only: no pages freed elsewhere
+    const rb = engine.ram_budget;
+    const old = rb.current orelse return;
+    var z = engine.placement.qwen4;
+    z.experts_file = old.experts_file;
+    const b = rb.split(z, old.total, engine.placement.want.ctx, .{ .trunk_on_gpu = true }) catch return;
+    if (b.fixed == old.fixed) return;
+    rb.current = b;
+    if (std.mem.eql(u8, experts_mode, "mapped")) {
+        if (engine.xtier.current) |t| if (b.experts > old.experts) t.setBudget(b.experts);
+        try rb.format(b, engine.kv_room.budgetFit(m), out);
+    }
+}
+
 /// `--ram`'s PLE share in MB. serve attaches the experts first: their file's plan stays;
 /// gen and chat come here first and plan for the usual file (attach plans again).
 fn plePlanned(out: *std.Io.Writer) !usize {
     if (engine.ram_budget.current == null) try ramBudget(null, engine.placement.qwen4.experts_file, out, false);
     return engine.ram_budget.current.?.ple >> 20;
+}
+
+test "--ram: trunk on GPU re-splits (experts up by the trunk, line follows)" {
+    const rb = engine.ram_budget;
+    const saved = .{ rb.request, rb.current, experts_mode };
+    defer rb.request, rb.current, experts_mode = saved;
+    defer if (engine.xtier.current) |t| t.setBudget(0);
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    rb.request = 12 << 30;
+    rb.current = null;
+    experts_mode = "mapped";
+    try ramBudget(null, engine.placement.qwen4.experts_file, &w, false);
+    const old = rb.current.?;
+    // a mapped tier at the old budget: it must come up by the trunk bytes
+    const tier_budget = old.experts;
+    const gpa = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var mdl = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer mdl.deinit();
+    try trunkReleased(&w, &mdl);
+    const b = rb.current.?;
+    try std.testing.expectEqual(engine.placement.qwen4.trunk[0], old.fixed - b.fixed);
+    try std.testing.expectEqual(old.experts + engine.placement.qwen4.trunk[0], b.experts);
+    try std.testing.expectEqual(tier_budget, old.experts); // tier raised below when present
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "RAM budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "fixed 0.29 GB") != null);
+    // second call is a no-op (already re-split)
+    const again = rb.current.?;
+    try trunkReleased(&w, &mdl);
+    try std.testing.expectEqual(again.experts, rb.current.?.experts);
 }
 
 test "--ram: the PLE share keeps the plan made for the attached experts file" {

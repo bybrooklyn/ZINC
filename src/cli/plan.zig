@@ -86,7 +86,10 @@ pub fn dry(io: std.Io, gpa: std.mem.Allocator, w: placement.Want, vram: ?u64, ra
     try placement.format(p, out);
     try longLine(p, out);
     try @import("../engine/xtier_plan.zig").table(out);
-    if (engine.ram_budget.effective()) |n| if (engine.ram_budget.split(placement.qwen4, n, w.ctx, .{})) |b| try engine.ram_budget.format(b, engine.ram_budget.fitAt(b, placement.qwen4.conv_tok + placement.qwen4.keys_tok), out) else |_| try engine.ram_budget.refusal(placement.qwen4, n, .{}, out);
+    if (engine.ram_budget.effective()) |n| {
+        const pp: engine.ram_budget.Params = .{ .trunk_on_gpu = gpu };
+        if (engine.ram_budget.split(placement.qwen4, n, w.ctx, pp)) |b| try engine.ram_budget.format(b, engine.ram_budget.fitAt(b, placement.qwen4.conv_tok + placement.qwen4.keys_tok), out) else |_| try engine.ram_budget.refusal(placement.qwen4, n, pp, out);
+    }
     try out.flush();
 }
 
