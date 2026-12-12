@@ -10,6 +10,7 @@ const placement = @import("placement.zig");
 const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
 const zstats = @import("stats.zig");
+const ledger = @import("../mem/mem.zig");
 const ctx_limit = @import("ctx_limit.zig");
 const setup_web = @import("setup_web.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
@@ -2415,6 +2416,8 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
 
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(alloc);
+    var ledgered: usize = 0; // req_buf's capacity in the ledger's `requests` (mem.zig)
+    defer ledger.ram.getPtr(.requests).resize(ledgered, 0);
     var hdr_end: ?usize = null;
     var expected_total: usize = 0;
     var saw_eof = false;
@@ -2435,6 +2438,8 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
         saw_eof = n == 0;
         if (n <= 0) break;
         req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
+        ledger.ram.getPtr(.requests).resize(ledgered, req_buf.capacity);
+        ledgered = req_buf.capacity;
         if (hdr_end == null) {
             // only the new bytes (and 3 before them) can complete the blank line
             const from = req_buf.items.len - @min(req_buf.items.len, @as(usize, @intCast(n)) + 3);
@@ -3289,6 +3294,16 @@ fn expectConnection(cfg: ServerConfig, req: []const u8, status: []const u8) !voi
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 ");
     try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], status);
+}
+
+test "ledger: a request's body is in `requests` while it is served, and given back" {
+    const body = "{\"content\":\"" ++ @as([20000]u8, @splat('a')) ++ "\"}";
+    const c = ledger.ram.getPtrConst(.requests);
+    const held0 = c.get();
+    const taken0 = c.taken.load(.monotonic);
+    try expectConnection(.{}, std.fmt.comptimePrint("POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body, "");
+    try std.testing.expect(c.taken.load(.monotonic) - taken0 >= body.len);
+    try std.testing.expectEqual(held0, c.get());
 }
 
 test "a JSON body nested past 256 levels is a 400, not a stack overflow" {
