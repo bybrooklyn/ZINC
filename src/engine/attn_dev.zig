@@ -406,6 +406,7 @@ pub const AttnDev = struct {
             const bud = budget orelse @min(avail, planned, a.limit);
             const sh0 = m.shape(nv4, a.f8_cfg);
             const rm = @max(min_room, n / 4);
+            fit.threads = if (st.pool) |pl| pl.threads.len + 1 else 1;
             const p = if (keys_mode and a.keys_ok and !keysOff()) fit.planKeys(sh0, want, n, more, rm, min_room, bud) else fit.plan(sh0, want, n, more, rm, min_room, bud);
             if (p.layers + p.keys == 0) return error.MirrorDoesNotFit;
             a.f8 = a.f8_cfg or p.f8;
