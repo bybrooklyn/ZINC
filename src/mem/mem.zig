@@ -108,20 +108,27 @@ pub const Planned = struct {
 /// held null: nothing loaded (`zn plan`). prefix: the prefix cache's share of held.
 pub const Row = struct { pool: Pool, name: []const u8, held: ?u64, plan: ?u64 = null, note: []const u8 = "", prefix: ?u64 = null };
 
-/// Pool lines. vram: null without a GPU; ram: null without /proc (RssAnon).
+/// Pool lines. vram: null without a GPU; ram: null without /proc (RssAnon). proc_vram:
+/// the driver's figure for this process (NVML), null where it gives none.
 pub const Totals = struct {
     vram: ?struct { total: u64, free: u64 } = null,
     rss_anon: ?u64 = null,
     swap: ?u64 = null,
+    proc_vram: ?u64 = null,
 };
 
-pub const max_rows = std.enums.values(Vram).len + std.enums.values(Ram).len + 2;
+pub const max_rows = std.enums.values(Vram).len + std.enums.values(Ram).len + 3;
 
-/// Every account's row now (kernels first, runtime last when RssAnon is known).
+/// Every account's row now (kernels and the context first, runtime last when RssAnon is
+/// known). The context is derived, never an account: the VRAM controller reads the accounts.
 pub fn rows(buf: *[max_rows]Row, p: Planned, t: Totals) []Row {
     var n: usize = 0;
     buf[n] = .{ .pool = .vram, .name = "kernels", .held = kernels.load(.monotonic), .note = "measured at init" };
     n += 1;
+    if (t.proc_vram) |pv| {
+        buf[n] = .{ .pool = .vram, .name = "context", .held = pv -| (vramHeld() + kernels.load(.monotonic)), .note = "the driver's figure for zn less its accounts" };
+        n += 1;
+    }
     for (std.enums.values(Vram)) |a| {
         buf[n] = .{ .pool = .vram, .name = @tagName(a), .held = vram.getPtrConst(a).get(), .plan = switch (a) {
             .trunk => p.trunk,
@@ -218,7 +225,8 @@ pub fn table(rs: []const Row, t: Totals, out: *std.Io.Writer) !void {
         try fmtSize(held.get(.vram), out);
         try out.writeAll(", the rest ");
         try fmtSize(v.total -| v.free -| held.get(.vram), out);
-        try out.writeAll(" (the CUDA context, driver rounding, other programs)\n");
+        // with a context row the driver's own share is above already
+        try out.writeAll(if (t.proc_vram != null) " (other programs, the driver's reserve)\n" else " (the CUDA context, driver rounding, other programs)\n");
     }
     if (t.rss_anon) |r| {
         try out.writeAll("ram   RssAnon ");
@@ -372,6 +380,41 @@ test "ledger rows: the prefix cache's share is a note on kv and states, not a ro
     try table(rs, .{}, &aw.writer);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "a shared page once; prefix cache 3.0M of it\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "ram   states    8.0M      -         recurrent state, tails, rings; snapshot and prefix copies; prefix cache 1.0M of it\n") != null);
+}
+
+test "ledger rows: the context is the driver's figure for zn (NVML) less its accounts" {
+    const saved = .{ vram, ram, probe, kernels.load(.monotonic) };
+    defer {
+        vram = saved[0];
+        ram = saved[1];
+        probe = saved[2];
+        kernels.store(saved[3], .monotonic);
+    }
+    vramReset();
+    ram = .initFill(.{});
+    probe = .initFill(null);
+    kernels.store(100 << 20, .monotonic);
+    vram.getPtr(.trunk).take(2 << 30);
+    vram.getPtr(.experts).take(1 << 30);
+    var buf: [max_rows]Row = undefined;
+    // no NVML: no context row, the pool line names the context among the rest
+    const t0: Totals = .{ .vram = .{ .total = 8 << 30, .free = 4 << 30 } };
+    for (rows(&buf, .{}, t0)) |r| try std.testing.expect(!std.mem.eql(u8, r.name, "context"));
+    var a0: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer a0.deinit();
+    try table(rows(&buf, .{}, t0), t0, &a0.writer);
+    try std.testing.expect(std.mem.indexOf(u8, a0.written(), "(the CUDA context, driver rounding, other programs)\n") != null);
+    // NVML's 3.5 GiB for zn: 3.1 GiB accounts and kernels, the context the rest
+    const t: Totals = .{ .vram = t0.vram, .proc_vram = (7 << 29) };
+    const rs = rows(&buf, .{}, t);
+    try std.testing.expectEqualStrings("context", rs[1].name);
+    try std.testing.expectEqual(@as(?u64, (7 << 29) - (3 << 30) - (100 << 20)), rs[1].held);
+    try std.testing.expectEqual(@as(u64, 3 << 30), vramHeld()); // derived, never an account
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try table(rs, t, &aw.writer);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "vram  context   412.0M    -         the driver's figure for zn less its accounts\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "zn's accounts 3.50G, the rest 512.0M (other programs, the driver's reserve)\n") != null);
 }
 
 test "status fields in bytes" {

@@ -182,8 +182,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
     const vram = hal.Backend.memInfo();
     var lrows: [ledger.max_rows]ledger.Row = undefined;
     var lout: [ledger.max_rows]LedgerRow = undefined;
-    const pa = ledger.procAnon();
-    const tot: ledger.Totals = .{ .vram = if (vram) |v| .{ .total = v.total, .free = v.free } else null, .rss_anon = pa.rss_anon, .swap = pa.swap };
+    const tot = ledgerTotals(vram);
     const rs = ledger.rows(&lrows, eng.planned, tot);
     for (rs, lout[0..rs.len]) |r, *o| o.* = .{ .pool = @tagName(r.pool), .account = r.name, .held = r.held, .plan = r.plan, .note = if (r.note.len > 0) r.note else null, .prefix = r.prefix };
     var ltext: std.Io.Writer.Allocating = .init(alloc);
@@ -268,6 +267,13 @@ const Gpu = struct {
 };
 
 const LedgerRow = struct { pool: []const u8, account: []const u8, held: ?u64, plan: ?u64, note: ?[]const u8, prefix: ?u64 };
+
+/// The ledger's pool lines now: the driver's VRAM, this process's share of it (NVML: the
+/// context row), RssAnon and swap.
+fn ledgerTotals(vram: anytype) ledger.Totals {
+    const pa = ledger.procAnon();
+    return .{ .vram = if (vram) |v| .{ .total = v.total, .free = v.free } else null, .rss_anon = pa.rss_anon, .swap = pa.swap, .proc_vram = if (vram != null) nvml.procVram() else null };
+}
 
 const CacheOut = struct { hits: u64, lookups: u64, fills: u64, hit_rate: ?f64, uses: u64, served: u64, served_rate: ?f64 };
 

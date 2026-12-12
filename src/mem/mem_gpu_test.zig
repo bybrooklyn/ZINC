@@ -133,3 +133,22 @@ test "VRAM ledger: accounts follow the driver's free VRAM on the tiny model; fre
         if (tries == 2) return error.TestUnexpectedResult;
     }
 }
+
+test "VRAM ledger: NVML's figure for zn covers its accounts and the kernels (the context row)" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return @import("../testkit.zig").skip("NVML counts CUDA's contexts", .{});
+    const nvml = @import("../server/nvml.zig");
+    const pv0 = nvml.procVram() orelse return @import("../testkit.zig").skip("NVML lists no figure for this process", .{});
+    const p = try hal.Backend.allocFor(.scratch, 64 << 20);
+    defer hal.Backend.free(p);
+    const pv = nvml.procVram().?;
+    const own = mem.vramHeld() + mem.kernels.load(.monotonic);
+    std.debug.print("NVML: {d} MiB for zn ({d} before 64 MiB more), accounts and kernels {d} MiB, context {d} MiB\n", .{ pv >> 20, pv0 >> 20, own >> 20, (pv -| own) >> 20 });
+    try testing.expect(pv >= own);
+    var buf: [mem.max_rows]mem.Row = undefined;
+    const rs = mem.rows(&buf, .{}, .{ .proc_vram = pv });
+    try testing.expectEqualStrings("context", rs[1].name);
+    try testing.expectEqual(@as(?u64, pv - own), rs[1].held);
+}
