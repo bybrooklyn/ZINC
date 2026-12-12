@@ -593,7 +593,9 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             s.accepted += own;
         }
     }
-    for (path[1..consumed]) |tok| if (!s.emit(t, tok)) return;
+    // Accepted drafts reach the guard here, as the serial path feeds every token;
+    // the stop watch was already fed them by the pre-scan above, so not emitWatched.
+    for (path[1..consumed]) |tok| if (!s.guardFeed(t, tok) or !s.emit(t, tok)) return;
     if (cut != null) { // handed over (the client cuts its text), not fed
         if (s.emit(t, stop_tok)) s.finish(t);
         return;

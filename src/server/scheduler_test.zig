@@ -53,11 +53,13 @@ pub const Client = struct {
     images: []const Image = &.{},
     stops: @FieldType(Session, "stops") = .{}, // its stop strings, as serve's filter sees them
     watch: @import("stops.zig").Watch = .{},
+    guard_repeat: bool = false,
     // results
     got: std.ArrayList(u32) = .empty,
     err: ?anyerror = null,
     truncated: bool = false,
     reused: usize = 0,
+    looping: bool = false,
 
     fn onToken(c: *Client, id: u32) !void {
         if (c.cancel_after) |k| if (c.got.items.len == k) return error.ClientDisconnected;
@@ -73,6 +75,7 @@ pub const Client = struct {
         f.prng = .init(c.seed);
         f.images = c.images;
         f.stops = c.stops;
+        f.guard_repeat = c.guard_repeat;
         c.watch = .{ .tok = c.stops.tok, .filt = .{ .stops = c.stops.list } };
         defer c.watch.deinit(testing.allocator);
         const Gone = struct {
@@ -85,6 +88,7 @@ pub const Client = struct {
             c.err = e;
         };
         c.truncated = f.truncated;
+        c.looping = f.looping;
         c.reused = f.reused_tokens;
     }
 };

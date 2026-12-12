@@ -640,17 +640,7 @@ pub const Scheduler = struct {
     /// the scheduler path hands off before Session installs its own (lane.zig).
     pub fn emitWatched(s: *Scheduler, t: *Ticket, tok: u32) bool {
         if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) return s.emit(t, tok);
-        if (t.guard_repeat) {
-            if (t.guard == null) {
-                t.guard = repeat_guard.Guard.init(s.gpa, 0) catch null;
-                if (t.guard) |*g| g.skip = t.guard_skip;
-            }
-            if (t.guard) |*g| if (g.feed(s.gpa, tok) catch false) {
-                t.looping = true;
-                s.finish(t);
-                return false; // the looping token is not handed over
-            };
-        }
+        if (!s.guardFeed(t, tok)) return false;
         if (!s.emit(t, tok)) return false;
         const hit = t.watch.hit(s.gpa, tok) catch |e| {
             s.fail(t, e);
@@ -658,6 +648,23 @@ pub const Scheduler = struct {
         };
         if (hit) s.finish(t);
         return !hit;
+    }
+
+    /// Feed tok to t's repeat guard (when t.guard_repeat): false, and t finished
+    /// looping, when the guard fires; the looping token is not handed over.
+    pub fn guardFeed(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (!t.guard_repeat) return true;
+        if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) return true;
+        if (t.guard == null) {
+            t.guard = repeat_guard.Guard.init(s.gpa, 0) catch null;
+            if (t.guard) |*g| g.skip = t.guard_skip;
+        }
+        if (t.guard) |*g| if (g.feed(s.gpa, tok) catch false) {
+            t.looping = true;
+            s.finish(t);
+            return false; // the looping token is not handed over
+        };
+        return true;
     }
 
     /// sampler.verify on t's row of logits (the allowed ids only, with an output set),
@@ -1040,6 +1047,7 @@ test {
     _ = @import("scheduler_test.zig");
     _ = @import("defer_sched_test.zig");
     _ = @import("stop_sched_test.zig");
+    _ = @import("guard_sched_test.zig");
     _ = @import("disk_sched_test.zig");
     _ = @import("draft_test.zig");
 }
