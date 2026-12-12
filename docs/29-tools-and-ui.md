@@ -363,7 +363,8 @@ files when stale. Code: `src/server/conv_*.zig`.
   limit), and nothing more is generated. A turn cut by a time cap, the step limit or a full
   context ends the same way: its `ids` answer every call they hold (an empty answer follows
   the last results; a call cut mid-way, or one the step limit left, is not in them). The reply
-  is stored as `streaming:true` at the start and every 2 s, then replaced.
+  is stored as `streaming:true` at the start, every 2 s while text comes and after each step
+  (with the steps so far and `tainted`: a crash or restart mid-turn keeps them), then replaced.
 - `GET /zinc/conversations/:id/stream`: the running reply's events from its start, then on to the
   end; 404 when none runs. `POST …/stop` → `{stopped}`. `POST …/answer-now` → `{answer_now}`:
   the running turn stops thinking/tool use at the next safe point (the thinking budget's bridge

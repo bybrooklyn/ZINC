@@ -733,6 +733,10 @@ const Progress = struct {
             for (t.reasoning_parts.items) |x| try rp.append(.{ .string = x });
             try m.object.put(a, "reasoning_parts", .{ .array = rp });
         }
+        // the steps so far (after a crash the reply shows them and the next prompt has them),
+        // and their taint, which the next turn's injection gate needs
+        if (t.tools.items.len > 0) try m.object.put(a, "tools", .{ .array = .fromOwnedSlice(a, try a.dupe(Value, t.tools.items)) });
+        if (t.tainted) try m.object.put(a, "tainted", .{ .bool = true });
         try m.object.put(a, "streaming", .{ .bool = true });
         try p.store.putMsg(a, p.conv, m);
     }
@@ -879,6 +883,45 @@ fn fallbackTitle(msgs: []const Value) []const u8 {
         return t[0..cs.utf8Cut(t, 80)];
     };
     return "";
+}
+
+test "conversation progress: a mid-turn snapshot keeps the steps and their taint; the next prompt has them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var store: cs.Store = .{ .io = std.testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
+    const cid = try store.create(a, "");
+    try store.putMsg(a, cid, try cs.message(a, "u1", "user", "zebras?"));
+    var halt: std.atomic.Value(bool) = .init(false);
+    var sink: Sink = .{ .fd = -1, .gone = true };
+    var prog: Progress = .{ .store = &store, .conv = cid, .reply_id = "r1" };
+    var t: Turn = .{ .a = a, .cfg = .{}, .conv_id = cid, .body = "{}", .sink = &sink, .stop = &halt, .progress = Progress.f, .progress_ctx = &prog };
+    // mid-turn: round 0 said a line and called web_search; its step is in
+    try t.content_parts.append(a, "Looking.");
+    try t.content.appendSlice(a, "Looking.");
+    var step: std.json.ObjectMap = .empty;
+    try step.put(a, "id", .{ .string = "t1" });
+    try step.put(a, "name", .{ .string = "web_search" });
+    try step.put(a, "args", .{ .object = .empty });
+    try step.put(a, "text", .{ .string = "[1] zebras have stripes" });
+    try step.put(a, "round", .{ .integer = 0 });
+    try t.tools.append(a, .{ .object = step });
+    t.tainted = true;
+    Progress.f(&t);
+    // after a restart, as conv_api loads it
+    var c = try store.load(a, cid);
+    const m = c.msgs.items[c.msgs.items.len - 1];
+    try std.testing.expect(m.object.get("streaming").?.bool);
+    const steps = m.object.get("tools") orelse return error.NoToolsInSnapshot; // before: none
+    try std.testing.expectEqual(@as(usize, 1), steps.array.items.len);
+    try std.testing.expect(conv_tools.taintedHistory(c.msgs.items)); // the gate stays shut
+    try c.msgs.append(a, try cs.message(a, "u2", "user", "go on"));
+    const body = try requestBody(a, c.msgs.items, .{ .thinking = "off" }, null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_calls\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "zebras have stripes") != null);
 }
 
 test "titles: cleaned, else the first words" {
