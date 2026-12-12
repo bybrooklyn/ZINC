@@ -578,6 +578,22 @@ test "compact sampling matches full masked sampling with the same seed" {
     }
 }
 
+test "compact row penalties hit by token id, not by slot index" {
+    const a = std.testing.allocator;
+    var counts: Counts = .{};
+    defer counts.deinit(a);
+    try counts.add(a, 7);
+    const p: SampleParams = .{ .presence_penalty = 10 };
+    const ids = [_]u32{ 3, 7, 9 };
+    // by id: token 7 (slot 1) drops to -5, so argmax picks slot 2 (token 9)
+    var lg = [_]f32{ 1.0, 5.0, 4.0 };
+    applyPenaltyIds(&lg, &ids, p, &counts);
+    try std.testing.expectEqual(@as(u32, 2), argmax(&lg));
+    // by slot index (the old compact path): slot 1 is checked against counts{1},
+    // so token 7 keeps its logit and wins
+    try std.testing.expectEqual(@as(u32, 1), argmaxPenalised(&.{ 1.0, 5.0, 4.0 }, p, &counts));
+}
+
 test "top-k selection without a full sort keeps the same candidates and weights" {
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(9);

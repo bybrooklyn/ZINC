@@ -795,6 +795,12 @@ pub const Session = struct {
         while (produced < budget) {
             const sample_start = self.st.decodeNow();
             const index = if (next_id) |id| id else blk: {
+                // compact (restricted-output) row: penalties by token id, in place;
+                // head() refills o.logits next step, so no restore (as verifyIds)
+                if (self.output) |o| {
+                    if (self.counts) |c| sampler.applyPenaltyIds(@constCast(logits), o.ids, params, c);
+                    break :blk if (params.temperature <= 0) sampler.argmax(logits) else try sampler.samplePenalised(alloc, logits, params, self.prng.random());
+                }
                 // greedy with penalties: argmaxPenalised over the row (never the
                 // raw argmax, and never a device argmax that ignores penalties)
                 if (params.temperature <= 0 and params.hasPenalties()) break :blk sampler.argmaxPenalised(logits, params, self.counts);
@@ -876,7 +882,11 @@ pub const Session = struct {
     /// penalties nothing is written (sampleC is a pass-through).
     fn sampleFirst(self: *Session, alloc: std.mem.Allocator, logits: []f32, params: sampler.SampleParams, stop_id: ?u32) !u32 {
         const c = self.constraint orelse {
-            const index = try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
+            // compact row: penalise by id in place (head() refills it; no restore)
+            const index = if (self.output) |o| blk: {
+                if (self.counts) |cnt| sampler.applyPenaltyIds(logits, o.ids, params, cnt);
+                break :blk if (params.temperature <= 0) sampler.argmax(logits) else try sampler.samplePenalised(alloc, logits, params, self.prng.random());
+            } else try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
             const id = if (self.output) |o| o.ids[index] else index;
             if (self.counts) |ct| try ct.add(self.gpa, id);
             return id;
@@ -885,7 +895,11 @@ pub const Session = struct {
         defer alloc.free(row);
         const ids = if (self.output) |o| o.ids else null;
         if (c.apply(row, ids) == 0) return stop_id orelse self.model.cfg.eos_token_id;
-        const index = try sampler.sampleC(alloc, row, params, self.counts, self.prng.random());
+        // compact row: penalise by id (row is a scratch copy, no restore needed)
+        const index = if (ids) |l| blk: {
+            if (self.counts) |cnt| sampler.applyPenaltyIds(row, l, params, cnt);
+            break :blk try sampler.samplePenalised(alloc, row, params, self.prng.random());
+        } else try sampler.sampleC(alloc, row, params, self.counts, self.prng.random());
         const id = if (ids) |l| l[index] else index;
         if (self.counts) |ct| try ct.add(self.gpa, id);
         c.advance(id);
@@ -1734,6 +1748,65 @@ test "restricted tiny model matches full logits and masked greedy generation" {
         _ = try model.step(&full, id, true);
     }
     try testing.expectEqualSlices(f32, full.logits, session.st.logits);
+}
+
+test "restricted output: penalties hit tokens by id (plain decode and sampleFirst)" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+
+    // restricted to every tiny-vocab id except EOS (7), ascending
+    var ids: [319]u32 = undefined;
+    var n: usize = 0;
+    for (0..320) |i| {
+        if (i == model.cfg.eos_token_id) continue;
+        ids[n] = @intCast(i);
+        n += 1;
+    }
+    var compact: [319]f32 = undefined;
+    const output: model_zig.RestrictedOutput = .{ .ids = ids[0..n], .logits = compact[0..n] };
+
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    const gen = struct {
+        fn run(g: std.mem.Allocator, m: *const model_zig.Model, out: model_zig.RestrictedOutput, params: sampler.SampleParams) ![]u32 {
+            var s = try Session.init(g, m, null);
+            defer s.deinit();
+            s.output = out;
+            return s.generate(g, &prompt, 24, null, params);
+        }
+    };
+    const off = try gen.run(gpa, &model, output, .{ .temperature = 0 });
+    defer gpa.free(off);
+    try testing.expectEqual(@as(usize, 24), off.len);
+    const on = try gen.run(gpa, &model, output, .{ .temperature = 0, .presence_penalty = 100 });
+    defer gpa.free(on);
+    try testing.expectEqual(@as(usize, 24), on.len);
+    // penalties by id: the first pick is context-free, later picks never repeat a seen token
+    try testing.expectEqual(off[0], on[0]);
+    for (on, 0..) |tok, i| for (on[0..i]) |prev| try testing.expect(tok != prev);
+    try testing.expect(!std.mem.eql(u32, off, on));
+
+    // sampleFirst (the speculative entry) with a pre-filled counts map:
+    // greedy presence 10 on {1,5,4} over ids {3,7,9} picks token 9, restored row
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    var cids = [_]u32{ 3, 7, 9 };
+    var clogits = [_]f32{ 1.0, 5.0, 4.0 };
+    s.output = .{ .ids = &cids, .logits = &clogits };
+    var counts: sampler.Counts = .{};
+    defer counts.deinit(gpa);
+    try counts.add(gpa, 7);
+    s.counts = &counts;
+    const picked = try s.sampleFirst(gpa, &clogits, .{ .temperature = 0, .presence_penalty = 10 }, null);
+    try testing.expectEqual(@as(u32, 9), picked);
+    try testing.expectEqual(@as(u32, 1), counts.map.get(9).?);
+    // counts now {7:1, 9:1}; presence 100 leaves only token 3 unpenalised
+    var clog2 = [_]f32{ 1.0, 5.0, 4.0 };
+    const picked_hot = try s.sampleFirst(gpa, &clog2, .{ .temperature = 1, .top_p = 1, .presence_penalty = 100 }, null);
+    try testing.expectEqual(@as(u32, 3), picked_hot);
 }
 
 const TestDrafter = struct {
