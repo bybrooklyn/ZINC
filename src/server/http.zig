@@ -1473,6 +1473,7 @@ const ChatFailure = struct {
             error.BadDomains => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "allowed_domains or blocked_domains (not both): bare domains, * only in a path"),
             error.UnsupportedN => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "n above 1 is not supported: one choice per request"),
             error.InvalidMaxTokens => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_tokens must be a positive integer"),
+            error.TooManyStops => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "at most 8 stop strings"),
             error.ShuttingDown => shuttingDown(api),
             // waited past the queue timeout for KV room other requests held (kv_share.zig)
             error.MemoryBusy => if (api == .anthropic)
@@ -1725,7 +1726,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
-        if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
+        if (req_root) |r| gp.stops = stops.parse(r, &stop_buf) catch |e| {
+            const f = ChatFailure.fromError(api, e, null);
+            return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };
+        };
         reply_stop = null;
         defer reply_stop = null;
         reply_usage = .{};
@@ -2814,7 +2818,10 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         gp.sample = applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats);
         if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
-        if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
+        if (req_root) |r| gp.stops = stops.parse(r, &stop_buf) catch |err| {
+            reportChatFailure(fd, api.?, err, hs, null);
+            return;
+        };
         reseed(cfg, lm, gp.seed);
         lm.stops = .{ .tok = tok, .list = gp.stops };
         defer lm.stops = .{};
@@ -3238,6 +3245,25 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer alloc.free(h.body);
     try std.testing.expect(std.mem.indexOf(u8, h.body, "\"model_loaded\":true") != null);
     try std.testing.expect(session.tokens_generated > 0);
+
+    // more than 8 stop strings is a 400, on either key and both paths; 8 generate
+    const stops8 = "[\"q0\",\"q1\",\"q2\",\"q3\",\"q4\",\"q5\",\"q6\",\"q7\"]";
+    const stops9 = "[\"q0\",\"q1\",\"q2\",\"q3\",\"q4\",\"q5\",\"q6\",\"q7\",\"q8\"]";
+    const msg8 = "{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}],\"stop\":" ++ stops8 ++ "}";
+    const msg9 = "{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}],\"stop\":" ++ stops9 ++ "}";
+    const ant8 = "{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}],\"stop_sequences\":" ++ stops8 ++ "}";
+    const ant9 = "{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}],\"stop_sequences\":" ++ stops9 ++ "}";
+    const head_oai_s = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const head_ant_s = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    try expectSocketResponse(alloc, cfg, head_oai_s ++ msg8, "200 OK", "\"object\":\"chat.completion\"");
+    try expectSocketResponse(alloc, cfg, head_ant_s ++ ant8, "200 OK", "\"type\":\"message\"");
+    try expectSocketResponse(alloc, cfg, head_oai_s ++ msg9, "400 Bad Request", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"at most 8 stop strings\"}");
+    try expectSocketResponse(alloc, cfg, head_ant_s ++ ant9, "400 Bad Request", "\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"at most 8 stop strings\"}");
+    // ... and on the streamed path too (400 before any SSE header, so it is not an error chunk)
+    const msg9s = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}],\"stop\":" ++ stops9 ++ "}";
+    try expectSocketResponse(alloc, cfg, head_oai_s ++ msg9s, "400 Bad Request", "\"message\":\"at most 8 stop strings\"");
+    const msg8s = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}],\"stop\":" ++ stops8 ++ "}";
+    try expectSocketResponse(alloc, cfg, head_oai_s ++ msg8s, "200 OK", "data: [DONE]");
 
     const bad_vocab = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"x\":320},\"merges\":[]}}";
     var bad_tok = try bpe.Tokenizer.loadHuggingFaceJson(alloc, bad_vocab);

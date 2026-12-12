@@ -5,6 +5,8 @@ const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 
 pub const max_stops = 8;
 
+pub const Error = error{TooManyStops};
+
 pub const StopFilter = struct {
     stops: []const []const u8,
     held: std.ArrayList(u8) = .empty,
@@ -83,18 +85,22 @@ pub const Watch = struct {
     }
 };
 
-/// The stop strings of a request: OpenAI `stop` (string or array) or Anthropic `stop_sequences`.
-pub fn parse(root: std.json.ObjectMap, buf: *[max_stops][]const u8) []const []const u8 {
+/// The stop strings of a request: OpenAI `stop` (string or array) or Anthropic
+/// `stop_sequences`, capped together at `max_stops`. A further non-empty string is
+/// `error.TooManyStops`, never a silent drop (the 9th would never be enforced).
+pub fn parse(root: std.json.ObjectMap, buf: *[max_stops][]const u8) Error![]const []const u8 {
     var n: usize = 0;
     for ([_][]const u8{ "stop", "stop_sequences" }) |key| {
         const v = root.get(key) orelse continue;
         switch (v) {
-            .string => |s| if (n < max_stops and s.len > 0) {
+            .string => |s| if (s.len > 0) {
+                if (n == max_stops) return error.TooManyStops;
                 buf[n] = s;
                 n += 1;
             },
             .array => |arr| for (arr.items) |item| {
-                if (item == .string and item.string.len > 0 and n < max_stops) {
+                if (item == .string and item.string.len > 0) {
+                    if (n == max_stops) return error.TooManyStops;
                     buf[n] = item.string;
                     n += 1;
                 }
@@ -103,6 +109,51 @@ pub fn parse(root: std.json.ObjectMap, buf: *[max_stops][]const u8) []const []co
         }
     }
     return buf[0..n];
+}
+
+test "parse: the 9th non-empty stop string is an error, never silently dropped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [max_stops][]const u8 = undefined;
+    const mk = struct {
+        fn obj(al: std.mem.Allocator, key: []const u8, n: usize) !std.json.ObjectMap {
+            var arr = std.json.Array.init(al);
+            for (0..n) |i| try arr.append(.{ .string = try std.fmt.allocPrint(al, "s{d}", .{i}) });
+            var o: std.json.ObjectMap = .empty;
+            try o.put(al, key, .{ .array = arr });
+            return o;
+        }
+    };
+    // 8 strings, on either key: all kept, in order
+    var o8 = try mk.obj(a, "stop", 8);
+    const got8 = try parse(o8, &buf);
+    try std.testing.expectEqual(@as(usize, 8), got8.len);
+    for (got8, 0..) |s, i| try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "s{d}", .{i}), s);
+    _ = &o8;
+    var o8a = try mk.obj(a, "stop_sequences", 8);
+    try std.testing.expectEqual(@as(usize, 8), (try parse(o8a, &buf)).len);
+    _ = &o8a;
+    // 9 on either key: TooManyStops
+    var o9 = try mk.obj(a, "stop", 9);
+    try std.testing.expectError(error.TooManyStops, parse(o9, &buf));
+    _ = &o9;
+    var o9a = try mk.obj(a, "stop_sequences", 9);
+    try std.testing.expectError(error.TooManyStops, parse(o9a, &buf));
+    _ = &o9a;
+    // the cap is across both keys together: 5 + 4 non-empty is a 9th string
+    const both = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"],\"stop_sequences\":[\"f\",\"g\",\"h\",\"i\"]}", .{});
+    try std.testing.expectError(error.TooManyStops, parse(both.object, &buf));
+    const both8 = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"],\"stop_sequences\":[\"f\",\"g\",\"h\"]}", .{});
+    try std.testing.expectEqual(@as(usize, 8), (try parse(both8.object, &buf)).len);
+    // empty strings do not count towards the cap, and are not kept
+    const empty = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"stop\":[\"\",\"a\",\"\",\"b\",\"\",\"c\",\"\",\"d\",\"\",\"e\",\"\",\"f\",\"\",\"g\",\"\",\"h\",\"\"]}", .{});
+    try std.testing.expectEqual(@as(usize, 8), (try parse(empty.object, &buf)).len);
+    // a lone string is fine
+    const one = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"stop_sequences\":\"END\"}", .{});
+    const got1 = try parse(one.object, &buf);
+    try std.testing.expectEqual(@as(usize, 1), got1.len);
+    try std.testing.expectEqualStrings("END", got1[0]);
 }
 
 test "stop strings are held back across chunks and cut at the first match" {

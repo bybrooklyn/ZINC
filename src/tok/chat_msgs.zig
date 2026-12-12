@@ -293,7 +293,16 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
                     split = true;
                 } else if (std.mem.eql(u8, kind, "tool_result")) {
                     // results go first, as their own tool turns; any text follows as the user turn
-                    try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = try textParts(a, b.get("content")) });
+                    var parts = try textParts(a, b.get("content"));
+                    if (b.get("is_error")) |ie| if (ie == .bool and ie.bool) {
+                        // a failed result renders as an error (the server-tool marker); absent or
+                        // false stays byte-identical, so the prefix cache keeps matching
+                        const marked = try a.alloc(Part, parts.len + 1);
+                        marked[0] = .{ .text = "error: " };
+                        @memcpy(marked[1..], parts);
+                        parts = marked;
+                    };
+                    try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = parts });
                     results += 1;
                 } else if (std.mem.eql(u8, kind, "document")) {
                     try texts.appendSlice(a, try documentParts(a, b));

@@ -603,3 +603,27 @@ test "multi-round Anthropic tool history renders exactly what was generated, eac
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble2));
 }
+
+test "Anthropic tool_result is_error renders with the error marker, absent and false unchanged" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"bash\",\"input\":{}}]},{\"role\":\"user\",\"content\":[";
+    const tail = "]}]}";
+    var p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":true,\"content\":\"boom\"}" ++ tail, .{});
+    var t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nerror: boom\n<|im_end|>") != null);
+    // content as parts: the marker precedes the first part, with no separator added
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nerror: boom\n<|im_end|>") != null);
+    // is_error absent or false: byte-identical to today, so caches keep matching
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"boom\"}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nboom\n<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "error: boom") == null);
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":false,\"content\":\"boom\"}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nboom\n<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "error: boom") == null);
+}

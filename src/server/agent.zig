@@ -171,7 +171,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     const feats = turn_mode.features(.{ .mode = req.mode, .tools = req.tools_opt });
     gp.sample = http.applySample(gp.sample, cfg.default_sample, prompt.thinking, true, feats);
     var stop_buf: [stops.max_stops][]const u8 = undefined;
-    gp.stops = stops.parse(root, &stop_buf);
+    gp.stops = try stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
     var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto }, .guard_repeat = feats.repeat_guard };
     defer gen.releaseHeld();
