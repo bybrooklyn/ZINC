@@ -286,6 +286,31 @@ test "with ZINC_PLE_GPU unset two devices map origin/main's four handoff slots" 
     try testing.expect(t.gpu.hand.maps.len - used >= 2); // batch_pp's rings still fit
 }
 
+test "ZINC_PLE_GPU=1 alone turns the GPU PLE path on at Dev.init, =0 back off" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const old: ?[:0]const u8 = if (std.c.getenv("ZINC_PLE_GPU")) |v| try arena.allocator().dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (old) |v| {
+        _ = setenv("ZINC_PLE_GPU", v.ptr, 1);
+    } else {
+        _ = unsetenv("ZINC_PLE_GPU");
+    };
+    const keep = devstep.ple_gpu;
+    defer devstep.ple_gpu = keep;
+    // the flag itself, not a test poking devstep.ple_gpu: Dev.init must read it
+    _ = setenv("ZINC_PLE_GPU", "1", 1);
+    devstep.ple_gpu = false;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    try testing.expect(devstep.ple_gpu);
+    _ = setenv("ZINC_PLE_GPU", "0", 1);
+    const d0 = try devstep.Dev.init(gpa, t.gpu, &t.model);
+    defer d0.deinit();
+    try testing.expect(!devstep.ple_gpu);
+}
+
 test "two states on one device: the resident PLE ring comes back before the other steps" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;

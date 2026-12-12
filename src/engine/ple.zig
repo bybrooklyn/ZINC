@@ -369,13 +369,16 @@ pub fn core(c: *const Config, p: *const Ple, ps: *PleState, streams: []f32, key:
 
     const K = p.kernel;
     const frames = ps.ring.len / H4;
+    // tap slots are the same for every channel: hoist them out of the channel loop
+    // (bit-exact: the same slot arithmetic, in the same order)
+    var slots: [max_taps]usize = undefined;
+    for (0..K - 1) |k| {
+        const age = (K - 1 - k) * p.dilation;
+        slots[k] = (ps.next + frames - age) % frames;
+    }
     for (0..H4) |ch| {
         var acc = p.conv[ch * K + K - 1] * scratch[ch];
-        for (0..K - 1) |k| {
-            const age = (K - 1 - k) * p.dilation;
-            const slot = (ps.next + frames - age) % frames;
-            acc += p.conv[ch * K + k] * ps.ring[slot * H4 + ch];
-        }
+        for (0..K - 1) |k| acc += p.conv[ch * K + k] * ps.ring[slots[k] * H4 + ch];
         streams[ch] += key[ch] + silu(acc);
     }
     @memcpy(ps.ring[ps.next * H4 ..][0..H4], scratch);

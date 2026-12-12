@@ -240,7 +240,7 @@ pub const Config = struct {
             if (c.layer_kinds[id - 1] != .linear_attention) return bad;
         }
         if (c.ple_layer_ids.len > 0) {
-            if (c.ngram_size < 2 or c.heads_per_ngram == 0 or c.ple_conv_kernel == 0) return bad;
+            if (c.ngram_size < 2 or c.heads_per_ngram == 0 or c.ple_conv_kernel == 0 or c.ple_conv_kernel > 16) return bad; // ple.zig max_taps
             const heads = (c.ngram_size - 1) * c.heads_per_ngram;
             if (c.ple_embed_dim == 0 or c.ple_embed_dim % heads != 0) return bad;
         }
