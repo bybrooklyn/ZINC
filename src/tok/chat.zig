@@ -544,6 +544,28 @@ test "schema-less Anthropic server tools get their built-in schema, never empty 
     try std.testing.expect(std.mem.indexOf(u8, tq, "\"x\": {\"type\": \"string\"}") != null);
 }
 
+test "Anthropic document blocks encode: text shown, PDF placeholder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = "{\"messages\":[" ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"document\",\"title\":\"Notes\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"hello document\"}}]}," ++
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}]}," ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"JVBERi0xLjQ=\"}}]}]}]}";
+    const p = try encode(a, .anthropic, body, .{});
+    const t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "Notes\nhello document") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "[document not shown: application/pdf]") != null);
+    // content source recurses; base64 text/* decodes as text
+    const body2 = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"inner text\"}]}}," ++
+        "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\"aGVsbG8=\"}}]}]}";
+    const p2 = try encode(a, .anthropic, body2, .{});
+    const t2 = try p2.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t2, "inner text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t2, "hello") != null);
+}
+
 test "multi-round Anthropic tool history renders exactly what was generated, each round" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
