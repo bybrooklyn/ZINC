@@ -26,7 +26,7 @@ pub const Options = struct {
     acct: @import("../mem/mem.zig").Vram = .trunk,
 };
 
-pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0, missing: u64 = 0, total: u64 = 0 };
+pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0, missing: u64 = 0, total: u64 = 0, group_failed: usize = 0 };
 
 /// An upload that did not fit at start left matrices on the CPU (skipped_bytes > 0).
 /// Retry it later (serve's governor tick) once free VRAM covers the missing bytes
@@ -108,11 +108,11 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     defer bar.update(total);
     // matrices that read the same input go up together: the GPU runs each group as one
     for (model.layers) |*l| {
-        for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| if (h.inject) |inj| group(gpu, model, opts, false, &.{ h.down, inj });
-        if (l.gdn) |g| group(gpu, model, opts, false, &.{ g.qkv, g.z, g.a, g.b });
-        if (l.attn) |at| group(gpu, model, opts, false, &.{ at.q, at.k, at.v, at.idx });
-        group(gpu, model, opts, false, &.{ l.moe.sh_gate, l.moe.sh_up });
-        group(gpu, model, opts, true, &.{ l.moe.router, l.moe.sh_scale });
+        for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| if (h.inject) |inj| group(gpu, model, opts, &s, false, &.{ h.down, inj });
+        if (l.gdn) |g| group(gpu, model, opts, &s, false, &.{ g.qkv, g.z, g.a, g.b });
+        if (l.attn) |at| group(gpu, model, opts, &s, false, &.{ at.q, at.k, at.v, at.idx });
+        group(gpu, model, opts, &s, false, &.{ l.moe.sh_gate, l.moe.sh_up });
+        group(gpu, model, opts, &s, true, &.{ l.moe.router, l.moe.sh_scale });
     }
     for (list.items) |m| {
         const k = kindOf(model, opts, m);
@@ -187,7 +187,7 @@ fn sizeOf(m: Mat, k: Kind) usize {
 
 /// Upload each run of `ms` that shares a layout as one buffer, if it fits; the rest is left
 /// to the one-by-one loop. Float runs are eligible when opts.q8 or allow_raw is set.
-fn group(gpu: *Gpu, model: *const Model, opts: Options, allow_raw: bool, ms: []const Mat) void {
+fn group(gpu: *Gpu, model: *const Model, opts: Options, s: *Summary, allow_raw: bool, ms: []const Mat) void {
     var i: usize = 0;
     while (i < ms.len) {
         const k = kindOf(model, opts, ms[i]);
@@ -205,7 +205,10 @@ fn group(gpu: *Gpu, model: *const Model, opts: Options, allow_raw: bool, ms: []c
             .q8 => gpu.uploadQ8ManyG(run, 6, false),
             .q6 => gpu.uploadQ6Many(run),
             .fine => gpu.uploadQ8ManyG(run, prec.fineGl(), true),
-        }) catch {};
+        }) catch {
+            s.group_failed += 1;
+            continue;
+        };
         if (opts.release_host) for (run) |m| m.dontNeed();
     }
 }

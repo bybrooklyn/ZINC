@@ -72,6 +72,8 @@ const gpu = [_][]const u8{
     "engine.q6_dispatch_test.",
     "gpu.vulkan.",
     "cli.gpu_opt.test.item 3",
+    "cli.gpu_opt.test.gpu auto: a failed weight upload",
+    "cli.gpu_opt.test.offload group: a failed group upload",
 };
 
 pub fn of(name: []const u8) Tier {

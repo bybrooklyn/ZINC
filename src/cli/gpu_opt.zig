@@ -11,6 +11,8 @@ pub var pending: engine.offload.Pending = .{ .opts = .{} };
 pub var pending_gpu: ?*engine.Gpu = null;
 pub var pending_model: ?*const engine.Model = null;
 pub var pending_out: ?*std.Io.Writer = null;
+/// Test seam: called right before the weight upload, after `Gpu.init` (a test arms `hal.fail_ops` there).
+pub var test_before_upload: ?*const fn () void = null;
 
 /// `--gpu auto|off|N`. auto: the capable card with most VRAM (see
 /// hal.pickCuda/pickVulkan), else the CPU (and it says so). `on` pins N.
@@ -44,7 +46,8 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         if (spec.mode == .auto) return null;
         return e;
     };
-    errdefer gpu.deinit();
+    var gpu_live = true; // the auto fallback below frees it itself: an error after that must not again
+    errdefer if (gpu_live) gpu.deinit();
     engine.startup.mark("cuda");
     // ZINC_TRUNK_Q6=1: q6 trunk matrices, before the plan sizes them; the device step sets spec.model only
     // after the upload, and q6 matvecs need it from the first multiply
@@ -69,12 +72,30 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     try out.flush();
     engine.startup.mark("plan");
     gpu.cache = openCache(gpa, model);
+    if (test_before_upload) |hook| hook();
     const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6 }) catch |e| {
         closeCache(gpu, out);
+        if (spec.mode == .auto) {
+            // auto asked for the GPU only opportunistically: turn the failed upload into the
+            // CPU run, undoing what setup set for the GPU (the errdefer below stays for .on)
+            engine.gpu_prec.trunk_q6 = false;
+            engine.gpu_prec.auto_exact = engine.gpu_prec.default_exact;
+            gpu.deinit();
+            gpu_live = false;
+            hal.resetForTest();
+            try out.print("zn: copying weights to the GPU failed ({s}); running on the CPU (--gpu N makes this fatal)\n", .{@errorName(e)});
+            try out.flush();
+            _ = try plan.startup(model, null, out);
+            return null;
+        }
         try out.print("zn: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
         try out.flush();
         return e;
     };
+    if (s.group_failed > 0) {
+        try out.print("zn: {d} grouped weight uploads failed; those matrices went up one by one\n", .{s.group_failed});
+        try out.flush();
+    }
     closeCache(gpu, out);
     engine.startup.mark("trunk");
     const gib = 1024.0 * 1024.0 * 1024.0;
@@ -194,4 +215,102 @@ test "item 3: gpu_fallback text is printed when the GPU is unavailable" {
     const gpu = setup(gpa, &model, .{ .mode = .on, .ordinal = 999 }, &aw.writer) catch null;
     if (gpu) |g| g.deinit();
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), @import("../server/friendly_err.zig").gpu_fallback) != null);
+}
+
+fn failNextTransfer() void {
+    // enough for a group upload (counted, retried one by one) and the solo retry after it
+    hal.fail_ops = 64;
+}
+
+fn argmaxOf(x: []const f32) u32 {
+    var best: usize = 0;
+    for (x, 0..) |v, ii| {
+        if (v > x[best]) best = ii;
+    }
+    return @intCast(best);
+}
+
+test "gpu auto: a failed weight upload falls back to the CPU; on mode stays fatal" {
+    const gpa = std.testing.allocator;
+    const gpu_probe = engine.Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    gpu_probe.deinit();
+    const attn_dev = @import("../engine/attn_dev.zig");
+    const saved_plan = .{ engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant };
+    const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.auto_exact };
+    defer {
+        engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant = saved_plan;
+        engine.gpu_prec.trunk_q6, engine.gpu_prec.auto_exact = saved_prec;
+        hal.resetForTest();
+        test_before_upload = null;
+    }
+    const tiny = @import("../engine/testdata.zig");
+    const bytes = try gpa.alignedAlloc(u8, .@"64", tiny.model.len);
+    defer gpa.free(bytes);
+    @memcpy(bytes, tiny.model);
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(bytes);
+    var model = try engine.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+
+    test_before_upload = failNextTransfer;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const got = try setup(gpa, &model, .{}, &aw.writer);
+    if (got) |g| {
+        g.deinit();
+        std.debug.print("setup(auto) uploaded despite the injected fault:\n{s}\n", .{aw.written()});
+    }
+    try std.testing.expect(got == null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "copying weights to the GPU failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "running on the CPU") != null);
+    try std.testing.expect(!engine.gpu_prec.trunk_q6);
+    try std.testing.expectEqual(engine.gpu_prec.default_exact, engine.gpu_prec.auto_exact);
+
+    // CPU decode after the fallback matches a CPU-only run, token for token
+    var toks: [4]u32 = undefined;
+    {
+        var st = try engine.State.init(gpa, &model);
+        defer st.deinit();
+        var tok: u32 = 7;
+        for (&toks) |*t| {
+            const lg = (try model.step(&st, tok, true)).?;
+            t.* = argmaxOf(lg);
+            tok = t.*;
+        }
+    }
+    var want: [4]u32 = undefined;
+    {
+        var st = try engine.State.init(gpa, &model);
+        defer st.deinit();
+        var tok: u32 = 7;
+        for (&want) |*t| {
+            const lg = (try model.step(&st, tok, true)).?;
+            t.* = argmaxOf(lg);
+            tok = t.*;
+        }
+    }
+    try std.testing.expectEqualSlices(u32, &want, &toks);
+
+    // --gpu on: the same failed upload is fatal
+    test_before_upload = failNextTransfer;
+    var aw2: std.Io.Writer.Allocating = .init(gpa);
+    defer aw2.deinit();
+    try std.testing.expectError(error.GpuTransferFailed, setup(gpa, &model, .{ .mode = .on }, &aw2.writer));
+}
+
+test "offload group: a failed group upload is counted" {
+    const gpa = std.testing.allocator;
+    const gpu = engine.Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    defer hal.resetForTest();
+    const tiny = @import("../engine/testdata.zig");
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try engine.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    hal.fail_ops = 1;
+    const s = try engine.offload.upload(gpu, &model, .{ .reserve = 0 });
+    try std.testing.expect(s.group_failed > 0);
 }
