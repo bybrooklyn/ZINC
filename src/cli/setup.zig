@@ -135,14 +135,43 @@ fn freeDiskGib(path: []const u8) f64 {
     return @as(f64, @floatFromInt(st[4])) * @as(f64, @floatFromInt(st[1])) / (1 << 30);
 }
 
-fn onPath(a: std.mem.Allocator, name: []const u8) bool {
-    const path = std.mem.span(libc.getenv("PATH") orelse return false);
-    var it = std.mem.tokenizeScalar(u8, path, ':');
+/// Pure PATH lookup: split on `delim`, join with `sep`, try `name` (and on Windows-style
+/// `;`/`\\` paths also `name.exe` / `name.cmd`) through `exists`.
+fn pathHas(path_env: []const u8, delim: u8, sep: u8, name: []const u8, exists_fn: *const fn ([]const u8) bool) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var it = std.mem.tokenizeScalar(u8, path_env, delim);
     while (it.next()) |d| {
-        const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ d, name }, 0) catch return false;
-        if (libc.access(p, libc.X_OK) == 0) return true;
+        const p = std.fmt.bufPrint(&buf, "{s}{c}{s}", .{ d, sep, name }) catch continue;
+        if (exists_fn(p)) return true;
+        if (delim != ';') continue;
+        const p2 = std.fmt.bufPrint(&buf, "{s}{c}{s}.exe", .{ d, sep, name }) catch continue;
+        if (exists_fn(p2)) return true;
+        const p3 = std.fmt.bufPrint(&buf, "{s}{c}{s}.cmd", .{ d, sep, name }) catch continue;
+        if (exists_fn(p3)) return true;
     }
     return false;
+}
+
+fn onPath(a: std.mem.Allocator, name: []const u8) bool {
+    _ = a;
+    const path = std.mem.span(libc.getenv("PATH") orelse return false);
+    const Exe = struct {
+        fn exe(p: []const u8) bool {
+            var b: [std.fs.max_path_bytes]u8 = undefined;
+            const z = std.fmt.bufPrintSentinel(&b, "{s}", .{p}, 0) catch return false;
+            return libc.access(z, libc.X_OK) == 0;
+        }
+    };
+    return pathHas(path, std.fs.path.delimiter, std.fs.path.sep, name, &Exe.exe);
+}
+
+/// The Memory-section lines for an OS/RAM size, as one text block (no trailing newline).
+fn memoryText(os: std.Target.Os.Tag, total_ram: u64, memlock: u64) []const u8 {
+    if (os == .windows) return "ZINC_MLOCK=1 locks the experts with VirtualLock instead (needs the RAM free)";
+    if (os == .macos) return "no mlock on macOS: the experts stay file-mapped";
+    if (@import("../engine/ram_budget.zig").autoLite(total_ram) != null) return "experts tiered: the hottest part in RAM, the rest read from the file";
+    if (memlock >= 16 << 30) return "the memlock limit is high enough to lock the experts";
+    return "under 16 GiB memlock: experts are copied into RAM at start (6 s) instead of locked; optional: raise it in /etc/security/limits.conf and log in again (`zn doctor`: residency)";
 }
 
 fn memlockBytes() u64 {
@@ -243,9 +272,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
     try out.print("\n{s}Memory{s}\n", .{ cyan, reset });
     const lock = memlockBytes();
-    const lock_ok = lock >= 16 << 30;
-    try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "under 16 GiB: experts are copied into RAM at start (6 s) instead of locked" });
-    if (!lock_ok) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216` to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(libc.getenv("USER") orelse "you"), reset });
+    const total_ram: u64 = @intFromFloat(@max(0, ram_gib) * (1 << 30));
+    const mem_ok = lock >= 16 << 30 or @import("builtin").os.tag != .linux;
+    try out.print("  {s}memlock limit   {s}\n", .{ mark(mem_ok), memoryText(@import("builtin").os.tag, total_ram, lock) });
+    if (@import("builtin").os.tag == .linux and lock < 16 << 30 and @import("../engine/ram_budget.zig").autoLite(total_ram) == null) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216`" ++ " to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(libc.getenv("USER") orelse "you"), reset });
 
     // context: the model handles 1M tokens natively; the limit is a cap, KV grows as used
     try out.print("\n{s}Context limit{s} {s}(native 1M; a cap, nothing reserved: KV takes 20 KiB of RAM a token, ~6 KiB as NVFP4 past 128K when RAM runs short){s}\n", .{ cyan, reset, dim, reset });
@@ -295,6 +325,27 @@ fn ctxChoice(ram_gib: f64) CtxChoice {
     const n = rb.autoLite(@intFromFloat(@max(0, ram_gib) * (1 << 30))) orelse return .{ .spare = spare };
     const b = rb.split(z, n, 1 << 20, .{}) catch return .{ .spare = spare };
     return .{ .fit = rb.fitAt(b, z.conv_tok + z.keys_tok), .budget_gib = @as(f64, @floatFromInt(n)) / (1 << 30) };
+}
+
+fn fakeWinExists(p: []const u8) bool {
+    return std.mem.eql(u8, p, "C:\\b\\claude.exe");
+}
+
+test "pathHas: Windows PATH finds claude.exe" {
+    try std.testing.expect(pathHas("C:\\a;C:\\b", ';', '\\', "claude", &fakeWinExists));
+    try std.testing.expect(!pathHas("C:\\a;C:\\b", ';', '\\', "codex", &fakeWinExists));
+}
+
+test "memoryText per OS and RAM size" {
+    const tiered = memoryText(.linux, 16 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, tiered, "tiered") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered, "copied") == null);
+    const big = memoryText(.linux, 64 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, big, "limits.conf") != null);
+    const win = memoryText(.windows, 64 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, win, "ZINC_MLOCK") != null);
+    const mac = memoryText(.macos, 64 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, mac, "no mlock on macOS") != null);
 }
 
 test "setup's context: a 16 GB box offers the RAM budget's fit; a big one the spare" {
