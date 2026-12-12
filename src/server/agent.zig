@@ -62,7 +62,12 @@ pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
     // an arena: classify parses leaky; alloc is the request arena and dies with it
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    return turn_mode.classify(arena.allocator(), req).tools != .none;
+    return wantsTurn(cfg, turn_mode.classify(arena.allocator(), req));
+}
+
+/// wants, for a request classified already.
+pub fn wantsTurn(cfg: http.ServerConfig, t: turn_mode.Turn) bool {
+    return cfg.tools != null and t.tools != .none;
 }
 
 /// This API request's opt-in (above), for chatTurn's gating.

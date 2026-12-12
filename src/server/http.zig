@@ -323,8 +323,45 @@ fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
 
 /// Access for `req` from the socket's peer (docs/29): see access.zig.
 fn verdict(cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t) access.Verdict {
-    const peer = cfg.test_peer orelse if (fd) |f| access.ofFd(f) else .loopback;
-    return access.check(cfg.api_key, peer, req);
+    return access.check(cfg.api_key, peerOf(cfg, fd), req);
+}
+
+fn peerOf(cfg: ServerConfig, fd: ?libc.fd_t) access.Peer {
+    return cfg.test_peer orelse if (fd) |f| access.ofFd(f) else .loopback;
+}
+
+const no_key_body = "{\"error\":{\"type\":\"no_api_key\",\"message\":\"MCP edits and restarts need an API key, and none is set: add ZINC_API_KEY=... to ~/.zinc/serve.env (zn setup makes one) and restart zn serve\"}}";
+
+/// The status and body for a refused request (`v` is not .ok).
+fn refusal(v: access.Verdict, req: []const u8) struct { status: []const u8, body: []const u8 } {
+    return switch (v) {
+        .ok, .forbidden => .{ .status = "403 Forbidden", .body = "{\"error\":{\"type\":\"forbidden\",\"message\":\"Host or Origin rejected, or a remote peer while no API key is set\"}}" },
+        .no_key => .{ .status = "403 Forbidden", .body = no_key_body },
+        .unauthorized => blk: {
+            const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
+            break :blk .{ .status = f.status, .body = f.body };
+        },
+    };
+}
+
+/// Answer a refused request and close. Its body is read and dropped for up to a second
+/// (never kept or parsed): closing with it unread would reset the connection, and the
+/// client would see that instead of the reply.
+fn refuse(fd: libc.fd_t, v: access.Verdict, req: []const u8) void {
+    const r = refusal(v, req);
+    sendHttp(fd, r.status, "application/json", r.body);
+    _ = libc.shutdown(fd, libc.SHUT.WR);
+    var buf: [8192]u8 = undefined;
+    const end = nowMs() + 1000;
+    var got: usize = 0;
+    while (got < 16 << 20) {
+        const left = end - nowMs();
+        var pfd = [_]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+        if (left <= 0 or libc.poll(&pfd, pfd.len, @intCast(left)) <= 0) return;
+        const n = libc.read(fd, &buf, buf.len);
+        if (n <= 0) return;
+        got += @intCast(n);
+    }
 }
 
 /// Whether the header block has a header called `name` (any case).
@@ -740,8 +777,14 @@ pub fn wantsStream(alloc: std.mem.Allocator, req: []const u8) bool {
     const at = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, req[at + 4 ..], .{}) catch return false;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const v = parsed.value.object.get("stream") orelse return false;
+    return streamOf(parsed.value);
+}
+
+/// wantsStream of a body parsed already.
+fn streamOf(root: ?std.json.Value) bool {
+    const r = root orelse return false;
+    if (r != .object) return false;
+    const v = r.object.get("stream") orelse return false;
     return v == .bool and v.bool;
 }
 
@@ -792,12 +835,16 @@ pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: u
     // Given-tracking (SamplerParams.given) records only what THIS client sent (the
     // seeded default_sample's bits are cleared), so effectiveClient can apply the
     // /v1 rule afterwards.
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return genParams(null, default_max, default_sample);
+    defer parsed.deinit();
+    return genParams(if (parsed.value == .object) parsed.value.object else null, default_max, default_sample);
+}
+
+/// parseGenParams over a body parsed already (null: not an object).
+pub fn genParams(root: ?std.json.ObjectMap, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
     var out = ReqGenParams{ .max_tokens = default_max, .sample = default_sample };
     out.sample.given = 0;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return out;
-    defer parsed.deinit();
-    if (parsed.value != .object) return out;
-    const obj = parsed.value.object;
+    const obj = root orelse return out;
     if (obj.get("stream_options")) |options| {
         if (options == .object) {
             if (options.object.get("include_usage")) |usage| out.include_usage = usage == .bool and usage.bool;
@@ -1437,33 +1484,32 @@ test "item 6: API error bodies never mention zn chat or /undo; harness text may"
 }
 
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
-    return handleRequestWithSocket(alloc, cfg, req, null) catch |err| {
+    return handleRequestWithSocket(alloc, cfg, req, null, null) catch |err| {
         const failure = ChatFailure.fromError(chatApi(req) orelse return err, err, frontFit());
         return .{ .status = failure.status, .content_type = "application/json", .body = try alloc.dupe(u8, failure.body) };
     };
 }
 
-fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t) !Response {
+/// A /v1 chat body as serveRequestInner parsed it (root: the object, else null).
+const Body = struct { root: ?std.json.Value };
+
+fn objectOf(root: ?std.json.Value) ?std.json.ObjectMap {
+    const r = root orelse return null;
+    return if (r == .object) r.object else null;
+}
+
+/// `parsed`: the chat body already parsed (null: parsed here, when the route needs it).
+fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t, parsed: ?Body) !Response {
+    const v = verdict(cfg, req, fd);
+    if (v != .ok) {
+        const r = refusal(v, req);
+        return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
+    }
     var t_arena = std.heap.ArenaAllocator.init(alloc);
     defer t_arena.deinit();
-    const feats = turn_mode.features(turn_mode.classify(t_arena.allocator(), req));
-    switch (verdict(cfg, req, fd)) {
-        .ok => {},
-        .forbidden => return .{
-            .status = "403 Forbidden",
-            .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Host or Origin rejected, or a remote peer while no API key is set\"}}"),
-        },
-        .no_key => return .{
-            .status = "403 Forbidden",
-            .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"no_api_key\",\"message\":\"MCP edits and restarts need an API key, and none is set: add ZINC_API_KEY=... to ~/.zinc/serve.env (zn setup makes one) and restart zn serve\"}}"),
-        },
-        .unauthorized => {
-            const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
-            return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };
-        },
-    }
+    const doc: ?std.json.Value = if (parsed) |b| b.root else if (chatApi(req) != null) turn_mode.bodyJson(t_arena.allocator(), req) else null;
+    const turn = turn_mode.classifyWith(req, doc);
+    const feats = turn_mode.features(turn);
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
 
@@ -1573,12 +1619,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const api_now = api;
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
-        var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-        var req_json = std.json.parseFromSlice(std.json.Value, alloc, req_body, .{}) catch null;
-        defer if (req_json) |*j| j.deinit();
+        const req_root = objectOf(doc);
+        var gp = genParams(req_root, cfg.max_tokens, cfg.default_sample);
         var tools_arena = std.heap.ArenaAllocator.init(alloc);
         defer tools_arena.deinit();
-        const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
         created_at = time(null);
         noteForeignModel(req_root);
         if (api == .openai) if (paramError(req_root)) |e| return e;
@@ -1626,7 +1670,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer lm.stops = .{};
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
-            var think = try think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn_mode.classify(tools_arena.allocator(), req), thinkClock());
+            var think = try think_req.budgetFor(tools_arena.allocator(), tok, req_root, prompt.thinking, turn, thinkClock());
             lm.think = if (think) |*b| b else null;
             defer lm.think = null;
             const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1665,7 +1709,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             return .{ .status = "200 OK", .content_type = "application/json", .body = try responses.format(alloc, raw_out, thinking, request_tools, ns, usage) };
         }
         if (api == .openai) {
-            if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
+            if (streamOf(doc)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
             const base = try formatOpenAiContent(alloc, raw_out, thinking, gp.raw_reasoning);
             defer alloc.free(base);
             const stats = ChatTimings.measure(measurements, usage.input, cached);
@@ -1684,7 +1728,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
                 .body = try std.mem.concat(alloc, u8, &.{ base[0 .. base.len - 1], ",", data[1..] }),
             };
         }
-        if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
+        if (streamOf(doc)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
         const ant = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking);
         defer alloc.free(ant);
         const zero = "{\"input_tokens\":0,\"output_tokens\":0}}";
@@ -2287,6 +2331,10 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
             if (std.mem.indexOfPos(u8, req_buf.items, from, "\r\n\r\n")) |p| {
                 hdr_end = p + 4;
                 if (p > max_header_bytes) return sendHttp(cfd, "431 Request Header Fields Too Large", "application/json", "{\"error\":{\"message\":\"headers exceed 64 KiB\"}}");
+                // who may ask is decided on the request line and headers alone: a refused
+                // peer's body is never read, let alone parsed (JSON costs ~350x its size)
+                const v = verdict(cfg, req_buf.items[0..hdr_end.?], cfd);
+                if (v != .ok) return refuse(cfd, v, req_buf.items[0..hdr_end.?]);
                 // bodies are read by Content-Length only: a chunked one would be cut wrong
                 if (hasHeader(req_buf.items[0..p], "Transfer-Encoding")) {
                     sendHttp(cfd, "411 Length Required", "application/json", "{\"error\":{\"message\":\"Transfer-Encoding is not supported; send Content-Length\"}}");
@@ -2315,16 +2363,17 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
         sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"the request ended before its headers or Content-Length\"}}");
         return;
     }
-    if (tooDeep(req_buf.items[hdr_end.?..]) and !std.mem.startsWith(u8, requestPath(req_buf.items), "/zinc/files")) {
-        sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"JSON nested deeper than 256 levels\"}}");
-        return;
-    }
+    if (!std.mem.startsWith(u8, requestPath(req_buf.items), "/zinc/files")) switch (jsonShape(req_buf.items[hdr_end.?..], maxValues(req_buf.items))) {
+        .ok => {},
+        .deep => return sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"JSON nested deeper than 256 levels\"}}"),
+        .many => return sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"the JSON body holds too many values (262144 at most; 2097152 for an import)\"}}"),
+    };
     // from here an EOF is a client that left, unless it had half-closed by now
     eof_means_gone = !(saw_eof or halfClosed(cfd));
     defer eof_means_gone = false;
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
-    const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null) and verdict(cfg, req_buf.items, cfd) == .ok;
+    const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null);
     if (locked) switch (waitForModel(cfg, cfd)) {
         .locked => {},
         .gone => return,
@@ -2349,10 +2398,20 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
     serveRequest(alloc, cfg, req_buf.items, cfd);
 }
 
-/// A JSON body nested past 256: parsing is iterative, but writing a Value out (or copying
-/// one) recurses: 4M levels of "[" overflowed a thread's stack in Stringify.
-fn tooDeep(body: []const u8) bool {
+/// The most JSON values a body may hold: a parse costs ~50 B a value in a release build
+/// (~185 B in Debug), however small the value. Long chats hold a few thousand; an export
+/// keeps its token ids, so an import may hold more.
+fn maxValues(req: []const u8) usize {
+    return if (std.mem.eql(u8, requestPath(req), "/zinc/conversations/import")) 1 << 21 else 1 << 18;
+}
+
+/// What a body would cost parsed, by one scan: nested past 256 (parsing is iterative, but
+/// writing a Value out or copying one recurses: 4M levels of "[" overflowed a thread's
+/// stack in Stringify), or more than `max` values (counted as `[`, `{` and `,` outside
+/// strings).
+fn jsonShape(body: []const u8, max: usize) enum { ok, deep, many } {
     var depth: usize = 0;
+    var values: usize = 0;
     var in_str = false;
     var esc = false;
     for (body) |c| {
@@ -2364,13 +2423,20 @@ fn tooDeep(body: []const u8) bool {
             '"' => in_str = true,
             '[', '{' => {
                 depth += 1;
-                if (depth > 256) return true;
+                values += 1;
+                if (depth > 256) return .deep;
             },
+            ',' => values += 1,
             ']', '}' => depth -|= 1,
             else => {},
         }
+        if (values > max) return .many;
     }
-    return false;
+    return .ok;
+}
+
+fn tooDeep(body: []const u8) bool {
+    return jsonShape(body, std.math.maxInt(usize)) == .deep;
 }
 
 fn sendShuttingDown(fd: libc.fd_t, api: chat.Api) void {
@@ -2515,13 +2581,6 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
     return static_ui.rootIndex(alloc, data[0..n]);
 }
 
-fn badParams(alloc: std.mem.Allocator, req: []const u8) ?anyerror {
-    const o = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return null;
-    var j = std.json.parseFromSlice(std.json.Value, alloc, req[o + 4 ..], .{}) catch return null;
-    defer j.deinit();
-    return if (j.value == .object) paramError(j.value.object) else null;
-}
-
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: libc.fd_t) void {
     reqlog.begin(req);
     reply_truncated = false;
@@ -2536,23 +2595,24 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     const req = req_in;
     var t_arena = std.heap.ArenaAllocator.init(alloc);
     defer t_arena.deinit();
-    const turn = turn_mode.classify(t_arena.allocator(), req);
+    // a /v1 chat body is parsed once here, read-only, for the checks and the routing below
+    // (connection() bounded its size and values; a refused peer never got this far)
+    const doc: ?std.json.Value = if (api != null) turn_mode.bodyJson(t_arena.allocator(), req) else null;
+    const turn = turn_mode.classifyWith(req, doc);
     const feats = turn_mode.features(turn);
-    if (api == .openai) if (badParams(alloc, req)) |e| return reportChatFailure(fd, .openai, e, false, null);
-    if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
-    if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wants(alloc, cfg, req, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
+    if (api == .openai) if (paramError(objectOf(doc))) |e| return reportChatFailure(fd, .openai, e, false, null);
+    if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wantsTurn(cfg, turn)) return agent.serve(alloc, cfg, req, fd);
+    if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wantsWith(t_arena.allocator(), cfg, turn, doc, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and
-        verdict(cfg, req, fd) == .ok and wantsStream(alloc, req))
+        verdict(cfg, req, fd) == .ok and streamOf(doc))
     {
         const tok = cfg.tokenizer.?;
         const api_now = api.?;
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
-        var req_json = std.json.parseFromSlice(std.json.Value, alloc, req_body, .{}) catch null;
-        defer if (req_json) |*j| j.deinit();
         var tools_arena = std.heap.ArenaAllocator.init(alloc);
         defer tools_arena.deinit();
-        const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
+        const req_root = objectOf(doc);
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
         var prompt = promptIds(alloc, tok, api.?, req_body, cfg.chat) catch |err| {
@@ -2605,7 +2665,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, hs, null);
             return;
         }
-        var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        var gp = genParams(req_root, cfg.max_tokens, cfg.default_sample);
         gp.sample = applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats);
         if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
@@ -2640,7 +2700,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     if (std.mem.startsWith(u8, req, "GET ")) if (conv_api.split(std.mem.sliceTo(requestPath(req), '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stream") and verdict(cfg, req, fd) == .ok)
         return conv_turn.follow(fd, sp.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
-    const resp = handleRequestWithSocket(alloc, cfg, req, fd) catch |err| {
+    const resp = handleRequestWithSocket(alloc, cfg, req, fd, .{ .root = doc }) catch |err| {
         if (api) |route| reportChatFailure(fd, route, err, false, frontFit());
         return;
     };

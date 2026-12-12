@@ -64,20 +64,26 @@ fn route(req: []const u8) struct { method: []const u8, path: []const u8 } {
     return .{ .method = method, .path = target };
 }
 
-/// The request line and opt-in of a raw HTTP request (body and headers included).
+/// The request line and opt-in of a raw HTTP request (body and headers included); an API
+/// route's body is parsed once, in `a`.
 pub fn classify(a: std.mem.Allocator, req: []const u8) Turn {
+    return classifyWith(req, if (apiOf(route(req)) != null) bodyJson(a, req) else null);
+}
+
+/// classify with the body parsed already (`root`: bodyJson's object, else null).
+pub fn classifyWith(req: []const u8, root: ?Value) Turn {
     const r = route(req);
     if (std.mem.startsWith(u8, r.path, "/zinc/conversations")) return .{ .mode = .harness };
-    const api: ?chat.Api = blk: {
-        if (!std.mem.eql(u8, r.method, "POST")) break :blk null;
-        if (std.mem.eql(u8, r.path, "/v1/chat/completions")) break :blk .openai;
-        if (std.mem.eql(u8, r.path, "/v1/messages")) break :blk .anthropic;
-        if (std.mem.eql(u8, r.path, "/v1/responses")) break :blk .responses;
-        break :blk null;
-    };
-    if (api == null) return .{};
-    if (headerMode(req)) return .{ .mode = .harness, .tools = apiTools(a, req), .api = api, .think_auto = thinkAuto(req) };
-    return .{ .mode = .api, .tools = apiTools(a, req), .api = api, .think_auto = thinkAuto(req) };
+    const api = apiOf(r) orelse return .{};
+    return .{ .mode = if (headerMode(req)) .harness else .api, .tools = apiTools(req, root), .api = api, .think_auto = thinkAuto(req) };
+}
+
+fn apiOf(r: anytype) ?chat.Api {
+    if (!std.mem.eql(u8, r.method, "POST")) return null;
+    if (std.mem.eql(u8, r.path, "/v1/chat/completions")) return .openai;
+    if (std.mem.eql(u8, r.path, "/v1/messages")) return .anthropic;
+    if (std.mem.eql(u8, r.path, "/v1/responses")) return .responses;
+    return null;
 }
 
 /// `X-Zinc-Think: auto` (zn claude sends it): the client opts in to Zinc Auto thinking.
@@ -99,14 +105,6 @@ pub fn bodyJson(a: std.mem.Allocator, req: []const u8) ?Value {
     const off = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return null;
     const v = std.json.parseFromSliceLeaky(Value, a, req[off + 4 ..], .{}) catch return null;
     return if (v == .object) v else null;
-}
-
-/// `"zinc_tools": true` in the body, or an `X-Zinc-Tools: true` header: all built-ins.
-pub fn wantsAll(a: std.mem.Allocator, req: []const u8) bool {
-    if (headerOptIn(req)) return true;
-    const root = bodyJson(a, req) orelse return false;
-    const v = root.object.get("zinc_tools") orelse return false;
-    return v == .bool and v.bool;
 }
 
 fn headerValue(req: []const u8, name: []const u8) ?[]const u8 {
@@ -149,10 +147,13 @@ fn hasServerEntry(root: Value) bool {
     return false;
 }
 
-pub fn apiTools(a: std.mem.Allocator, req: []const u8) ApiTools {
-    if (wantsAll(a, req)) return .all;
-    const root = bodyJson(a, req) orelse return .none;
-    return if (hasServerEntry(root)) .search_only else .none;
+/// `"zinc_tools": true` in the body or an `X-Zinc-Tools: true` header: all built-ins; a
+/// server-tool entry: web search and fetch only. `root`: bodyJson's object, else null.
+pub fn apiTools(req: []const u8, root: ?Value) ApiTools {
+    if (headerOptIn(req)) return .all;
+    const r = root orelse return .none;
+    if (r.object.get("zinc_tools")) |v| if (v == .bool and v.bool) return .all;
+    return if (hasServerEntry(r)) .search_only else .none;
 }
 
 test "classify: conversations are harness, /v1 is API, opt-in is explicit only" {

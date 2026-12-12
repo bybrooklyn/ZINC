@@ -19,6 +19,9 @@ parallel against this file; change it only together.
   `--api-key` nor `ZINC_API_KEY` is given. The UI asks for the key once when these routes say
   401, and shows the message on `no_api_key`. The existing UI (llama.cpp fork) makes no such
   calls yet; its stored key goes out on every request (`getAuthHeaders`).
+- Bodies: at most 16 MiB, JSON nested at most 256 deep and holding at most 262144 values
+  (2097152 for `/zinc/conversations/import`: exports keep token ids), else 400 or 413; uploads
+  are bytes.
 - `--host IP` (IPv4; config.json `host`, default 127.0.0.1). config `tailscale: true` (asked by
   `zn setup` when a Tailscale address exists) adds a second listener on the tailscale0 address;
   127.0.0.1 stays (zn chat/status/stop use it).
