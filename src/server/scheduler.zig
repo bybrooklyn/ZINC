@@ -402,8 +402,8 @@ pub const Scheduler = struct {
                 s.admitSpec(t, list.items);
                 continue;
             }
-            if (t.cancel.load(.acquire)) { // its client left while it was queued
-                s.done(t, error.ClientDisconnected);
+            if (t.cancel.load(.acquire)) { // its client left, or a time cap ran out, while queued:
+                s.done(t, null); // it ends as a cancelled one does (finish); a client that left has its own error
                 continue;
             }
             if (t.mem_since != 0) switch (s.memHold(t)) {
