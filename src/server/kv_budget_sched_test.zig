@@ -189,3 +189,58 @@ test "kv budget: under a plan the slots' budget only evicts: a reply runs to the
         try testing.expectEqual(@as(usize, 200), try c.tokens());
     }
 }
+
+test "kv budget (review-b11 F3): under a plan a newcomer that fits alone waits for the running reply, then runs whole; neither is cut short" {
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    const ba = "{\"max_tokens\":400,\"messages\":[{\"role\":\"user\",\"content\":\"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh\"}]}";
+    const bb = "{\"max_tokens\":40,\"messages\":[{\"role\":\"user\",\"content\":\"zyxwvutszyxwvutszyxwvutszyxwvutszyxwvutszyxwvutszyxwvutszyxwvuts\"}]}";
+    const pa = try http.promptIds(testing.allocator, &e.tok, .openai, ba, .{});
+    defer pa.deinit(testing.allocator);
+    const pb = try http.promptIds(testing.allocator, &e.tok, .openai, bb, .{});
+    defer pb.deinit(testing.allocator);
+    // each prompt fits the share alone with room for a reply; both prompts together do not
+    const cap = (pa.ids.len + pb.ids.len - 4) * kv_room.heldTok(&e.model, .bf16);
+    try testing.expect(pb.ids.len + 40 < pa.ids.len + pb.ids.len - 4);
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = cap, .sessions = 0 };
+    var sl = try Slots.init(testing.allocator, &e.model, .{ .output = e.out }, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    const s = try Scheduler.create(testing.allocator, testing.io, &sl, .{ .chunk = 64 });
+    defer s.destroy();
+    try s.start();
+    s.hold.store(true, .release);
+    defer s.hold.store(false, .release);
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &sl, .scheduler = s, .tokenizer = &e.tok, .max_tokens = 400, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+    const hdr = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    var a: Call = .{ .cfg = cfg, .req = hdr ++ ba };
+    var b: Call = .{ .cfg = cfg, .req = hdr ++ bb };
+    const ta = try std.Thread.spawn(.{}, Call.run, .{&a});
+    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    // A decodes a few tokens alone, then B arrives
+    for (0..100_000) |_| {
+        s.pause();
+        _ = s.tick();
+        const made = if (s.active.items.len > 0) s.active.items[0].produced else 0;
+        s.unpause();
+        if (made >= 3) break;
+    } else return error.Timeout;
+    const tb = try std.Thread.spawn(.{}, Call.run, .{&b});
+    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    while (!(a.done.load(.acquire) and b.done.load(.acquire))) {
+        s.pause();
+        _ = s.tick();
+        s.unpause();
+    }
+    ta.join();
+    tb.join();
+    defer testing.allocator.free(a.out);
+    defer testing.allocator.free(b.out);
+    errdefer std.debug.print("review-b11 repro: A {d} tokens, B {d} tokens (B fits alone with {d} to spare)\n", .{ a.tokens() catch 0, b.tokens() catch 0, pa.ids.len - 4 - 40 });
+    // i73 alone: B got 1 token and A 51 (its budget lowered while B prefilled, for good).
+    // With kv_share admission counts A's KV and window: B waits, then runs whole; A keeps
+    // all it fits alone (the share less its prompt)
+    try testing.expectEqual(pb.ids.len - 4, try a.tokens());
+    try testing.expectEqual(@as(usize, 40), try b.tokens());
+    try testing.expectEqual(@as(u64, 1), s.mem_waits);
+}
