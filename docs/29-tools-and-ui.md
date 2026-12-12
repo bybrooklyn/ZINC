@@ -5,15 +5,24 @@ simple hard fork of llama.cpp's UI that talks to the API below. Server and UI ar
 parallel against this file; change it only together.
 
 ## Access
-- Allowed without a key: loopback, and Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e4::/48),
-  admin included. Everything else needs the API key (Bearer or `x-api-key`): 401 without it,
-  403 when no key is set. Decided by the socket's peer, on every route (/v1, /zinc/*, /health, UI
-  assets; a browser off the tailnet cannot send the key). Keyless peers still get the Host/Origin
-  check (localhost names; for Tailscale peers also 100.64/10 literals, `*.ts.net`, one-label
-  MagicDNS names). Code: `src/server/access.zig`.
+- Allowed without a key: loopback, admin included. Tailscale addresses (100.64.0.0/10,
+  fd7a:115c:a1e4::/48) chat without a key and need it for the rest (owner decision 2026-12-11):
+  keyless they get the /v1 chat routes (`/v1/chat/completions`, `/v1/messages`,
+  `/v1/responses`), `/v1/models`, `/health` and GET/HEAD of the UI's files (the page then asks
+  for the key); settings, admin, MCP, files, conversations, the system prompt, setup, `/props`
+  and approvals need it. On /v1 Zinc's own tools (`"zinc_tools": true`, `X-Zinc-Tools`) and
+  harness mode (`X-Zinc-Mode: harness`) need it from them too; a web_search/web_fetch
+  server-tool entry does not. Every other peer needs the API key (Bearer or `x-api-key`): 401
+  without it, 403 when no key is set (`no_api_key` for a Tailscale peer). Decided by the
+  socket's peer from the request line and headers alone, before the body is read: a refused
+  request's body is dropped unread, never parsed. Code: `src/server/access.zig`.
 - A request with `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`,
   `X-Real-IP` or `Via` came through a proxy: it counts as a remote peer (the key), whatever its
   socket or Host. A proxy in front of zn must send the key.
+- Keyless peers still get the Host/Origin check (a DNS-rebinding guard): `localhost`,
+  `127.0.0.1`, `[::1]`, this machine's Tailscale address, and for Tailscale peers this machine's
+  MagicDNS name (`box` or `box.tailnet.ts.net`, asked of tailscaled's LocalAPI once at start;
+  without it, the address only).
 - Except `PUT /zinc/mcp` (it names commands zn runs) and `POST /zinc/admin/restart`: these need
   the key from every peer, loopback and Tailscale included (owner decision 2026-12-07): 401
   without it; with no key set, 403 `{"error":{"type":"no_api_key",...}}` saying how to set one.

@@ -330,7 +330,7 @@ fn peerOf(cfg: ServerConfig, fd: ?libc.fd_t) access.Peer {
     return cfg.test_peer orelse if (fd) |f| access.ofFd(f) else .loopback;
 }
 
-const no_key_body = "{\"error\":{\"type\":\"no_api_key\",\"message\":\"MCP edits and restarts need an API key, and none is set: add ZINC_API_KEY=... to ~/.zinc/serve.env (zn setup makes one) and restart zn serve\"}}";
+const no_key_body = "{\"error\":{\"type\":\"no_api_key\",\"message\":\"this needs an API key (MCP edits, restarts, and from a Tailscale device anything but chat), and none is set: add ZINC_API_KEY=... to ~/.zinc/serve.env (zn setup makes one) and restart zn serve\"}}";
 
 /// The status and body for a refused request (`v` is not .ok).
 fn refusal(v: access.Verdict, req: []const u8) struct { status: []const u8, body: []const u8 } {
@@ -2169,6 +2169,7 @@ const AntUsage = struct {
 pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !bool {
     // Cache the expert fallback setting before any request threads read it.
     _ = moe.bf16Down();
+    access.learnName(); // the Host check's MagicDNS name, before any connection
     try ignoreSigpipe(null);
     const sock = listenOn(cfg.host, cfg.port) catch |e| {
         // Item 4: only AddressInUse says "port in use"; anything else names
@@ -2570,9 +2571,7 @@ fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: 
     }
 }
 
-const static_api_names = std.StaticStringMap(void).initComptime(.{
-    .{"health"}, .{"props"}, .{"slots"}, .{"tokenize"}, .{"v1"}, .{"tools"}, .{"cors-proxy"}, .{"zinc"},
-});
+const static_api_names = access.api_roots;
 
 fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?[]u8 {
     const data = try alloc.alloc(u8, @intCast(asset.size));
@@ -2600,6 +2599,15 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     const doc: ?std.json.Value = if (api != null) turn_mode.bodyJson(t_arena.allocator(), req) else null;
     const turn = turn_mode.classifyWith(req, doc);
     const feats = turn_mode.features(turn);
+    // a Tailscale device without the key chats; Zinc's tools and harness mode need it
+    if (api != null and (turn.mode == .harness or turn.tools == .all)) switch (access.toolsVerdict(cfg.api_key, peerOf(cfg, fd), req)) {
+        .ok => {},
+        .no_key => return sendHttp(fd, "403 Forbidden", "application/json", no_key_body),
+        else => {
+            const f = ChatFailure.init(api.?, "401 Unauthorized", "authentication_error", "authentication_error", "from a Tailscale device, Zinc's tools and harness mode need the API key");
+            return sendHttp(fd, f.status, "application/json", f.body);
+        },
+    };
     if (api == .openai) if (paramError(objectOf(doc))) |e| return reportChatFailure(fd, .openai, e, false, null);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wantsTurn(cfg, turn)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wantsWith(t_arena.allocator(), cfg, turn, doc, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);

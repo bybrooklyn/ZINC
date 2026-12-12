@@ -331,7 +331,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
         try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
     if (try @import("running.zig").ensureKey(io, alloc, data_dir)) |p| {
-        try out.print("zn: made an API key (needed for MCP edits and restarts, and remote clients) -> {s}\n", .{p});
+        try out.print("zn: made an API key (needed for MCP edits, restarts, remote clients, and Tailscale devices beyond chat) -> {s}\n", .{p});
         alloc.free(p);
     }
     if (try setup.smokeTest(io, alloc, data_dir, out)) {
@@ -357,8 +357,8 @@ fn keepServeChoices(cfg: *SavedConfig, old: SavedConfig) void {
 fn tailscaleAsk(ask: setup.Ask, out: *std.Io.Writer, current: bool) !bool {
     const a = @import("../server/access.zig").tailscaleAddr() orelse return current;
     if (ask.auto) return current;
-    var q: [128]u8 = undefined;
-    const text = try std.fmt.bufPrint(&q, "\nAlso reachable over Tailscale (http://{d}.{d}.{d}.{d}:8080, no key on the tailnet)?", .{ a[0], a[1], a[2], a[3] });
+    var q: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&q, "\nAlso reachable over Tailscale (http://{d}.{d}.{d}.{d}:8080; tailnet devices chat without the key, the rest needs it)?", .{ a[0], a[1], a[2], a[3] });
     return ask.yes(out, text, current);
 }
 

@@ -105,7 +105,8 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools] [--long-reserve] [--no-search-prefetch]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --host IP: the bind address (config "host", default 127.0.0.1); config "tailscale": also
-/// the Tailscale address. Peers other than loopback and Tailscale need the key (access.zig).
+/// the Tailscale address. Tailscale peers need the key for anything but chat, other peers
+/// for everything (access.zig).
 /// --ctx N: the context cap (default 1M, or under --ram/--lite what the RAM budget's KV share
 /// holds: kv_room.budgetFit); nothing is reserved for it, KV grows in pages.
 /// --long-reserve: VRAM for a long context's index keys and gathered K/V at startup (else

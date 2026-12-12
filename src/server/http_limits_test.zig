@@ -147,6 +147,31 @@ test "a JSON body of more than 262144 values is 413 before it is parsed; uploads
     try std.testing.expect(!std.mem.eql(u8, status(u), "413"));
 }
 
+test "a tailnet device without the key gets plain chat: Zinc's tools and harness mode need it" {
+    const gpa = std.testing.allocator;
+    try http.ignoreSigpipe(null);
+    const T = struct { extra: []const u8, body: []const u8, key: bool, refused: bool };
+    for ([_]T{
+        .{ .extra = "X-Zinc-Tools: true\r\n", .body = "{\"messages\":[]}", .key = false, .refused = true },
+        .{ .extra = "", .body = "{\"zinc_tools\":true,\"messages\":[]}", .key = false, .refused = true },
+        .{ .extra = "X-Zinc-Mode: harness\r\n", .body = "{\"messages\":[]}", .key = false, .refused = true },
+        .{ .extra = "", .body = "{\"messages\":[]}", .key = false, .refused = false },
+        .{ .extra = "", .body = "{\"tools\":[{\"type\":\"web_search\"}],\"messages\":[]}", .key = false, .refused = false },
+        .{ .extra = "X-Zinc-Tools: true\r\n", .body = "{\"messages\":[]}", .key = true, .refused = false },
+    }) |c| {
+        const extra = try std.mem.concat(gpa, u8, &.{ c.extra, if (c.key) "x-api-key: k\r\n" else "" });
+        defer gpa.free(extra);
+        const req = try post(gpa, "/v1/chat/completions", extra, c.body);
+        defer gpa.free(req);
+        const r = try hf.exchange(gpa, .{ .api_key = "k", .test_peer = .tailscale }, req);
+        defer gpa.free(r);
+        std.testing.expectEqual(c.refused, std.mem.eql(u8, status(r), "401")) catch |e| {
+            std.debug.print("{s} {s}: {s}\n", .{ c.extra, c.body, r });
+            return e;
+        };
+    }
+}
+
 fn pathOne(_: void, _: std.mem.Allocator, in: []const u8) !void {
     var buf: [4096]u8 = undefined;
     const rel = static_ui.path(in, &buf) catch return;
